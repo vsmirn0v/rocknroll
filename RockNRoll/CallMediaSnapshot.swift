@@ -14,10 +14,10 @@ enum CallVideoSource {
     var roomTrack: VideoTrack? { if case .room(let track) = self { track } else { nil } }
     var cameraPreview: CameraCapturePreview? { if case .cameraPreview(let source) = self { source } else { nil } }
     func add(_ sink: RoomFloatingVideoSink) {
-        switch self { case .room(let track): track.add(videoRenderer: sink); case .native(let track): track.add(sink); case .composite(let source): source.add(sink); case .cameraPreview: break }
+        switch self { case .room(let track): track.add(videoRenderer: sink); case .native(let track): NativeVideoTrackSinkQueue.add(sink, to: track); case .composite(let source): source.add(sink); case .cameraPreview: break }
     }
     func remove(_ sink: RoomFloatingVideoSink) {
-        switch self { case .room(let track): track.remove(videoRenderer: sink); case .native(let track): track.remove(sink); case .composite(let source): source.remove(sink); case .cameraPreview: break }
+        switch self { case .room(let track): track.remove(videoRenderer: sink); case .native(let track): NativeVideoTrackSinkQueue.remove(sink, from: track); case .composite(let source): source.remove(sink); case .cameraPreview: break }
     }
 }
 

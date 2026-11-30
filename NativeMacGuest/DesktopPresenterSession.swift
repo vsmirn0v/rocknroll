@@ -492,14 +492,17 @@ extension NativeDesktopShareCapture: NativeDesktopPresenterCapture {}
         guard includeCamera, let cameraTrack, let capture else { return }
         let tap = NativeDesktopCameraTap(); cameraTap = tap
         tap.onFrame = { [weak capture] pixels in capture?.setCamera(pixels) }
-        cameraTrack.add(tap)
+        NativeVideoTrackSinkQueue.add(tap, to: cameraTrack)
     }
     private func invalidateBorrowedCamera() {
         guard cameraOwner == nil else { return }
         detachCameraTap(); cameraTrack = nil; capture?.setCamera(nil)
     }
     private func detachCameraTap() {
-        if let cameraTap { cameraTap.stop(); cameraTrack?.remove(cameraTap) }
+        if let cameraTap {
+            cameraTap.stop()
+            if let cameraTrack { NativeVideoTrackSinkQueue.remove(cameraTap, from: cameraTrack) }
+        }
         cameraTap = nil
     }
 

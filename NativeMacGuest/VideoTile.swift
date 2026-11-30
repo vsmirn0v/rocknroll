@@ -309,8 +309,8 @@ final class CompanionVideoSink: NSObject, LKRTCVideoRenderer, MTKViewDelegate, @
             label.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 12), label.trailingAnchor.constraint(lessThanOrEqualTo: trailingAnchor, constant: -12),
             label.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -10), heightAnchor.constraint(greaterThanOrEqualToConstant: 160)
         ])
-        track.add(sink)
+        NativeVideoTrackSinkQueue.add(sink, to: track)
     }
     required init?(coder: NSCoder) { nil }
-    func detach() { sink.stop(); track.remove(sink) }
+    func detach() { sink.stop(); NativeVideoTrackSinkQueue.remove(sink, from: track) }
 }

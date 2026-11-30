@@ -42,7 +42,7 @@ public final class NativeDesktopRelayCapture: NSObject, GuestCameraCapture, LKRT
                     }
                     return seed
                 }
-                track.add(self)
+                NativeVideoTrackSinkQueue.add(self, to: track)
                 queue.async { [weak self] in
                     guard let self else { return }
                     let heartbeat = DispatchSource.makeTimerSource(queue: self.queue)
@@ -56,7 +56,7 @@ public final class NativeDesktopRelayCapture: NSObject, GuestCameraCapture, LKRT
                 }
                 try Task.checkCancellation()
                 return try await withCheckedThrowingContinuation { done.install($0, timeout: 10) }
-            } catch { cancel(); track.remove(self); throw error }
+            } catch { cancel(); NativeVideoTrackSinkQueue.remove(self, from: track); throw error }
         }, onCancel: { [weak self] in self?.cancel() })
     }
     public func setSize(_ size: CGSize) {}
@@ -112,7 +112,7 @@ public final class NativeDesktopRelayCapture: NSObject, GuestCameraCapture, LKRT
         done?.finish(.failure(CancellationError()))
     }
     public func stop() async throws {
-        cancel(); track.remove(self)
+        cancel(); NativeVideoTrackSinkQueue.remove(self, from: track)
         try await guestAwait(timeout: 5) { done in self.queue.async { done(.success(())) } }
     }
     public func snapshot() -> GuestCameraSnapshot {

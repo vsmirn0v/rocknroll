@@ -200,6 +200,7 @@ public final class NativeGuestEngine {
     private var screenIntent = false
     private var screenStarting = false
     private var screenGeneration: UInt64 = 0
+    private var unmutedScreenGeneration: UInt64?
     var screenSharing: Bool { meetingFeatures.snapshot.screenSharing }
     var localScreenTrack: LKRTCVideoTrack? { screenSharing ? publisher?.localScreenVideoTrack : nil }
     func cameraCaptureDevice() async -> AVCaptureDevice? {
@@ -2217,6 +2218,7 @@ extension NativeGuestEngine {
         screenIntent = enabled
         if enabled { return }
         screenGeneration &+= 1
+        unmutedScreenGeneration = nil
         publisher?.suppressScreenVideo()
         if let sid = published["screen"], let waiter = muteWaiters[sid], !waiter.0 {
             muteWaiters.removeValue(forKey: sid)?.1.finish(.success(()))
@@ -2380,15 +2382,19 @@ extension NativeGuestEngine {
                             if !muted {
                                 try self.requireScreenPermission(generation: generation)
                                 try await publisher.setScreenMuted(false)
+                                if self.screenGeneration == generation {
+                                    self.unmutedScreenGeneration = generation
+                                }
                             }
                         } catch { completion.finish(.failure(error)) }
                     }
                 }
             }, onCancel: { completion.finish(.failure(CancellationError())) })
         }
-        if !muted {
+        if !muted, unmutedScreenGeneration != generation {
             try requireScreenPermission(generation: generation)
-            try await publisher.setScreenMuted(true); try await publisher.setScreenMuted(false)
+            try await publisher.setScreenMuted(false)
+            unmutedScreenGeneration = generation
         }
     }
 

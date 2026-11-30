@@ -81,6 +81,21 @@ private func redSample(_ frame: LKRTCVideoFrame) -> Int {
         try await blocked.stop()
         try expect(lateCount.current == 0 && blocked.snapshot().frames == 0, "Cancellation during composition fences final RTC delivery")
 
+        let deliveryEntered = DispatchSemaphore(value: 0), deliveryRelease = DispatchSemaphore(value: 0)
+        let stalledDelivery = NativeDesktopShareCapture(canvasForTesting: true) { _ in
+            deliveryEntered.signal()
+            deliveryRelease.wait()
+        }
+        let stalledTask = Task { try await stalledDelivery.start() }
+        await wait(deliveryEntered)
+        let cancelStart = Date()
+        stalledDelivery.cancel()
+        try expect(Date().timeIntervalSince(cancelStart) < 0.5, "cancel() does not block on in-flight WebRTC frame delivery")
+        deliveryRelease.signal()
+        do { _ = try await stalledTask.value; throw NSError(domain: "CancelledDeliverySucceeded", code: 1) }
+        catch is CancellationError { checks += 1 }
+        try await stalledDelivery.stop()
+
         let liveCount = Count(), capture = NativeDesktopShareCapture(canvasForTesting: true) { _ in liveCount.add() }
         let started = try await capture.start()
         try expect(started.width == 1920 && started.height == 1080 && liveCount.current > 0, "Canvas startup completes only after actual frame delivery")

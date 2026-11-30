@@ -566,7 +566,7 @@ struct NativeDesktopVideoView: NSViewRepresentable {
                 NSLayoutConstraint.activate([sink.view.leadingAnchor.constraint(equalTo: host.leadingAnchor),
                     sink.view.trailingAnchor.constraint(equalTo: host.trailingAnchor), sink.view.topAnchor.constraint(equalTo: host.topAnchor),
                     sink.view.bottomAnchor.constraint(equalTo: host.bottomAnchor)])
-                track.add(sink)
+                NativeVideoTrackSinkQueue.add(sink, to: track)
             }
             sink?.setPresentation(crop: crop, zoom: zoom, pan: pan)
             if let registry = snapshotRegistry, let sourceID = snapshotSourceID, let participantID = snapshotParticipantID {
@@ -592,7 +592,10 @@ struct NativeDesktopVideoView: NSViewRepresentable {
                 registeredSnapshotID = nil
             }
             sink?.stop()
-            if let sink { track?.remove(sink); sink.view.removeFromSuperview() }
+            if let sink {
+                if let track { NativeVideoTrackSinkQueue.remove(sink, from: track) }
+                sink.view.removeFromSuperview()
+            }
             sink = nil
         }
         func detach() { retireRenderer(); track = nil }

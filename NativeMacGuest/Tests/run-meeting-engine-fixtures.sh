@@ -115,6 +115,7 @@ sources+=(
     "$repo_dir/MeetingEngine/Sources/MeetingEngine/Auth/SiteClientIdentityRegistry.swift"
     "$repo_dir/MeetingEngine/Sources/MeetingEngine/Auth/SiteTLSDelegate.swift"
     "$repo_dir/MeetingEngine/Sources/MeetingEngine/Auth/InstantRoomPreferences.swift"
+    "$repo_dir/MeetingEngine/Sources/MeetingEngine/Auth/SiteWebDataStore.swift"
     "$repo_dir/MeetingEngine/Sources/MeetingEngine/Auth/SiteAccountStore.swift"
     "$repo_dir/MeetingEngine/Sources/MeetingEngine/Auth/SiteAuthCoordinator.swift"
     "$repo_dir/MeetingEngine/Sources/MeetingEngine/Auth/RoomPoolClient.swift"
@@ -128,10 +129,14 @@ sources+=(
     "$repo_dir/MeetingEngine/Sources/MeetingEngine/Audio/NativeDesktopExternalEngine.swift"
     "$repo_dir/MeetingEngine/Sources/MeetingEngine/Audio/SharedAudioEngine.swift"
     "$repo_dir/MeetingEngine/Sources/MeetingEngine/Audio/SharedAudioEngine+LiveKit.swift"
+    "$repo_dir/MeetingEngine/Sources/MeetingEngine/Audio/SharedGuestMeetingAudio.swift"
+    "$repo_dir/MeetingEngine/Sources/MeetingEngine/Audio/NativeDesktopRTCPeer.swift"
+    "$repo_dir/MeetingEngine/Sources/MeetingEngine/Media/NativePeerOperations.swift"
     "$repo_dir/MeetingEngine/Sources/MeetingEngine/Audio/GuestAudioOwnerLease.swift"
     "$repo_dir/MeetingEngine/Sources/MeetingEngine/Audio/GuestAudioProfile.swift"
     "$repo_dir/MeetingEngine/Sources/MeetingEngine/Audio/SyntheticVoiceReplyPlayer.swift"
     "$repo_dir/MeetingEngine/Sources/MeetingEngine/Media/NativeVideoPixelBuffer.swift"
+    "$repo_dir/MeetingEngine/Sources/MeetingEngine/Media/NativeVideoTrackSinkQueue.swift"
 )
 extra_objects=()
 compiler_flags=()
@@ -158,14 +163,11 @@ case "$suite" in
         ;;
     external)
         sources+=(
-            "$repo_dir/MeetingEngine/Sources/MeetingEngine/Audio/NativeDesktopRTCPeer.swift"
-            "$repo_dir/MeetingEngine/Sources/MeetingEngine/Audio/SharedGuestMeetingAudio.swift"
             "$repo_dir/MeetingEngine/Sources/MeetingEngine/Core/MeetingSessionContracts.swift"
             "$repo_dir/MeetingEngine/Sources/MeetingEngine/Core/MeetingProviderAdapter.swift"
             "$repo_dir/MeetingEngine/Sources/MeetingEngine/Core/MeetingSession.swift"
             "$repo_dir/MeetingEngine/Sources/MeetingEngine/Features/MeetingFeatureServices.swift"
             "$repo_dir/MeetingEngine/Sources/MeetingEngine/Media/MeetingMediaHandles.swift"
-            "$repo_dir/MeetingEngine/Sources/MeetingEngine/Media/NativePeerOperations.swift"
             "$repo_dir/MeetingEngine/Sources/MeetingEngine/Providers/Telemost/TelemostAdapter.swift"
             "$repo_dir/MeetingEngine/Sources/MeetingEngine/Providers/TrueConf/TrueConfAdapter.swift"
             "$repo_dir/MeetingEngine/Sources/MeetingEngine/Core/MeetingWorkspaceEvent.swift"
@@ -185,7 +187,6 @@ case "$suite" in
         extra_objects+=("$bridge_obj")
         compiler_flags+=(-D DEBUG -import-objc-header "$source_dir/MacScreenCaptureBridge.h" -framework CoreMedia)
         sources+=(
-            "$repo_dir/MeetingEngine/Sources/MeetingEngine/Audio/NativeDesktopRTCPeer.swift"
             "$repo_dir/MeetingEngine/Sources/MeetingEngine/Media/PresenterCompositor.swift"
             "$repo_dir/MeetingEngine/Sources/MeetingEngine/Media/PresenterCanvasEdit.swift"
             "$source_dir/DesktopShareCapture.swift"
@@ -203,7 +204,6 @@ case "$suite" in
         extra_objects+=("$bridge_obj")
         compiler_flags+=(-D DEBUG -import-objc-header "$source_dir/MacScreenCaptureBridge.h" -framework CoreMedia)
         sources+=(
-            "$repo_dir/MeetingEngine/Sources/MeetingEngine/Audio/NativeDesktopRTCPeer.swift"
             "$repo_dir/MeetingEngine/Sources/MeetingEngine/Media/PresenterCompositor.swift"
             "$source_dir/DesktopShareCapture.swift"
             "$source_dir/Tests/NativeDesktopShareCaptureTests.swift"

@@ -221,15 +221,13 @@ final class NativeDesktopShareCapture: GuestCameraCapture, @unchecked Sendable {
         #endif
         // Cancellation may happen during composition. Once cancel() returns,
         // this shared gate guarantees that no new frame enters the RTC source.
-        let delivered: (GuestCompletion<GuestCameraInfo>?, (@Sendable (CGSize) -> Void)?, Bool)? = locked {
+        // Release the lock before calling into WebRTC so cancel() never
+        // deadlocks behind a stalled video source or capturer.
+        let delivered: (source: LKRTCVideoSource?, capturer: LKRTCVideoCapturer?, completion: GuestCompletion<GuestCameraInfo>?, resize: (@Sendable (CGSize) -> Void)?, resized: Bool)? = locked {
             guard generation == token, phase == .starting || phase == .running,
                   self.cameraPrivacyEpoch == cameraPrivacyEpoch else { return nil }
             let resized = dimensions != outputSize
-            if resized {
-                dimensions = outputSize
-                source?.adaptOutputFormat(toWidth: Int32(outputSize.width), height: Int32(outputSize.height), fps: externalFrames ? 10 : 30)
-            }
-            if let source, let capturer { source.capturer(capturer, didCapture: frame) }
+            if resized { dimensions = outputSize }
             if externalFrames {
                 hasDeliveredExternalFrame = true
                 lastDeliveredExternalRevision = extRev
@@ -238,15 +236,19 @@ final class NativeDesktopShareCapture: GuestCameraCapture, @unchecked Sendable {
                 lastDeliveredCameraPrivacyEpoch = cameraPrivacyEpoch
                 lastDeliveredExternalUptime = now
             }
-            #if DEBUG
-            testConsumer?(frame)
-            #endif
             count += 1; phase = .running
-            return (started, dimensionHandler, resized)
+            return (source, capturer, started, dimensionHandler, resized)
         }
-        guard let (completion, resize, resized) = delivered else { return }
-        if resized { resize?(outputSize) }
-        completion?.finish(.success(info(outputSize)))
+        guard let delivered else { return }
+        if delivered.resized {
+            delivered.source?.adaptOutputFormat(toWidth: Int32(outputSize.width), height: Int32(outputSize.height), fps: externalFrames ? 10 : 30)
+        }
+        if let source = delivered.source, let capturer = delivered.capturer { source.capturer(capturer, didCapture: frame) }
+        #if DEBUG
+        testConsumer?(frame)
+        #endif
+        if delivered.resized { delivered.resize?(outputSize) }
+        delivered.completion?.finish(.success(info(outputSize)))
     }
     static func compositionSize(_ size: CGSize) -> CGSize {
         guard size.width.isFinite, size.height.isFinite, size.width > 0, size.height > 0 else { return CGSize(width: 2, height: 2) }

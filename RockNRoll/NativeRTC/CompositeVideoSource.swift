@@ -16,11 +16,11 @@ final class CompositeVideoSource: @unchecked Sendable {
         lock.lock()
         guard renderers[key] == nil else { lock.unlock(); return }
         let renderer = Renderer(source: self, sink: sink); renderers[key] = renderer
-        lock.unlock(); track.add(renderer)
+        lock.unlock(); NativeVideoTrackSinkQueue.add(renderer, to: track)
     }
     func remove(_ sink: RoomFloatingVideoSink) {
         lock.lock(); let renderer = renderers.removeValue(forKey: ObjectIdentifier(sink)); lock.unlock()
-        if let renderer { track.remove(renderer) }
+        if let renderer { NativeVideoTrackSinkQueue.remove(renderer, from: track) }
     }
     private final class Renderer: NSObject, LKRTCVideoRenderer {
         weak var source: CompositeVideoSource?
@@ -32,5 +32,9 @@ final class CompositeVideoSource: @unchecked Sendable {
             sink?.renderComposite(frame, region: source.region)
         }
     }
-    deinit { renderers.values.forEach { track.remove($0) } }
+    deinit {
+        let track = self.track
+        let retired = Array(renderers.values)
+        for renderer in retired { NativeVideoTrackSinkQueue.remove(renderer, from: track) }
+    }
 }

@@ -188,4 +188,69 @@ import XCTest
         XCTAssertLessThan(elapsed, 2.0)
         XCTAssertGreaterThan(ticks, 5, "The main thread stayed responsive while subscriber teardown was blocked")
     }
+
+    func testNativeVideoTrackSinkQueueOffloadsAddAndRemoveFromMainThread() async throws {
+        final class RecordingRenderer: NSObject, LKRTCVideoRenderer, @unchecked Sendable {
+            func setSize(_ size: CGSize) {}
+            func renderFrame(_ frame: LKRTCVideoFrame?) {}
+        }
+        final class SinkRecorder: @unchecked Sendable {
+            private let lock = NSLock()
+            private var order: [String] = []
+            private var sawMain = false
+            func record(_ step: String) {
+                lock.lock()
+                order.append(step)
+                if Thread.isMainThread { sawMain = true }
+                lock.unlock()
+            }
+            var snapshot: (order: [String], sawMain: Bool) {
+                lock.lock(); defer { lock.unlock() }; return (order, sawMain)
+            }
+        }
+        let factory = LKRTCPeerConnectionFactory()
+        let track = factory.videoTrack(with: factory.videoSource(), trackId: "sink-queue-test")
+        let sink = RecordingRenderer()
+        let recorder = SinkRecorder()
+
+        let release = NativeVideoTrackSinkQueue.blockForTesting()
+        let ticks = try await mainTicks {
+            NativeVideoTrackSinkQueue.enqueueForTesting { recorder.record("before-add") }
+            NativeVideoTrackSinkQueue.add(sink, to: track)
+            NativeVideoTrackSinkQueue.enqueueForTesting { recorder.record("after-add") }
+            let tile = CompanionVideoTile(track: track, title: "Stuck sink")
+            tile.detach()
+            NativeVideoTrackSinkQueue.remove(sink, from: track)
+            NativeVideoTrackSinkQueue.enqueueForTesting { recorder.record("after-remove") }
+            try await Task.sleep(for: .milliseconds(150))
+        }
+        XCTAssertGreaterThan(ticks, 3, "MainActor must not block while video sink attach/detach queue is stalled")
+        release()
+        await NativeVideoTrackSinkQueue.drainForTesting()
+        let snapshot = recorder.snapshot
+        XCTAssertEqual(snapshot.order, ["before-add", "after-add", "after-remove"])
+        XCTAssertFalse(snapshot.sawMain)
+    }
+
+    func testStuckPublisherAndSubscriberTeardownKeepsMainResponsive() async throws {
+        let engine = NativeGuestEngine(label: "Stuck both peers")
+        let publisher = try await engine.prepareJoinForTesting()
+        let subscriber = try await engine.prepareSubscriberForTesting()
+        publisher.native.timeoutOverrideForTesting = 0.2
+        subscriber.native.timeoutOverrideForTesting = 0.2
+        let releasePublisher = publisher.native.blockForTesting()
+        let releaseSubscriber = subscriber.native.blockForTesting()
+        let started = Date()
+        var clean = false
+        let ticks = await mainTicks {
+            engine.suppressOutgoingMedia()
+            clean = await engine.leave(sendLeave: false)
+        }
+        let elapsed = Date().timeIntervalSince(started)
+        releaseSubscriber()
+        releasePublisher()
+        XCTAssertTrue(clean)
+        XCTAssertLessThan(elapsed, 3.0)
+        XCTAssertGreaterThan(ticks, 5, "MainActor stayed responsive while both peers were wedged during teardown")
+    }
 }
