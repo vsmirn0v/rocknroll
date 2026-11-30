@@ -2,6 +2,17 @@
   "schemaVersion": 1,
   "mac": [
     {
+      "build": 171,
+      "version": "0.3.0",
+      "channel": "beta",
+      "date": "2026-11-30",
+      "commit": "379590a8",
+      "items": [
+        "Fix Guest H.264 screen-share startup stall caused by immediate mute/unmute encoder reset after server acknowledgement.",
+        "Prevent main-thread UI freezes during meeting teardown by moving WebRTC video renderer attach/detach off the main thread and releasing the screen-capture lock before frame delivery."
+      ]
+    },
+    {
       "build": 170,
       "version": "0.3.0",
       "channel": "beta",
@@ -1019,6 +1030,17 @@
     }
   ],
   "ios": [
+    {
+      "build": 178,
+      "version": "0.2.0",
+      "channel": "beta",
+      "date": "2026-11-30",
+      "commit": "379590a8",
+      "items": [
+        "Fix Guest H.264 screen-share startup stall caused by immediate mute/unmute encoder reset after server acknowledgement",
+        "Prevent main-thread freezes during video teardown by moving WebRTC video renderer attach/detach off the main thread"
+      ]
+    },
     {
       "build": 176,
       "version": "0.2.0",
