@@ -147,6 +147,10 @@ import UserNotifications
     @Published private(set) var joinSettingUp = false
     /// Simultaneous meetings in join order. One talk meeting holds mic and camera.
     @Published private(set) var meetings: [NativeDesktopMeetingModel] = [] { didSet { onUpdateActivityChanged() } }
+    @Published private(set) var departingMeetingIDs: Set<UUID> = []
+    var visibleMeetings: [NativeDesktopMeetingModel] {
+        meetings.filter { !departingMeetingIDs.contains($0.sessionID) }
+    }
     @Published private(set) var talkID: UUID?
     let workspaceViewState = MeetingWorkspaceViewState()
     var talkMeeting: NativeDesktopMeetingModel? { meetings.first { $0.sessionID == talkID } }
@@ -170,6 +174,8 @@ import UserNotifications
     private var leavingAll = false { didSet { refreshPreparing() } }
     /// A join asked for while another was setting up; it starts right after.
     private var queuedJoin: (@MainActor () -> Void)?
+    /// An interactive user join asked for while a meeting leave is draining in the background.
+    private var pendingJoinAfterLeave: (@MainActor () -> Void)?
     private var scheduledJoinID: UUID?
     private var statusItem: NSStatusItem?
     private var statusIconLive: Bool?
@@ -709,7 +715,18 @@ import UserNotifications
         guard mayAdmitMeeting() else {
             scheduled?.finish(); error = meetingAdmissionError() ?? L("An update is being installed. Please try again after Rock'N'Roll for Mac restarts."); return
         }
-        guard leaveTask == nil, meetingLeaves.isEmpty, !shutdownBlocked else { scheduled?.finish(); return }
+        guard leaveTask == nil, !shutdownBlocked else { scheduled?.finish(); return }
+        if !meetingLeaves.isEmpty {
+            // Preserve timed-out join cleanup & scheduled-join barriers; queue interactive user joins after instant leave.
+            guard joinTasks.isEmpty, scheduled == nil else { scheduled?.finish(); return }
+            pendingJoinAfterLeave = { [weak self] in
+                self?.join(url, engine: known, title: title, eventID: eventID, quiet: quiet, nameOverride: nameOverride,
+                           workspaceID: workspaceID, historyRejoinID: historyRejoinID, startNewHistory: startNewHistory,
+                           invitationCopiedOnJoin: invitationCopiedOnJoin)
+            }
+            refreshPreparing()
+            return
+        }
         // Calendar automation never adds a second meeting; a reminder's Join does.
         if scheduled != nil, preparing || !meetings.isEmpty { scheduled?.finish(); return }
         if joinSettingUp {
@@ -1175,7 +1192,7 @@ import UserNotifications
         if let leaveTask { return await leaveTask.value }
         scheduleTransitionTask?.cancel(); scheduleTransitionTask = nil
         let pending = Array(joinTasks.values)
-        queuedJoin = nil; joinGeneration = UUID(); leavingAll = true
+        queuedJoin = nil; pendingJoinAfterLeave = nil; joinGeneration = UUID(); leavingAll = true
         let cleanup = Task { @MainActor in
             for task in pending { task.cancel() }
             for task in pending { await task.value }
@@ -1187,7 +1204,7 @@ import UserNotifications
         return clean
     }
     private func refreshPreparing() {
-        let busy = !joinTasks.isEmpty || leavingAll
+        let busy = !joinTasks.isEmpty || leavingAll || pendingJoinAfterLeave != nil
         if preparing != busy {
             preparing = busy
             if !busy { library.calendar.reminders.refreshPresentation() }
@@ -1620,15 +1637,24 @@ import UserNotifications
         let id = model.sessionID
         if let task = meetingLeaves[id] { return await task.value }
         for (joinID, owner) in joinModels where owner == ObjectIdentifier(model) { joinTasks[joinID]?.cancel() }
+        let leftAt = library.calendar.currentTime
+        departingMeetingIDs.insert(id)
+        attention.noteLeave(model)
+        let modelLeaveTask = model.startLeave()
+        meetingWindows.removeValue(forKey: id)?.close()
+        if selectedMeetingID == id {
+            selectedMeetingID = (visibleMeetings.first { $0.sessionID == talkID } ?? visibleMeetings.last)?.sessionID
+        }
+        synchronizeMeetingPresentation()
+        refreshMenu()
+        objectWillChange.send()
         let task = Task { @MainActor () -> Bool in
-            let leftAt = library.calendar.currentTime
-            attention.noteLeave(model)
             // Local durable flushes are part of leaving; Obsidian export stays queued.
             let noteSessionIDs = Set([id, model.workspaceSessionID, model.activeNoteSessionID] + model.segments.map(\.sessionID))
             for noteSessionID in noteSessionIDs {
                 await attention.store.notes.flush(sessionID: noteSessionID)
             }
-            let clean = await model.leave()
+            let clean = await modelLeaveTask.value
             guard self.meetings.contains(where: { $0 === model }) else {
                 await self.pendingSessionCreates[id]?.value
                 await self.attention.store.meetingLibrary.endSession(id, endedAt: leftAt, awaitingOutcome: false)
@@ -1666,6 +1692,17 @@ import UserNotifications
         meetingLeaves[id] = task
         let clean = await task.value
         meetingLeaves[id] = nil
+        departingMeetingIDs.remove(id)
+        objectWillChange.send()
+        refreshMenu()
+        if shutdownBlocked {
+            pendingJoinAfterLeave = nil
+            refreshPreparing()
+        } else if meetingLeaves.isEmpty, leaveTask == nil, let nextJoin = pendingJoinAfterLeave {
+            pendingJoinAfterLeave = nil
+            refreshPreparing()
+            nextJoin()
+        }
         return clean
     }
     /// Serializes every talk-role move. The previous talk meeting must confirm it
@@ -1707,8 +1744,8 @@ import UserNotifications
         host.show()
         refreshMenu()
     }
-    var selectedMeeting: NativeDesktopMeetingModel? { meetings.first { $0.sessionID == selectedMeetingID } }
-    var embeddedMeetings: [NativeDesktopMeetingModel] { meetings.filter { meetingWindows[$0.sessionID]?.isEmbedded == true } }
+    var selectedMeeting: NativeDesktopMeetingModel? { visibleMeetings.first { $0.sessionID == selectedMeetingID } }
+    var embeddedMeetings: [NativeDesktopMeetingModel] { visibleMeetings.filter { meetingWindows[$0.sessionID]?.isEmbedded == true } }
     func isDetached(_ model: NativeDesktopMeetingModel) -> Bool { meetingWindows[model.sessionID]?.detached == true }
     /// A meeting not shown in the main window is audio only: the sidebar rows are
     /// the ambient status surface, and floating video is an explicit opt-in
@@ -1726,7 +1763,7 @@ import UserNotifications
                 if section == .home { startSupportHomeVisit() }
                 #endif
             case .meeting(let id)?:
-                guard let model = meetings.first(where: { $0.sessionID == id }) else { return }
+                guard let model = visibleMeetings.first(where: { $0.sessionID == id }) else { return }
                 selectSidebarMeeting(model)
             case nil: break
             }
@@ -1737,7 +1774,7 @@ import UserNotifications
         showMeeting(model)
     }
     func presentEmbedded(_ model: NativeDesktopMeetingModel) {
-        guard meetings.contains(where: { $0 === model }) else { return }
+        guard visibleMeetings.contains(where: { $0 === model }) else { return }
         objectWillChange.send()
         workspaceViewState.focusedID = model.sessionID
         if selectedMeetingID != model.sessionID { selectedMeetingID = model.sessionID }
@@ -1785,11 +1822,11 @@ import UserNotifications
     func synchronizeMeetingPresentation() {
         let visible = window.map { $0.isVisible && !$0.isMiniaturized && $0.occlusionState.contains(.visible) } ?? false
         let shown = visible ? selectedMeeting : nil
-        for model in meetings {
+        for model in visibleMeetings {
             meetingWindows[model.sessionID]?.synchronizeEmbedded(shown: model === shown)
         }
         // Detached hosts decide their own presentation, including the streaming cap.
-        for model in meetings where isDetached(model) {
+        for model in visibleMeetings where isDetached(model) {
             meetingWindows[model.sessionID]?.synchronizePresentation()
         }
     }
@@ -2005,23 +2042,24 @@ import UserNotifications
         }.store(in: &subscriptions)
     }
     private func refreshMenu() {
-        guard library.calendar.keepInMenuBar || !meetings.isEmpty || preparing else {
+        let shownMeetings = visibleMeetings
+        guard library.calendar.keepInMenuBar || !shownMeetings.isEmpty || preparing else {
             if let statusItem { NSStatusBar.system.removeStatusItem(statusItem) }
             statusItem = nil; statusIconLive = nil; return
         }
         if statusItem == nil {
             statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         }
-        if statusIconLive != !meetings.isEmpty {
-            statusIconLive = !meetings.isEmpty
-            statusItem?.button?.image = NativeDesktopStatusIcon.image(live: !meetings.isEmpty)
+        if statusIconLive != !shownMeetings.isEmpty {
+            statusIconLive = !shownMeetings.isEmpty
+            statusItem?.button?.image = NativeDesktopStatusIcon.image(live: !shownMeetings.isEmpty)
         }
         let menu = NSMenu()
         func item(_ title: String, _ action: Selector) {
             let row = NSMenuItem(title: title, action: action, keyEquivalent: ""); row.target = self; menu.addItem(row)
         }
-        if meetings.count > 1 {
-            for model in meetings {
+        if shownMeetings.count > 1 {
+            for model in shownMeetings {
                 let row = NSMenuItem(title: model.title + " · " + Self.statusText(model), action: nil, keyEquivalent: "")
                 let actions = NSMenu()
                 func action(_ title: String, _ selector: Selector) {
@@ -2035,10 +2073,10 @@ import UserNotifications
                 row.submenu = actions; menu.addItem(row)
             }
             item(L("Leave all meetings"), #selector(leaveAllFromMenu))
-        } else if let meeting {
-            menu.addItem(withTitle: meeting.title, action: nil, keyEquivalent: "")
+        } else if let sole = shownMeetings.first(where: { $0.sessionID == talkID }) ?? shownMeetings.last {
+            menu.addItem(withTitle: sole.title, action: nil, keyEquivalent: "")
             item(L("Show meeting"), #selector(openMeeting))
-            item(meeting.snapshot.microphoneOn ? L("Mute") : L("Unmute"), #selector(toggleMic))
+            item(sole.snapshot.microphoneOn ? L("Mute") : L("Unmute"), #selector(toggleMic))
             item(L("Leave"), #selector(leaveFromMenu))
         } else if let next = library.calendar.suggestedMenuMeeting {
             menu.addItem(withTitle: next.title, action: nil, keyEquivalent: "")
@@ -2075,7 +2113,7 @@ import UserNotifications
         menu.addItem(.separator())
         let home = NSMenuItem(title: L("Home"), action: #selector(showHomeItem), keyEquivalent: "0")
         home.target = self; menu.addItem(home)
-        for (index, model) in meetings.enumerated() {
+        for (index, model) in visibleMeetings.enumerated() {
             let row = NSMenuItem(title: model.title, action: #selector(showMeetingItem(_:)), keyEquivalent: index < 9 ? "\(index + 1)" : "")
             row.target = self; row.representedObject = model.sessionID
             row.image = NSImage(systemSymbolName: Self.statusSymbol(model), accessibilityDescription: Self.statusText(model))

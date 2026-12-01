@@ -180,7 +180,7 @@ struct JoinView: View {
                         busy: busy, onJoin: model.joinCalendarMeeting, onSettings: { activeSheet = .settings },
                         home: true, excluded: Set(homeSnapshot.items.compactMap { $0.calendar?.id }),
                         onShowAll: { activeSheet = .agenda }, homeMeetings: homeSnapshot.calendarItems, homeNow: homeLayoutNow,
-                        homeState: homeSnapshot.calendarState)
+                        homeState: homeSnapshot.calendarState, joiningURL: model.joiningInvitationURL)
                     secondarySections
                 }
                 .coordinateSpace(name: "home.main")
@@ -229,6 +229,7 @@ struct JoinView: View {
                         activeSheet = .workspace(.ask)
                     }
                 )
+                joiningBanner
                 automaticJoinBanner
                 if showingUndo {
                     Button(L("Room removed · Undo")) {
@@ -645,11 +646,34 @@ struct JoinView: View {
             Section {
                 ForEach(homeSnapshot.items) { item in
                     HomeMeetingCard(item: item, now: homeNow, calendar: calendar, history: history,
-                        continuation: continuation, busy: busy, onJoin: model.joinCalendarMeeting,
+                        continuation: continuation, busy: busy, isJoining: model.isJoiningInvitation(item.invitation),
+                        onJoin: model.joinCalendarMeeting,
                         onStale: { staleContinuation = $0; confirmingStaleContinuation = true })
                         .homeAnchor("urgent." + item.id.homeAnchorID)
                 }
             }
+        }
+    }
+    @ViewBuilder private var joiningBanner: some View {
+        if model.hasActiveJoinTask {
+            HStack(spacing: 10) {
+                ProgressView()
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(model.joiningTitle ?? L("Joining…"))
+                        .font(.subheadline.weight(.semibold))
+                        .lineLimit(1)
+                    Text(model.status)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+                Spacer(minLength: 8)
+                Button(L("Cancel")) { model.cancelJoining() }
+                    .buttonStyle(.borderless)
+            }
+            .padding(12)
+            .background(ControlChromeBackground())
+            .accessibilityIdentifier("home.joining-banner")
         }
     }
     @ViewBuilder private var automaticJoinBanner: some View {
@@ -1026,7 +1050,7 @@ struct JoinView: View {
             Form {
                 CalendarAgendaView(calendar: calendar, history: history, continuation: continuation,
                     busy: busy, onJoin: { activeSheet = nil; model.joinCalendarMeeting($0) },
-                    onSettings: { agendaSettings = true })
+                    onSettings: { agendaSettings = true }, joiningURL: model.joiningInvitationURL)
             }
             .navigationTitle(L("Upcoming meetings")).navigationBarTitleDisplayMode(.inline)
             .navigationDestination(isPresented: $agendaSettings) { CalendarSettingsView(calendar: calendar) }
@@ -1094,6 +1118,7 @@ struct JoinView: View {
             ForEach(wide || showingAllFavorites ? rooms : Array(rooms.prefix(3))) { room in
                 FavoriteRoomRow(room: room, presentation: RoomRowPresentation(room: room, calendar: calendar), tint: UIColor(linkAccent),
                     history: history, drag: favoriteDrag,
+                    isJoining: model.isJoiningInvitation(room.invitationURL), isDisabled: busy,
                     onJoin: { model.rejoin(room) }, onRename: { startRename(room) },
                     onStar: { model.toggleStar(room) }, onOriginalName: { model.setAlias(nil, for: room) })
                 .homeAnchor("favorite." + room.id)
@@ -1121,13 +1146,22 @@ struct JoinView: View {
         Section {
             ForEach(rooms) { room in
                 let presentation = RoomRowPresentation(room: room, calendar: calendar)
+                let joiningRow = model.isJoiningInvitation(room.invitationURL)
                 HStack(spacing: 10) {
                     Button { model.rejoin(room) } label: {
-                        RoomRowText(presentation: presentation)
-                        .frame(maxWidth: .infinity, alignment: .leading)
+                        HStack(spacing: 8) {
+                            RoomRowText(presentation: presentation)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                            if joiningRow {
+                                ProgressView()
+                                    .controlSize(.small)
+                            }
+                        }
                         .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
+                    .disabled(busy)
+                    .opacity(busy && !joiningRow ? 0.5 : 1)
                     .accessibilityLabel(L("Rejoin %@ on %@", room.displayTitle, room.invitationURL.host() ?? L("meeting website")))
                     .accessibilityValue(presentation.details)
                     .contextMenu {

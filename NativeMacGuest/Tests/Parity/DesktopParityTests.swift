@@ -2374,4 +2374,67 @@ private final class DesktopActivitySpy: NSUserActivity {
 
         _ = await model.leave()
     }
+
+    func testLeavingMeetingDismissesUIImmediatelyAndQueuesNextInteractiveJoin() async throws {
+        let preferences = UserDefaults(suiteName: "native-instant-leave-\(UUID())")!
+        let history = RoomHistoryStore(storage: DesktopMemoryStorage())
+        let library = NativeDesktopLibrary(preferences: preferences, history: history, syncStorage: DesktopMemoryStorage())
+        library.displayName = "Instant Leave"
+
+        var created = 0
+        var leaveContinuation: CheckedContinuation<Bool, Never>?
+        let firstEngine = DesktopTestEngine()
+        firstEngine.onLeaveCleanup = {
+            await withCheckedContinuation { leaveContinuation = $0 }
+        }
+        let secondEngine = DesktopTestEngine()
+
+        let workspace = NativeDesktopWorkspace(
+            library: library,
+            detect: { _ in .verified(.guest(endpoint: self.url)) },
+            makeMeeting: { destination, name, title, quiet in
+                created += 1
+                let engine = created == 1 ? firstEngine : secondEngine
+                return NativeDesktopMeetingModel(
+                    destination: destination,
+                    name: name,
+                    title: title,
+                    quiet: quiet,
+                    engine: engine,
+                    joinReadiness: .init(microphone: .off, camera: .off),
+                    power: joinTestPower()
+                )
+            },
+            attention: desktopTestAttention()
+        )
+
+        workspace.join(url, engine: .guest)
+        try await spin { workspace.visibleMeetings.count == 1 && workspace.selectedMeeting?.connected == true }
+        let first = try XCTUnwrap(workspace.selectedMeeting)
+
+        let leaveTask = Task { @MainActor in
+            await workspace.leave(first)
+        }
+        try await spin { leaveContinuation != nil }
+
+        // Even before backend cleanup completes, the leaving meeting is dismissed from UI immediately.
+        XCTAssertTrue(workspace.visibleMeetings.isEmpty)
+        XCTAssertNil(workspace.selectedMeeting)
+        XCTAssertTrue(first.isClosed)
+
+        // Starting another user join while leave is still draining queues it cleanly instead of dropping it.
+        let replacement = URL(string: "https://example.test/calls/next-room")!
+        workspace.join(replacement, engine: .guest)
+        XCTAssertTrue(workspace.preparing)
+        XCTAssertEqual(created, 1)
+
+        leaveContinuation?.resume(returning: true)
+        leaveContinuation = nil
+        let clean = await leaveTask.value
+        XCTAssertTrue(clean)
+
+        try await spin { created == 2 && workspace.visibleMeetings.count == 1 && workspace.selectedMeeting?.connected == true && !workspace.preparing }
+        XCTAssertEqual(workspace.selectedMeeting?.invitation, replacement)
+        _ = await workspace.leave()
+    }
 }

@@ -114,8 +114,8 @@ struct NativeDesktopHomeView: View {
         HStack {
             if item == .workspace {
                 Label(L("Live"), systemImage: item.symbol)
-                if !workspace.meetings.isEmpty {
-                    Text(workspace.meetings.count.formatted()).font(.caption).foregroundStyle(.secondary)
+                if !workspace.visibleMeetings.isEmpty {
+                    Text(workspace.visibleMeetings.count.formatted()).font(.caption).foregroundStyle(.secondary)
                 }
             } else {
                 Label(item == .recent ? L("Recent rooms") : L(item.rawValue), systemImage: item.symbol)
@@ -127,9 +127,9 @@ struct NativeDesktopHomeView: View {
     private var sidebar: some View {
         VStack(spacing: 0) {
             List(selection: Binding(get: { workspace.sidebarSelection }, set: { workspace.sidebarSelection = $0 })) {
-                if !workspace.meetings.isEmpty {
-                    Section(workspace.meetings.count == 1 ? L("In meeting") : L("Meetings")) {
-                        ForEach(workspace.meetings, id: \.sessionID) { model in
+                if !workspace.visibleMeetings.isEmpty {
+                    Section(workspace.visibleMeetings.count == 1 ? L("In meeting") : L("Meetings")) {
+                        ForEach(workspace.visibleMeetings, id: \.sessionID) { model in
                             NativeDesktopLiveMeetingControls(workspace: workspace, model: model, inSidebar: true)
                                 .tag(NativeDesktopSidebarItem.meeting(model.sessionID))
                         }
@@ -248,7 +248,7 @@ struct NativeDesktopHomeView: View {
             scheduleSpeechModelUpgradePromptIfNeeded()
         }
         .onChange(of: blocksScheduledJoining) { library.calendar.setScheduledUIBlocked($0); refreshHome() }
-        .onChange(of: workspace.meetings.isEmpty) { empty in
+        .onChange(of: workspace.visibleMeetings.isEmpty) { empty in
             if !empty && showingSpeechModelUpgradePrompt {
                 suppressSpeechPromptDismissPersistence = true
                 showingSpeechModelUpgradePrompt = false
@@ -823,7 +823,7 @@ struct NativeDesktopHomeView: View {
             guard NSApp.isActive,
                   workspace.selection == .home,
                   ListenModelStore.shared.shouldPresentUpgradePromptOnBoot,
-                  workspace.meetings.isEmpty,
+                  workspace.visibleMeetings.isEmpty,
                   workspace.selectedMeeting == nil,
                   !workspace.preparing,
                   !workspace.joinSettingUp,
@@ -1284,7 +1284,7 @@ struct NativeDesktopLiveMeetingControls: View {
     private var moving: Bool { model.microphoneStarting }
     private var subtitle: String {
         if model.voiceReplyActive { return L("Playing a voice reply…") }
-        if moving { return workspace.meetings.count > 1 ? L("Moving microphone…") : L("Starting microphone…") }
+        if moving { return workspace.visibleMeetings.count > 1 ? L("Moving microphone…") : L("Starting microphone…") }
         return model.connected ? NativeDesktopWorkspace.statusText(model) + " · " + L("%ld participants", model.participants.count)
             : L(model.snapshot.phase.rawValue.capitalized)
     }

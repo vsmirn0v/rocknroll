@@ -571,10 +571,16 @@ public enum SharedAudioEngineError: LocalizedError, Equatable {
             attachment.markDetached()
             if attachments.isEmpty, shouldPrepareForegroundInput, let module {
                 _ = await applyOutputLocked()
-                let prepared = await module.prepareIdleInput(timeout: timeouts.activation)
-                foregroundPrepared = prepared
                 moduleMuted = true
-                if prepared { rebuilding = false }
+                if foregroundPrepareDelay != nil {
+                    cancelIdleTimers()
+                    foregroundPrepared = false
+                    scheduleForegroundPreparation()
+                } else {
+                    let prepared = await module.prepareIdleInput(timeout: timeouts.activation)
+                    foregroundPrepared = prepared
+                    if prepared { rebuilding = false }
+                }
             } else if attachments.isEmpty {
                 if await !retireIdleLocked() { hardwareStopFailed = true }
             } else {

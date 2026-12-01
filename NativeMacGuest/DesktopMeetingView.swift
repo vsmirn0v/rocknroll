@@ -1667,7 +1667,7 @@ struct NativeDesktopListeningBanner: View {
     @ObservedObject var workspace: NativeDesktopWorkspace
     @ObservedObject var model: NativeDesktopMeetingModel
     var body: some View {
-        if workspace.meetings.count > 1, !model.ownsMicrophone, let talk = workspace.talkMeeting, talk !== model, talk.snapshot.microphoneOn {
+        if workspace.visibleMeetings.count > 1, !model.ownsMicrophone, let talk = workspace.talkMeeting, talk !== model, talk.snapshot.microphoneOn {
             HStack(spacing: 10) {
                 Image(systemName: "ear").foregroundStyle(.secondary)
                 Text(L("Your microphone is on in “%@”. Unmute to talk here instead.", talk.title)).font(.callout).lineLimit(2)
@@ -1744,11 +1744,11 @@ struct NativeDesktopMeetingsButton: View {
     let current: NativeDesktopMeetingModel
     @State private var open = false
     var body: some View {
-        if workspace.meetings.count > 1 {
+        if workspace.visibleMeetings.count > 1 {
             Button { open.toggle() } label: {
-                HStack(spacing: 4) { Image(systemName: "rectangle.stack"); Text("\(workspace.meetings.count)").font(.caption).monospacedDigit() }
+                HStack(spacing: 4) { Image(systemName: "rectangle.stack"); Text("\(workspace.visibleMeetings.count)").font(.caption).monospacedDigit() }
                     .frame(height: 30).padding(.horizontal, 6)
-            }.buttonStyle(.plain).help(L("Meetings")).accessibilityLabel(L("Meetings: %d", workspace.meetings.count))
+            }.buttonStyle(.plain).help(L("Meetings")).accessibilityLabel(L("Meetings: %d", workspace.visibleMeetings.count))
                 .accessibilityIdentifier("meetings.switcher")
                 .popover(isPresented: $open, arrowEdge: .bottom) {
                     NativeDesktopMeetingsPopover(workspace: workspace, current: current, close: { open = false })
@@ -1765,7 +1765,7 @@ struct NativeDesktopMeetingsPopover: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
             Text(L("Meetings")).font(.headline).padding(.bottom, 6)
-            ForEach(Array(workspace.meetings.enumerated()), id: \.element.sessionID) { index, model in
+            ForEach(Array(workspace.visibleMeetings.enumerated()), id: \.element.sessionID) { index, model in
                 NativeDesktopMeetingRow(workspace: workspace, model: model, index: index, current: model === current, close: close)
             }
             Divider().padding(.vertical, 6)
@@ -1783,7 +1783,7 @@ struct NativeDesktopMeetingsPopover: View {
                 }
             } else {
                 Button(L("Leave all meetings")) {
-                    if workspace.meetings.count > 1 {
+                    if workspace.visibleMeetings.count > 1 {
                         confirmLeaveAll = true
                     } else {
                         close()

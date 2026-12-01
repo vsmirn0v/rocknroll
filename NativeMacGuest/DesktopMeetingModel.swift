@@ -2685,6 +2685,9 @@ import UniformTypeIdentifiers
             catch { if !Task.isCancelled { demandKey = nil } }
         }
     }
+    @discardableResult func startLeave() -> Task<Bool, Never> {
+        beginLeave()
+    }
     func leave() async -> Bool {
         await beginLeave().value
     }

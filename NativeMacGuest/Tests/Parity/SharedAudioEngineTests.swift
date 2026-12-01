@@ -877,6 +877,33 @@ import XCTest
         XCTAssertEqual(module.log, ["prepare-idle"])
     }
 
+    func testForegroundPrepareDelayDetachReturnsImmediatelyAndPreparesAsynchronously() async throws {
+        let module = FakeModule()
+        let engine = SharedAudioEngine(
+            grace: .milliseconds(50),
+            foregroundPrepareDelay: .milliseconds(60),
+            authorized: { true },
+            reportFailedStop: {}
+        ) { module }
+        engine.setForeground(true, microphone: true)
+        let attachment = try await engine.attach(meetingID: UUID())
+
+        var prepareContinuation: CheckedContinuation<Bool, Never>?
+        module.onPrepareIdleAsync = {
+            await withCheckedContinuation { prepareContinuation = $0 }
+        }
+
+        ok(await attachment.detach())
+        XCTAssertNil(prepareContinuation, "Live detach must return immediately without blocking on prepareIdleInput")
+
+        try await spin { prepareContinuation != nil }
+        prepareContinuation?.resume(returning: true)
+        prepareContinuation = nil
+        await engine.waitForWork()
+        XCTAssertTrue(module.log.contains("prepare-idle"))
+        ok(await engine.shutdownIdle())
+    }
+
     private func ok(_ value: Bool, _ message: String = "", file: StaticString = #filePath, line: UInt = #line) {
         XCTAssertTrue(value, message, file: file, line: line)
     }
@@ -908,6 +935,7 @@ private final class DiagnosticSender: MeetingAudioSender {
     var onUnmute: (() -> Void)?
     var onActivate: (() -> Void)?
     var onRecover: (() -> Void)?
+    var onPrepareIdleAsync: (() async -> Bool)?
     var participationGraph: GuestVoiceReplyGraph?
     private var sink: ((AVAudioPCMBuffer) -> Void)?
     lazy var factory = LKRTCPeerConnectionFactory(encoderFactory: LKRTCDefaultVideoEncoderFactory(), decoderFactory: LKRTCDefaultVideoDecoderFactory())
@@ -915,6 +943,9 @@ private final class DiagnosticSender: MeetingAudioSender {
     func deliver(_ buffer: AVAudioPCMBuffer) { sink?(buffer) }
     func prepareIdleInput(timeout: TimeInterval) async -> Bool {
         log.append("prepare-idle"); guard !failActivation else { return false }
+        if let onPrepareIdleAsync {
+            guard await onPrepareIdleAsync() else { return false }
+        }
         muted = true; permitted = true; active = true; return true
     }
     func releaseIdleInput(timeout: TimeInterval) async -> Bool {

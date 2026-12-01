@@ -14,6 +14,7 @@ struct CalendarAgendaView: View {
     var homeMeetings: [CalendarMeeting]? = nil
     var homeNow: Date? = nil
     var homeState: HomeCalendarState? = nil
+    var joiningURL: URL? = nil
     @State private var expanded = false
     @Environment(\.dynamicTypeSize) private var textSize
     @ScaledMetric(relativeTo: .body) private var titleHeight = 23.0
@@ -78,6 +79,11 @@ struct CalendarAgendaView: View {
             }.buttonStyle(.plain).disabled(busy || available == nil)
             .accessibilityLabel(L("Join %@", meeting.title)).accessibilityIdentifier("calendar.join." + meeting.id)
             .accessibilityValue([time(meeting), meeting.roomIdentity?.displayDetails ?? ""].joined(separator: ". "))
+            if let url = meeting.invitation, joiningURL == url {
+                ProgressView()
+                    .controlSize(.small)
+                    .padding(.trailing, 4)
+            }
             if let url = meeting.invitation {
                 let favorite = history.matching(url, engine: meeting.engine)
                 Button {
@@ -172,10 +178,18 @@ struct CalendarAgendaView: View {
                     else if meeting.invitation == nil { calendar.choosingMeeting = meeting }
                     else { onJoin(meeting) }
                 } label: {
-                    Label(active.map { $0.isSharingScreen ? L("Move here and stop sharing") : L("Continue on this device") } ??
-                          (meeting.invitation == nil ? L("Choose room") : L("Join")),
-                          systemImage: meeting.invitation == nil ? "link" : "video")
+                    if let url = meeting.invitation, joiningURL == url {
+                        HStack(spacing: 6) {
+                            ProgressView().controlSize(.small)
+                            Text(L("Joining…"))
+                        }
                         .frame(minHeight: 44)
+                    } else {
+                        Label(active.map { $0.isSharingScreen ? L("Move here and stop sharing") : L("Continue on this device") } ??
+                              (meeting.invitation == nil ? L("Choose room") : L("Join")),
+                              systemImage: meeting.invitation == nil ? "link" : "video")
+                            .frame(minHeight: 44)
+                    }
                 }
                 .buttonStyle(.borderless)
                 .disabled(busy)

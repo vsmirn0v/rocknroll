@@ -10,6 +10,8 @@ struct FavoriteRoomRow: UIViewRepresentable {
     let tint: UIColor
     let history: RoomHistoryStore
     let drag: FavoriteDragState
+    var isJoining: Bool = false
+    var isDisabled: Bool = false
     let onJoin: () -> Void
     let onRename: () -> Void
     let onStar: () -> Void
@@ -35,6 +37,7 @@ final class FavoriteRoomControl: UIView, UIDragInteractionDelegate, UIDropIntera
     private let title = UILabel()
     private let subtitle = UILabel()
     private let location = UILabel()
+    private let spinner = UIActivityIndicatorView(style: .medium)
     private let star = UIButton(type: .system)
     private var content: FavoriteRoomRow?
     private var pressedContent: FavoriteRoomRow?
@@ -51,10 +54,15 @@ final class FavoriteRoomControl: UIView, UIDragInteractionDelegate, UIDropIntera
         slotHeights = [title, subtitle, location].map { $0.heightAnchor.constraint(equalToConstant: 1) }
         NSLayoutConstraint.activate(slotHeights)
         updateTypography()
+        spinner.hidesWhenStopped = true
+        spinner.isHidden = true
+        spinner.isUserInteractionEnabled = false
+        spinner.setContentHuggingPriority(.required, for: .horizontal)
+        spinner.setContentCompressionResistancePriority(.required, for: .horizontal)
         let text = UIStackView(arrangedSubviews: [title, subtitle, location])
         text.axis = .vertical; text.spacing = 3; text.isUserInteractionEnabled = false
         join.addSubview(text)
-        let row = UIStackView(arrangedSubviews: [join, star])
+        let row = UIStackView(arrangedSubviews: [join, spinner, star])
         row.alignment = .center; row.spacing = 10
         addSubview(row)
         row.translatesAutoresizingMaskIntoConstraints = false; text.translatesAutoresizingMaskIntoConstraints = false
@@ -73,6 +81,7 @@ final class FavoriteRoomControl: UIView, UIDragInteractionDelegate, UIDropIntera
         join.isAccessibilityElement = true; join.accessibilityTraits = .button
         join.activate = { [weak self] in
             guard let self, let content = self.content, content.drag.session == nil,
+                  !content.isDisabled, !content.isJoining,
                   content.history.rooms.contains(where: { $0.id == content.room.id }) else { return false }
             content.onJoin(); return true
         }
@@ -86,8 +95,18 @@ final class FavoriteRoomControl: UIView, UIDragInteractionDelegate, UIDropIntera
     func configure(_ content: FavoriteRoomRow) {
         if let pressedContent, pressedContent.room.id != content.room.id { joinCancelled() }
         self.content = content
-        title.text = content.presentation.title; subtitle.text = content.presentation.timing
+        title.text = content.presentation.title
+        subtitle.text = content.isJoining ? L("Joining…") : content.presentation.timing
         location.text = content.presentation.location
+        if content.isJoining {
+            spinner.isHidden = false
+            spinner.startAnimating()
+        } else {
+            spinner.stopAnimating()
+            spinner.isHidden = true
+        }
+        join.isEnabled = !content.isDisabled && !content.isJoining
+        join.alpha = content.isDisabled && !content.isJoining ? 0.5 : 1.0
         star.setImage(UIImage(systemName: "star.fill"), for: .normal); star.tintColor = content.tint
         join.accessibilityLabel = L("Rejoin %@ on %@", content.room.displayTitle,
                                     content.room.invitationURL.host() ?? L("meeting website"))
@@ -124,12 +143,17 @@ final class FavoriteRoomControl: UIView, UIDragInteractionDelegate, UIDropIntera
             slotHeights[index].constant = ceil(label.font.lineHeight) * CGFloat(lines) + 2
         }
     }
-    @objc private func joinPressed() { pressedContent = content; cancelledPress = false }
+    @objc private func joinPressed() {
+        guard let content, !content.isDisabled, !content.isJoining else { return }
+        pressedContent = content
+        cancelledPress = false
+    }
     @objc private func joinCancelled() { pressedContent = nil; cancelledPress = true }
 
     @objc private func joinTapped() {
         defer { pressedContent = nil; cancelledPress = false }
         guard !cancelledPress, let content = pressedContent ?? content, content.drag.session == nil,
+              !content.isDisabled, !content.isJoining,
               content.history.rooms.contains(where: { $0.id == content.room.id }) else { return }
         content.onJoin()
     }

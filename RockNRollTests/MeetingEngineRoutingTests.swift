@@ -9,17 +9,35 @@ final class MeetingEngineRoutingTests: XCTestCase {
     final class Proof: URLProtocol {
         enum Mode { case community, guest, both, unknown }
         static var mode = Mode.community
+        static var probeRequests = 0
+        static var probeDelay: TimeInterval = 0
+        static func reset() {
+            probeRequests = 0
+            probeDelay = 0
+        }
         override class func canInit(with request: URLRequest) -> Bool { true }
         override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
         override func startLoading() {
-            let metadata = request.url?.path.hasPrefix("/api/") == true
+            Self.probeRequests += 1
+            let delay = Self.probeDelay
+            let url = request.url!
+            let metadata = url.path.hasPrefix("/api/") == true
             let status = Self.mode == .unknown || (!metadata && Self.mode == .community) ||
                 (metadata && Self.mode == .guest) ? 404 : 200
             let json = metadata ? "{\"id\":\"team\",\"title\":\"Room\",\"community\":\"Group\",\"description\":\"\",\"engine\":\"livekit\",\"join_protocol\":\"rocknroll-v1\"}" :
                 "{\"fixture\":{\"serverUrl\":\"https://backend.example.test\"}}"
-            client?.urlProtocol(self, didReceive: HTTPURLResponse(url: request.url!, statusCode: status,
-                httpVersion: "HTTP/1.1", headerFields: ["Content-Type": "application/json"])!, cacheStoragePolicy: .notAllowed)
-            client?.urlProtocol(self, didLoad: Data(json.utf8)); client?.urlProtocolDidFinishLoading(self)
+            let deliver: @Sendable () -> Void = { [weak self] in
+                guard let self else { return }
+                self.client?.urlProtocol(self, didReceive: HTTPURLResponse(url: url, statusCode: status,
+                    httpVersion: "HTTP/1.1", headerFields: ["Content-Type": "application/json"])!, cacheStoragePolicy: .notAllowed)
+                self.client?.urlProtocol(self, didLoad: Data(json.utf8))
+                self.client?.urlProtocolDidFinishLoading(self)
+            }
+            if delay > 0 {
+                DispatchQueue.global().asyncAfter(deadline: .now() + delay, execute: deliver)
+            } else {
+                deliver()
+            }
         }
         override func stopLoading() {}
     }
@@ -309,6 +327,60 @@ final class MeetingEngineRoutingTests: XCTestCase {
         complete?(.joined)
         XCTAssertEqual(model.history.rooms.first?.title, meeting.title)
         XCTAssertEqual(model.history.rooms.first?.joinURL, url)
+        withExtendedLifetime(container) {}
+    }
+
+    func testSavedGuestFavoriteSkipsEngineDetectorProbesAndStartsImmediately() async throws {
+        Proof.reset()
+        Proof.mode = .unknown
+        let (model, container) = make()
+        let guestURL = URL(string: "https://meeting.example.test/calls/favorite-room")!
+        model.history.saveFavorite(url: guestURL, title: "Favorite Room", engine: .guest)
+        let started = expectation(description: "Saved guest favorite starts transport without discovery")
+        var complete: ((CallEvent) -> Void)?
+        model.joinTransportForTesting = { target, callback in
+            XCTAssertEqual(target.engineKind, .guest)
+            XCTAssertEqual(target.invitationURL, guestURL)
+            complete = callback
+            started.fulfill()
+        }
+        model.rejoin(model.history.rooms[0])
+        XCTAssertTrue(model.hasActiveJoinTask)
+        XCTAssertEqual(model.joiningInvitationURL, guestURL)
+        await fulfillment(of: [started], timeout: 2)
+        XCTAssertEqual(Proof.probeRequests, 0, "Known saved guest favorite must not block on MeetingEngineDetector probes")
+        complete?(.left)
+        withExtendedLifetime(container) {}
+    }
+
+    func testInFlightJoinPublishesImmediateStateIgnoresDoubleTapAndSupportsCancel() async throws {
+        Proof.reset()
+        Proof.mode = .guest
+        Proof.probeDelay = 0.25
+        let (model, container) = make()
+        let guestURL = URL(string: "https://meeting.example.test/calls/slow-probe")!
+        model.history.saveFavorite(url: guestURL, title: "Slow Room", engine: nil)
+        model.joinTransportForTesting = { _, _ in
+            XCTFail("Cancelled join must not start transport")
+        }
+
+        model.rejoin(model.history.rooms[0])
+        XCTAssertTrue(model.hasActiveJoinTask)
+        XCTAssertTrue(model.isJoining)
+        XCTAssertEqual(model.joiningInvitationURL, guestURL)
+        XCTAssertTrue(model.isJoiningInvitation(guestURL))
+
+        // Tapping the same room again while joining must be ignored without showing a switch confirmation.
+        model.rejoin(model.history.rooms[0])
+        XCTAssertFalse(model.showSwitchConfirmation)
+
+        model.cancelJoining()
+        XCTAssertFalse(model.hasActiveJoinTask)
+        XCTAssertFalse(model.isJoining)
+        XCTAssertNil(model.joiningInvitationURL)
+        try await Task.sleep(for: .milliseconds(300))
+        XCTAssertTrue(ConferenceJoinOptionsTests.FailedJoin.requestedNames.isEmpty)
+        Proof.reset()
         withExtendedLifetime(container) {}
     }
 }

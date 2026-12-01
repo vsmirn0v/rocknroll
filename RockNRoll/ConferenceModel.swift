@@ -29,6 +29,7 @@ final class ConferenceModel: ObservableObject {
         let target: JoinDestination
         let autoJoin: Bool
         var title: String? = nil
+        var engineWasChosen: Bool = false
         var invitationCopiedOnJoin: Bool = false
     }
 
@@ -63,6 +64,9 @@ final class ConferenceModel: ObservableObject {
     @Published private(set) var sessions: [IOSMeetingSessionController] = []
     @Published private(set) var foregroundSessionID: UUID?
     @Published private(set) var isCallMinimized = false
+    @Published private(set) var hasActiveJoinTask = false
+    @Published private(set) var joiningInvitationURL: URL?
+    @Published private(set) var joiningTitle: String?
 
     @Published private var phase: SessionPhase = .idle
 
@@ -71,6 +75,17 @@ final class ConferenceModel: ObservableObject {
     }
     var isJoining: Bool {
         joinTask != nil || nonLeavingSessions.contains { $0.isConnectingInFlight } || phase == .joining
+    }
+    func isJoiningInvitation(_ url: URL?) -> Bool {
+        guard let url, isJoining else { return false }
+        if let joiningInvitationURL {
+            if joiningInvitationURL == url { return true }
+            if let a = MeetingRoomIdentity(joiningInvitationURL, engine: activeJoinTarget?.engineKind),
+               let b = MeetingRoomIdentity(url, engine: activeJoinTarget?.engineKind), a == b {
+                return true
+            }
+        }
+        return nonLeavingSessions.contains { $0.isConnectingInFlight && $0.invitationURL == url }
     }
     var isInConference: Bool {
         sessions.contains { $0.phase == .connected || $0.phase == .reconnecting } || phase == .active
@@ -492,7 +507,9 @@ final class ConferenceModel: ObservableObject {
     private var connectedSince: Date?
     private var appliedScheduledMeetingID: String?
     private var scheduleTransitionTask: Task<Void, Never>?
-    private var joinTask: Task<Void, Never>?
+    private var joinTask: Task<Void, Never>? {
+        didSet { hasActiveJoinTask = joinTask != nil }
+    }
     private var scheduledJoinPending = false
     private var terminalEventHandled = false
     private var sessionGeneration: UInt64 = 0
@@ -1185,11 +1202,12 @@ final class ConferenceModel: ObservableObject {
     private func receive(target: JoinDestination,
                          autoJoin: Bool,
                          title: String? = nil,
+                         engineWasChosen: Bool = false,
                          replaceDirectlyIfBusy: Bool = false,
                          invitationCopiedOnJoin: Bool = false) {
         if setup.needsDismissal {
             setup.performMeetingIntent { [weak self] in
-                self?.receive(target: target, autoJoin: autoJoin, title: title, replaceDirectlyIfBusy: replaceDirectlyIfBusy, invitationCopiedOnJoin: invitationCopiedOnJoin)
+                self?.receive(target: target, autoJoin: autoJoin, title: title, engineWasChosen: engineWasChosen, replaceDirectlyIfBusy: replaceDirectlyIfBusy, invitationCopiedOnJoin: invitationCopiedOnJoin)
             }
             return
         }
@@ -1224,7 +1242,7 @@ final class ConferenceModel: ObservableObject {
         }
 
         if phase == .leaving || isLeaving {
-            replacementAfterLeave = PendingInvitation(target: target, autoJoin: autoJoin, title: title, invitationCopiedOnJoin: invitationCopiedOnJoin)
+            replacementAfterLeave = PendingInvitation(target: target, autoJoin: autoJoin, title: title, engineWasChosen: engineWasChosen, invitationCopiedOnJoin: invitationCopiedOnJoin)
             return
         }
 
@@ -1242,9 +1260,10 @@ final class ConferenceModel: ObservableObject {
                 restoreFromFloatingVideo()
                 return
             }
+            if isJoiningInvitation(target.invitationURL) { return }
             if target == activeRoute && sessions.isEmpty { return }
             if replaceDirectlyIfBusy {
-                replaceActiveForDirectOpen(target: target, title: title, invitationCopiedOnJoin: invitationCopiedOnJoin)
+                replaceActiveForDirectOpen(target: target, title: title, engineWasChosen: engineWasChosen, invitationCopiedOnJoin: invitationCopiedOnJoin)
             } else {
                 pendingTarget = target
                 pendingTitle = title
@@ -1256,20 +1275,20 @@ final class ConferenceModel: ObservableObject {
 
         set(target: target)
         if autoJoin {
-            startJoin(target, title: title, invitationCopiedOnJoin: invitationCopiedOnJoin)
+            startJoin(target, title: title, engineWasChosen: engineWasChosen, invitationCopiedOnJoin: invitationCopiedOnJoin)
         }
     }
 
-    private func replaceActiveForDirectOpen(target: JoinDestination, title: String?, invitationCopiedOnJoin: Bool = false) {
+    private func replaceActiveForDirectOpen(target: JoinDestination, title: String?, engineWasChosen: Bool = false, invitationCopiedOnJoin: Bool = false) {
         pendingTarget = nil
         pendingTitle = nil
         pendingInvitationCopiedOnJoin = false
         showSwitchConfirmation = false
         if phase != .idle || !nonLeavingSessions.isEmpty || joinTask != nil {
-            replacementAfterLeave = PendingInvitation(target: target, autoJoin: true, title: title, invitationCopiedOnJoin: invitationCopiedOnJoin)
+            replacementAfterLeave = PendingInvitation(target: target, autoJoin: true, title: title, engineWasChosen: engineWasChosen, invitationCopiedOnJoin: invitationCopiedOnJoin)
             leave()
         } else {
-            startJoin(target, title: title, allowAlongside: true, invitationCopiedOnJoin: invitationCopiedOnJoin)
+            startJoin(target, title: title, engineWasChosen: engineWasChosen, allowAlongside: true, invitationCopiedOnJoin: invitationCopiedOnJoin)
         }
     }
 
@@ -1517,6 +1536,11 @@ final class ConferenceModel: ObservableObject {
         status = L("Finding this jam…")
         statusIsError = false
         mediaStatus = nil
+        joiningInvitationURL = target.invitationURL
+        joiningTitle = visitTitle ?? history.matching(target.invitationURL)?.displayTitle ?? L("Jam %@", target.roomIdentifier)
+        if scheduledAdmission == nil && !backgroundJoin && !usingLegacyTransportHook {
+            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        }
         #if DEBUG
         joinStartedAt = ProcessInfo.processInfo.systemUptime
         #endif
@@ -1533,6 +1557,8 @@ final class ConferenceModel: ObservableObject {
                 if self.activeJoinGeneration == generation {
                     self.activeJoinGeneration = nil
                     self.activeJoinTarget = nil
+                    self.joiningInvitationURL = nil
+                    self.joiningTitle = nil
                 }
             }
             @MainActor func checkAdmission() throws {
@@ -1548,31 +1574,42 @@ final class ConferenceModel: ObservableObject {
             do {
                 try checkAdmission()
                 var destination = request.target
-                if case .guest(let guest) = destination, !engineWasChosen {
-                    let detection = try await engineDetector.detect(guest.invitationURL)
-                    try checkAdmission()
-                    guard sessionGeneration == generation else { return }
-                    guard let resolved = try JoinDestination.resolve(
-                        guest.invitationURL,
-                        detection: detection,
-                        knownEngine: request.knownEngine
-                    ) else {
-                        if request.admission != nil { throw CancellationError() }
-                        joinTask = nil
-                        phase = .idle
-                        if sessions.isEmpty { activeRoute = nil; liveSessionID = nil }
-                        companionAudioPaused = false
-                        engineChoiceRequest = request
-                        endpointCache.removeValue(forKey: guest.originURL)
-                        engineSelection = MeetingEngineSelection(invitation: guest.invitationURL)
-                        status = L("This website supports two meeting engines. Choose how to join.")
-                        return
-                    }
-                    destination = resolved
-                    if case .verified(.guest(let endpoint)) = detection {
-                        endpointCache[guest.originURL] = endpoint
-                    } else if case .guest(let guestTarget) = resolved {
-                        endpointCache[guestTarget.originURL] = try await resolver.resolve(for: guestTarget)
+                if case .guest(let guest) = destination {
+                    if engineWasChosen {
+                        if self.endpointCache[guest.originURL] == nil {
+                            let resolver = self.resolver
+                            let origin = guest.originURL
+                            Task { @MainActor [weak self] in
+                                guard let endpoint = try? await resolver.resolve(for: guest), let self else { return }
+                                self.endpointCache[origin] = endpoint
+                            }
+                        }
+                    } else {
+                        let detection = try await engineDetector.detect(guest.invitationURL)
+                        try checkAdmission()
+                        guard sessionGeneration == generation else { return }
+                        guard let resolved = try JoinDestination.resolve(
+                            guest.invitationURL,
+                            detection: detection,
+                            knownEngine: request.knownEngine
+                        ) else {
+                            if request.admission != nil { throw CancellationError() }
+                            joinTask = nil
+                            phase = .idle
+                            if sessions.isEmpty { activeRoute = nil; liveSessionID = nil }
+                            companionAudioPaused = false
+                            engineChoiceRequest = request
+                            endpointCache.removeValue(forKey: guest.originURL)
+                            engineSelection = MeetingEngineSelection(invitation: guest.invitationURL)
+                            status = L("This website supports two meeting engines. Choose how to join.")
+                            return
+                        }
+                        destination = resolved
+                        if case .verified(.guest(let endpoint)) = detection {
+                            endpointCache[guest.originURL] = endpoint
+                        } else if case .guest(let guestTarget) = resolved {
+                            endpointCache[guestTarget.originURL] = try await resolver.resolve(for: guestTarget)
+                        }
                     }
                 }
                 try checkAdmission()
@@ -2050,6 +2087,32 @@ final class ConferenceModel: ObservableObject {
 
     // MARK: - Actions (Leave / Pending / Switch / History / Calendar)
 
+    func cancelJoining() {
+        if joinTask != nil {
+            if scheduledJoinPending { calendar.finishScheduledTransportPreparation() }
+            scheduledJoinPending = false
+            joinTask?.cancel()
+            joinTask = nil
+            joiningInvitationURL = nil
+            joiningTitle = nil
+            activeJoinGeneration = nil
+            activeJoinTarget = nil
+            sessionGeneration &+= 1
+            if sessions.isEmpty {
+                phase = .idle
+                activeRoute = nil
+                liveSessionID = nil
+            }
+            companionAudioPaused = false
+            status = L("Enter a jam link to begin.")
+            statusIsError = false
+            return
+        }
+        if let connecting = sessions.first(where: { $0.isConnectingInFlight }) {
+            leaveSession(id: connecting.id)
+        }
+    }
+
     func leave() {
         if scheduledJoinPending { calendar.finishScheduledTransportPreparation() }
         scheduledJoinPending = false
@@ -2058,6 +2121,10 @@ final class ConferenceModel: ObservableObject {
         if !sessions.isEmpty || joinTask != nil {
             joinTask?.cancel()
             joinTask = nil
+            joiningInvitationURL = nil
+            joiningTitle = nil
+            activeJoinGeneration = nil
+            activeJoinTarget = nil
             if let foreground = foregroundSession {
                 leaveSession(id: foreground.id)
                 return
@@ -2074,6 +2141,8 @@ final class ConferenceModel: ObservableObject {
         phase = .idle
         joinTask?.cancel()
         joinTask = nil
+        joiningInvitationURL = nil
+        joiningTitle = nil
         recordDisconnectFromActiveRoom()
         connectedURL = nil
         calendar.reminders.activeConnectionsChanged()
@@ -2201,7 +2270,17 @@ final class ConferenceModel: ObservableObject {
 
     func rejoin(_ room: RecentRoom) {
         let invitation = calendar.preferredInvitation(for: room)
+        guard !isJoiningInvitation(invitation) else { return }
         rejoinEvidence = calendar.preferredEngine(for: room).map { (invitation, $0) }
+        if let verifiedEngine = calendar.preferredEngine(for: room) ?? room.engine,
+           let target = try? destination(for: invitation.absoluteString, verifiedEngine: verifiedEngine) {
+            receive(
+                target: target,
+                autoJoin: sessions.isEmpty && !isJoining && !isInConference && !isLeaving,
+                engineWasChosen: true
+            )
+            return
+        }
         receive(url: invitation)
         if sessions.isEmpty && !isJoining && !isInConference && !isLeaving { join() }
     }
@@ -2366,10 +2445,11 @@ final class ConferenceModel: ObservableObject {
             calendar.choosingMeeting = meeting
             return
         }
+        guard !isJoiningInvitation(invitation) else { return }
         calendar.suppressAutomaticJoin(for: meeting)
         do {
             let target = try destination(for: invitation.absoluteString, verifiedEngine: meeting.engine)
-            receive(target: target, autoJoin: true, title: meeting.title)
+            receive(target: target, autoJoin: true, title: meeting.title, engineWasChosen: meeting.engine != nil)
         } catch {
             status = error.localizedDescription
             statusIsError = true
@@ -2407,7 +2487,7 @@ final class ConferenceModel: ObservableObject {
         replacementAfterLeave = nil
         set(target: invitation.target)
         if invitation.autoJoin {
-            startJoin(invitation.target, title: invitation.title, allowAlongside: true, allowWhileLeaving: true, invitationCopiedOnJoin: invitation.invitationCopiedOnJoin)
+            startJoin(invitation.target, title: invitation.title, engineWasChosen: invitation.engineWasChosen, allowAlongside: true, allowWhileLeaving: true, invitationCopiedOnJoin: invitation.invitationCopiedOnJoin)
         }
     }
 

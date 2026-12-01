@@ -9,6 +9,7 @@ struct HomeMeetingCard: View {
     @ObservedObject var history: RoomHistoryStore
     @ObservedObject var continuation: MeetingContinuationCoordinator
     let busy: Bool
+    var isJoining: Bool = false
     let onJoin: (CalendarMeeting) -> Void
     let onStale: (ActiveJam) -> Void
     @Environment(\.dynamicTypeSize) private var textSize
@@ -129,8 +130,18 @@ struct HomeMeetingCard: View {
             else if let handoff = item.handoff { onStale(handoff) }
             else if let meeting { onJoin(meeting) }
         } label: {
-            Text(action).lineLimit(textSize.isAccessibilitySize ? 2 : 1)
-                .fixedSize(horizontal: !textSize.isAccessibilitySize, vertical: true).frame(minHeight: 36)
+            Group {
+                if isJoining {
+                    HStack(spacing: 6) {
+                        ProgressView().controlSize(.small).tint(.black)
+                        Text(L("Joining…"))
+                    }
+                } else {
+                    Text(action)
+                }
+            }
+            .lineLimit(textSize.isAccessibilitySize ? 2 : 1)
+            .fixedSize(horizontal: !textSize.isAccessibilitySize, vertical: true).frame(minHeight: 36)
         }
         .buttonStyle(.borderedProminent)
         .tint(Color(red: 1, green: 0.60, blue: 0.33)).foregroundStyle(.black)
