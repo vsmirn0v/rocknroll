@@ -2,6 +2,16 @@
   "schemaVersion": 1,
   "mac": [
     {
+      "build": 176,
+      "version": "0.3.0",
+      "channel": "beta",
+      "date": "2026-12-01",
+      "commit": "02e9e593",
+      "items": [
+        "Improve Mac startup responsiveness and fix dropped clicks on sidebar and meetings by moving startup keychain and sync-replica I/O off the main thread, isolating sidebar updates from calendar/sync/attention refreshes, and coalescing Home and menu bar rebuilds."
+      ]
+    },
+    {
       "build": 175,
       "version": "0.3.0",
       "channel": "beta",
@@ -1073,6 +1083,16 @@
     }
   ],
   "ios": [
+    {
+      "build": 183,
+      "version": "0.2.0",
+      "channel": "beta",
+      "date": "2026-12-01",
+      "commit": "02e9e593",
+      "items": [
+        "Improve iOS startup responsiveness by moving Assistant realtime Keychain scans and skill repository setup off the main actor, skipping redundant Home state updates and coalescing reminder refreshes, and staggering initial iCloud sync."
+      ]
+    },
     {
       "build": 182,
       "version": "0.2.0",
