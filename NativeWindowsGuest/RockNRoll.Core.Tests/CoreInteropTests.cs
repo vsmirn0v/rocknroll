@@ -1,3 +1,5 @@
+using System.Collections.Concurrent;
+using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.Json;
@@ -252,5 +254,66 @@ public sealed class CoreInteropTests
         {
             if (Directory.Exists(tmpDir)) Directory.Delete(tmpDir, recursive: true);
         }
+    }
+
+    [Fact]
+    public async Task DetectsAndFormatsUiThreadHitchesInWatchdog()
+    {
+        string json = StartupTimingLog.FormatHitchEvent(312, 1450, pending: true);
+        using (var doc = JsonDocument.Parse(json))
+        {
+            Assert.Equal("main-thread-hitch", doc.RootElement.GetProperty("event").GetString());
+            Assert.Equal(312, doc.RootElement.GetProperty("blockedMs").GetInt64());
+            Assert.Equal(1450, doc.RootElement.GetProperty("sinceLaunchMs").GetInt64());
+            Assert.True(doc.RootElement.GetProperty("pending").GetBoolean());
+        }
+
+        string tmpDir = Path.Combine(Path.GetTempPath(), $"rnr-hitch-log-{Guid.NewGuid():N}");
+        string logFile = Path.Combine(tmpDir, "startup.log");
+        try
+        {
+            StartupTimingLog.RecordHitch(410, 2100, pending: false, logFile);
+            string contents = File.ReadAllText(logFile);
+            Assert.Contains("main-thread-hitch", contents);
+            Assert.Contains("410", contents);
+        }
+        finally
+        {
+            if (Directory.Exists(tmpDir)) Directory.Delete(tmpDir, recursive: true);
+        }
+
+        var pendingUiQueue = new ConcurrentQueue<Action>();
+        var events = new ConcurrentQueue<(long blockedMs, long sinceLaunchMs, bool pending)>();
+        var sw = Stopwatch.StartNew();
+
+        using var watchdog = new StartupHitchWatchdog(
+            action =>
+            {
+                pendingUiQueue.Enqueue(action);
+                return true;
+            },
+            sw,
+            duration: TimeSpan.FromSeconds(5),
+            pollInterval: TimeSpan.FromMilliseconds(15),
+            hitchThreshold: TimeSpan.FromMilliseconds(35),
+            onHitch: (blockedMs, sinceLaunchMs, pending) => events.Enqueue((blockedMs, sinceLaunchMs, pending)));
+
+        // Keep the UI queue stalled until pending=true fires.
+        for (int i = 0; i < 100 && !events.Any(e => e.pending); i++)
+        {
+            await Task.Delay(20);
+        }
+        Assert.Contains(events, e => e.pending && e.blockedMs >= 30);
+
+        // Drain the stalled UI work and verify pending=false completion is recorded.
+        while (pendingUiQueue.TryDequeue(out var work))
+        {
+            work();
+        }
+        for (int i = 0; i < 50 && !events.Any(e => !e.pending); i++)
+        {
+            await Task.Delay(20);
+        }
+        Assert.Contains(events, e => !e.pending && e.blockedMs >= 30);
     }
 }

@@ -151,6 +151,7 @@ final class SceneDelegate: UIResponder, UIWindowSceneDelegate {
         if let conference,
            !conference.isInConference,
            !conference.isJoining,
+           conference.workspace.hasCompletedInitialStartup,
            (conference.workspace.lastSyncedAt.map { Date().timeIntervalSince($0) >= 60 } ?? true) {
             conference.workspace.scheduleSync(delayMilliseconds: 250)
         }

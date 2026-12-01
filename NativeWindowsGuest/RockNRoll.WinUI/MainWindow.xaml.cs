@@ -149,10 +149,9 @@ public sealed partial class MainWindow : Window
     private void JoinInvitation(string rawUrl, bool autoCopyInvite)
     {
         // If a previous leave is draining or active, instant-leave cleanly before joining (`763b3ad4`).
-        if (_activeSessionId != null)
-        {
-            PerformInstantLeave();
-        }
+        string? departingId = _activeSessionId != null
+            ? PerformInstantLeave(dispatchNativeLeave: false)
+            : null;
 
         string displayName = string.IsNullOrWhiteSpace(DisplayNameBox.Text) ? "Windows Guest" : DisplayNameBox.Text.Trim();
         JoinButton.IsEnabled = false;
@@ -160,6 +159,18 @@ public sealed partial class MainWindow : Window
 
         _ = Task.Run(() =>
         {
+            if (departingId != null)
+            {
+                try
+                {
+                    _core.StartInstantLeave(departingId);
+                }
+                catch
+                {
+                    // Ignore if already cleared.
+                }
+            }
+
             string sessionId;
             string modeNote;
             try
@@ -184,6 +195,10 @@ public sealed partial class MainWindow : Window
                     modeNote = $"Connected muted ({parsed.Engine})";
                 }
 
+                var ordered = _core.OrderParticipants([
+                    new ParticipantInputDto("local", displayName, true, false, false, false)
+                ]);
+
                 DispatcherQueue.TryEnqueue(() =>
                 {
                     _activeSessionId = sessionId;
@@ -205,9 +220,6 @@ public sealed partial class MainWindow : Window
                     PresentInitialFrame(sessionId);
                     StartMediaPump(sessionId, displayName);
 
-                    var ordered = _core.OrderParticipants([
-                        new ParticipantInputDto("local", displayName, true, false, false, false)
-                    ]);
                     RosterStripText.Text = $"Participants ({ordered.Count}): {displayName} (muted)";
 
                     if (autoCopyInvite)
@@ -282,12 +294,21 @@ public sealed partial class MainWindow : Window
 
     private void OnMicToggled(object sender, RoutedEventArgs e)
     {
-        if (_activeSessionId == null) return;
+        string? sessionId = _activeSessionId;
+        if (sessionId == null) return;
         bool wantUnmute = MicToggle.IsChecked == true;
-        bool active = _core.SetMicrophone(_activeSessionId, wantUnmute);
-        MicToggle.IsChecked = active;
-        MicToggle.Content = active ? "Mic: Live" : "Mic: Off";
-        _pipWindow?.SetMutedState(!active);
+        MicToggle.Content = wantUnmute ? "Mic: Live" : "Mic: Off";
+        _ = Task.Run(() =>
+        {
+            bool active = _core.SetMicrophone(sessionId, wantUnmute);
+            DispatcherQueue.TryEnqueue(() =>
+            {
+                if (_activeSessionId != sessionId) return;
+                MicToggle.IsChecked = active;
+                MicToggle.Content = active ? "Mic: Live" : "Mic: Off";
+                _pipWindow?.SetMutedState(!active);
+            });
+        });
     }
 
     private void OnCameraToggled(object sender, RoutedEventArgs e)
@@ -562,7 +583,7 @@ public sealed partial class MainWindow : Window
         PerformInstantLeave();
     }
 
-    private void PerformInstantLeave()
+    private string? PerformInstantLeave(bool dispatchNativeLeave = true)
     {
         string? departingId = _activeSessionId;
         _activeSessionId = null;
@@ -595,18 +616,23 @@ public sealed partial class MainWindow : Window
             CoreBridge.DestroyRendererAsync(renderer);
         }
 
-        if (departingId != null)
+        if (dispatchNativeLeave && departingId != null)
         {
-            try
+            string targetId = departingId;
+            _ = Task.Run(() =>
             {
-                _core.StartInstantLeave(departingId);
-            }
-            catch
-            {
-                // Ignore if already cleared.
-            }
+                try
+                {
+                    _core.StartInstantLeave(targetId);
+                }
+                catch
+                {
+                    // Ignore if already cleared.
+                }
+            });
         }
         ShowToast("Left meeting instantly");
+        return departingId;
     }
 
     private void OnNotesChanged(object sender, TextChangedEventArgs e)

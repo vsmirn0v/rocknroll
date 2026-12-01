@@ -15,6 +15,7 @@ public partial class App : Application
     private const string DeepLinkPipeName = "RockNRollNativeGuestDeepLink";
     private Mutex? _instanceMutex;
     private MainWindow? _mainWindow;
+    private StartupHitchWatchdog? _launchHitchWatchdog;
 
     [STAThread]
     public static void Main(string[] args)
@@ -67,8 +68,19 @@ public partial class App : Application
         // Snappy startup (872fd122): activate MainWindow on frame 1 before touching
         // HKCU protocol registry keys or AppNotificationManager COM registration.
         _mainWindow = new MainWindow(launchStopwatch);
+        _mainWindow.Closed += (_, eventArgs) =>
+        {
+            if (!eventArgs.Handled)
+            {
+                _launchHitchWatchdog?.Dispose();
+                _launchHitchWatchdog = null;
+            }
+        };
         _mainWindow.Activate();
         StartupTimingLog.Record("window-activated", launchStopwatch.ElapsedMilliseconds);
+        _launchHitchWatchdog = new StartupHitchWatchdog(
+            action => _mainWindow.DispatcherQueue.TryEnqueue(() => action()),
+            launchStopwatch);
         StartDeepLinkListener();
 
         _ = Task.Run(RegisterProtocolHandler);

@@ -1829,4 +1829,51 @@ final class IOSWorkspaceSyncTests: XCTestCase {
         XCTAssertTrue(calendar.meetings.isEmpty, "Cancelled local meeting must vanish immediately without being resurrected as isRemoteSynced")
         XCTAssertTrue(calendar.syncedRemoteMeetings.isEmpty)
     }
+
+    func testInitialSyncOffloadsDigestsAndSkipsRedundantReuploadOnSecondPass() async throws {
+        let f = try await makeCoordinator(isOnline: { true }, graceOverride: 0.05)
+        let controllerID = UUID()
+        let now = Date()
+        let url = URL(string: "https://meet.example.com/offload-digest")!
+        let sid = f.workspace.beginSession(
+            controllerID: controllerID,
+            requestedWorkspaceID: nil,
+            title: "Digest Offload Check",
+            invitation: url,
+            roomIdentity: url.absoluteString,
+            calendarMeeting: nil
+        )
+        _ = try await f.store.saveNote(sessionID: sid, markdown: "Prepared agenda notes")
+        f.workspace.recordLiveEvents(
+            controllerID: controllerID,
+            events: [
+                SyncedTranscriptEvent(
+                    id: "evt-offload-1",
+                    kind: "transcript",
+                    occurredAt: now,
+                    speaker: "Vlad",
+                    isOwn: true,
+                    text: "Verified non-blocking sync digest computation.",
+                    deviceID: f.roomSync.deviceID
+                )
+            ],
+            micIntervals: []
+        )
+        f.workspace.finishSession(controllerID: controllerID, endedAt: now.addingTimeInterval(60))
+        try await Task.sleep(for: .milliseconds(80))
+
+        await f.workspace.synchronizeNow()
+        XCTAssertTrue(f.workspace.hasCompletedInitialStartup)
+        let firstLibrarySaves = f.libraryCloud.savedRecordIDs.count
+        let firstTranscriptSaves = f.transcriptCloud.savedRecordIDs.count
+        XCTAssertGreaterThan(firstLibrarySaves, 0)
+        XCTAssertGreaterThan(firstTranscriptSaves, 0)
+        XCTAssertEqual(f.workspace.archiveStats.archivedCount, 1)
+
+        f.libraryCloud.savedRecordIDs.removeAll()
+        f.transcriptCloud.savedRecordIDs.removeAll()
+        await f.workspace.synchronizeNow()
+        XCTAssertTrue(f.libraryCloud.savedRecordIDs.isEmpty, "Unchanged library records must not re-upload after off-main digest computation")
+        XCTAssertTrue(f.transcriptCloud.savedRecordIDs.isEmpty, "Unchanged transcript chunks must not re-upload after off-main digest computation")
+    }
 }

@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Text.Json;
 using uniffi.rocknroll_core;
@@ -74,7 +75,28 @@ public static class StartupTimingLog
         });
     }
 
+    public static string FormatHitchEvent(long blockedMs, long sinceLaunchMs, bool pending)
+    {
+        return JsonSerializer.Serialize(new
+        {
+            @event = "main-thread-hitch",
+            blockedMs,
+            sinceLaunchMs,
+            pending
+        });
+    }
+
     public static void Record(string phase, long elapsedMs, string? logPath = null)
+    {
+        AppendLine(FormatEvent(phase, elapsedMs), logPath);
+    }
+
+    public static void RecordHitch(long blockedMs, long sinceLaunchMs, bool pending, string? logPath = null)
+    {
+        AppendLine(FormatHitchEvent(blockedMs, sinceLaunchMs, pending), logPath);
+    }
+
+    private static void AppendLine(string payload, string? logPath)
     {
         try
         {
@@ -87,7 +109,7 @@ public static class StartupTimingLog
             {
                 Directory.CreateDirectory(dir);
             }
-            string line = $"{DateTimeOffset.Now:O} {FormatEvent(phase, elapsedMs)}{Environment.NewLine}";
+            string line = $"{DateTimeOffset.Now:O} {payload}{Environment.NewLine}";
             lock (LogLock)
             {
                 File.AppendAllText(targetPath, line);
@@ -97,6 +119,141 @@ public static class StartupTimingLog
         {
             // Non-fatal if diagnostics directory is read-only.
         }
+    }
+}
+
+/// <summary>
+/// Watches the UI dispatcher for post-launch stalls exceeding a threshold (250 ms by default)
+/// over an initial startup window (30 s by default) and logs main-thread-hitch telemetry.
+/// </summary>
+public sealed class StartupHitchWatchdog : IDisposable
+{
+    private readonly Func<Action, bool> _enqueueOnUiThread;
+    private readonly Stopwatch _launchStopwatch;
+    private readonly double _deadlineMs;
+    private readonly double _hitchThresholdMs;
+    private readonly Action<long, long, bool> _onHitch;
+    private readonly object _lock = new();
+    private Timer? _timer;
+    private double? _inFlightStartedMs;
+    private bool _reportedCurrentHitch;
+    private bool _disposed;
+
+    public StartupHitchWatchdog(
+        Func<Action, bool> enqueueOnUiThread,
+        Stopwatch launchStopwatch,
+        TimeSpan? duration = null,
+        TimeSpan? pollInterval = null,
+        TimeSpan? hitchThreshold = null,
+        Action<long, long, bool>? onHitch = null)
+    {
+        _enqueueOnUiThread = enqueueOnUiThread;
+        _launchStopwatch = launchStopwatch;
+        double durationMs = (duration ?? TimeSpan.FromSeconds(30)).TotalMilliseconds;
+        _deadlineMs = _launchStopwatch.Elapsed.TotalMilliseconds + durationMs;
+        TimeSpan interval = pollInterval ?? TimeSpan.FromMilliseconds(250);
+        _hitchThresholdMs = (hitchThreshold ?? TimeSpan.FromMilliseconds(250)).TotalMilliseconds;
+        _onHitch = onHitch ?? ((blockedMs, sinceLaunchMs, pending) =>
+            StartupTimingLog.RecordHitch(blockedMs, sinceLaunchMs, pending));
+
+        _timer = new Timer(_ => Tick(), null, interval, interval);
+    }
+
+    private void Tick()
+    {
+        double nowMs = _launchStopwatch.Elapsed.TotalMilliseconds;
+        if (nowMs >= _deadlineMs)
+        {
+            Dispose();
+            return;
+        }
+
+        long? activeDurationMs = null;
+        bool shouldPing = false;
+        lock (_lock)
+        {
+            if (_disposed) return;
+            if (_inFlightStartedMs.HasValue)
+            {
+                double elapsedMs = nowMs - _inFlightStartedMs.Value;
+                if (elapsedMs >= _hitchThresholdMs && !_reportedCurrentHitch)
+                {
+                    _reportedCurrentHitch = true;
+                    activeDurationMs = (long)Math.Round(elapsedMs);
+                }
+            }
+            else
+            {
+                _inFlightStartedMs = nowMs;
+                _reportedCurrentHitch = false;
+                shouldPing = true;
+            }
+        }
+
+        if (activeDurationMs.HasValue)
+        {
+            _onHitch(activeDurationMs.Value, (long)Math.Round(nowMs), true);
+        }
+
+        if (!shouldPing) return;
+
+        bool queued = false;
+        try
+        {
+            queued = _enqueueOnUiThread(CompletePing);
+        }
+        catch
+        {
+            queued = false;
+        }
+
+        if (!queued)
+        {
+            lock (_lock)
+            {
+                _inFlightStartedMs = null;
+                _reportedCurrentHitch = false;
+            }
+        }
+    }
+
+    private void CompletePing()
+    {
+        double completedMs = _launchStopwatch.Elapsed.TotalMilliseconds;
+        long? finishedBlockedMs = null;
+        lock (_lock)
+        {
+            if (_inFlightStartedMs.HasValue)
+            {
+                double elapsedMs = completedMs - _inFlightStartedMs.Value;
+                if (elapsedMs >= _hitchThresholdMs)
+                {
+                    finishedBlockedMs = (long)Math.Round(elapsedMs);
+                }
+            }
+            _inFlightStartedMs = null;
+            _reportedCurrentHitch = false;
+        }
+
+        if (finishedBlockedMs.HasValue)
+        {
+            _onHitch(finishedBlockedMs.Value, (long)Math.Round(completedMs), false);
+        }
+    }
+
+    public void Dispose()
+    {
+        Timer? active;
+        lock (_lock)
+        {
+            if (_disposed) return;
+            _disposed = true;
+            active = _timer;
+            _timer = null;
+            _inFlightStartedMs = null;
+            _reportedCurrentHitch = false;
+        }
+        active?.Dispose();
     }
 }
 
