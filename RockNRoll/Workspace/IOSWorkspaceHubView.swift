@@ -523,7 +523,7 @@ struct IOSWorkspaceHubView: View {
                     }
                     .listStyle(.insetGrouped)
                     .refreshable {
-                        await workspace.synchronizeNow()
+                        workspace.requestManualSync()
                     }
                     .onReceive(NotificationCenter.default.publisher(for: .NSSystemTimeZoneDidChange)) { _ in
                         historyCalendar = Calendar.current

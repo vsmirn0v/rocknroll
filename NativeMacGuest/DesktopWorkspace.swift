@@ -1598,11 +1598,7 @@ import UserNotifications
                 chapters: chapters))
         }
 
-        let otherMeetingActive = meetings.contains { $0 !== model && !$0.isClosed }
         for spec in specs {
-            if !otherMeetingActive {
-                await workspaceSync.pullAndMergeTranscripts(for: spec.sessionID)
-            }
             workspaceSync.noteLocalSessionLeft(sessionID: spec.sessionID, leftAt: spec.endedAt)
         }
         let awaiting = attention.captureOutcomes(for: model, segments: specs)
@@ -1637,13 +1633,13 @@ import UserNotifications
                 return clean
             }
             if clean {
+                self.meetingWindows.removeValue(forKey: id)?.close()
                 _ = await self.finalizeSegmentsAndOutcomes(for: model, leftAt: leftAt)
                 if model.connectedSince != nil || model.workspaceJournal?.session(id: model.workspaceSessionID) != nil {
                     self.lastFinishedHistoryID = model.workspaceSessionID
                 }
                 self.meetings.removeAll { $0 === model }
                 for id in Set(model.segments.map(\.sessionID)) { self.offerHistoryRefresh(for: id) }
-                self.meetingWindows.removeValue(forKey: id)?.close()
                 self.meetingSubscriptions[id] = nil; self.renderedMeetingStates[id] = nil; self.continuationSessions[id] = nil
                 self.pendingSessionCreates[id] = nil; self.sameRoomSwitchTasks[id] = nil
                 if self.talkID == id { self.talkID = nil }

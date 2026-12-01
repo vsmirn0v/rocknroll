@@ -1313,4 +1313,54 @@ final class MeetingWorkspaceSyncTests: XCTestCase {
         XCTAssertEqual(decodedLegacy.occurrences[convergedKey]?.links, [newURL])
         XCTAssertNotNil(decodedLegacy.occurrences[convergedKey]?.invitationVersion)
     }
+
+    @MainActor
+    func testCloudOperationTimeoutTimesOutAndCancelsChild() async {
+        let childCancelled = expectation(description: "child task cancelled on timeout")
+        let started = ContinuousClock.now
+        do {
+            _ = try await CloudOperationTimeout.run(seconds: 0.08) {
+                do {
+                    try await Task.sleep(for: .seconds(10))
+                } catch is CancellationError {
+                    childCancelled.fulfill()
+                    throw CancellationError()
+                }
+                return true
+            }
+            XCTFail("Expected URLError(.timedOut)")
+        } catch let error as URLError {
+            XCTAssertEqual(error.code, .timedOut)
+        } catch {
+            XCTFail("Unexpected error: \(error)")
+        }
+        XCTAssertLessThan(started.duration(to: .now), .seconds(2))
+        await fulfillment(of: [childCancelled], timeout: 1.0)
+    }
+
+    @MainActor
+    func testCloudOperationTimeoutPropagatesParentCancellation() async {
+        let childCancelled = expectation(description: "child task cancelled when parent cancels")
+        let parent = Task { @MainActor in
+            try await CloudOperationTimeout.run(seconds: 10) {
+                do {
+                    try await Task.sleep(for: .seconds(10))
+                } catch is CancellationError {
+                    childCancelled.fulfill()
+                    throw CancellationError()
+                }
+                return true
+            }
+        }
+        try? await Task.sleep(for: .milliseconds(30))
+        parent.cancel()
+        do {
+            _ = try await parent.value
+            XCTFail("Expected CancellationError")
+        } catch is CancellationError {
+        } catch {
+            XCTFail("Unexpected error: \(error)")
+        }
+        await fulfillment(of: [childCancelled], timeout: 1.0)
+    }
 }

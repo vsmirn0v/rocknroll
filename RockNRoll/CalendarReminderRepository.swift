@@ -32,7 +32,7 @@ struct ReminderFileStorage: ReminderStorage {
     }
 }
 
-struct ReminderProfileEnvelope: Codable, Equatable {
+struct ReminderProfileEnvelope: Codable, Equatable, Sendable {
     var schema = 2
     var value = ReminderProfile()
     var counter: Int64 = 0

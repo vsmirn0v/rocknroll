@@ -602,4 +602,94 @@ private final class SameRoomClockBox: @unchecked Sendable {
         XCTAssertTrue(combinedRequest.window.lines.contains { $0.text.contains("First topic.") })
         XCTAssertTrue(combinedRequest.window.lines.contains { $0.text.contains("Second topic.") })
     }
+
+    @MainActor
+    private final class HangingZoneTransport<Record: SyncZoneRecord>: CloudZoneTransporting {
+        var connectCalls = 0
+        func connect() async throws -> CloudZoneSession {
+            connectCalls += 1
+            try await Task.sleep(for: .seconds(60))
+            return CloudZoneSession(account: "acc-1", generation: "gen-1")
+        }
+        func fetch(session: CloudZoneSession, after token: Data?) async throws -> CloudZoneChanges<Record> {
+            try await Task.sleep(for: .seconds(60))
+            return CloudZoneChanges(records: [], token: nil)
+        }
+        func save(_ records: [Record], session: CloudZoneSession) async throws -> [Record] { records }
+        func delete(syncRecordIDs: [String], session: CloudZoneSession) async throws {}
+        func clear(session: CloudZoneSession) async throws {}
+    }
+
+    @MainActor
+    private final class NoOpRoomCloud: RoomCloudTransport {
+        func connect() async throws -> RoomCloudSession { .init(account: "acc-1", generation: "gen-1") }
+        func fetch(session: RoomCloudSession, after token: Data?) async throws -> RoomCloudChanges { .init(records: [], token: nil) }
+        func save(_ records: [RoomSyncRecord], session: RoomCloudSession) async throws -> [RoomSyncRecord] { records }
+        func clear(session: RoomCloudSession) async throws {}
+    }
+
+    func testWorkspaceLeaveDoesNotWaitForHangingCloudTranscriptSync() async throws {
+        let clockBox = SameRoomClockBox(Date())
+        let harness = makeHarness(clockBox: clockBox)
+        let libraryCloud = HangingZoneTransport<MeetingLibrarySyncRecord>()
+        let transcriptCloud = HangingZoneTransport<MeetingTranscriptSyncRecord>()
+        let scheduleCloud = HangingZoneTransport<MeetingScheduleSyncRecord>()
+
+        let syncSuite = "SameRoomBackToBackTests.Sync.\(UUID().uuidString)"
+        let syncPrefs = UserDefaults(suiteName: syncSuite)!
+        addTeardownBlock { syncPrefs.removePersistentDomain(forName: syncSuite) }
+        syncPrefs.set(true, forKey: "iCloudSync.workspace")
+        syncPrefs.set(TranscriptSyncRetention.days30.rawValue, forKey: "iCloudSync.transcriptRetention")
+        let roomSync = RoomSyncCoordinator(
+            history: RoomHistoryStore(storage: SameRoomReminderStorage()),
+            name: "Host User",
+            preferences: syncPrefs,
+            storage: SameRoomReminderStorage(),
+            transport: NoOpRoomCloud()
+        )
+        roomSync.setEnabled(true)
+        roomSync.setSyncWorkspace(true)
+
+        let archiveStore = TranscriptArchiveStore(root: folder(), preferences: syncPrefs)
+        harness.workspace.workspaceSync = MacWorkspaceSyncCoordinator(
+            storageRoot: harness.attention.store.root,
+            meetingLibrary: harness.attention.store.meetingLibrary,
+            notes: harness.attention.store.notes,
+            assistant: harness.attention.store.assistant,
+            attentionStore: harness.attention.store,
+            journalProvider: { [weak attention = harness.attention] _ in attention?.store.meetingLibrary.workspaceJournal },
+            obsidianExportNow: {},
+            calendar: harness.calendar,
+            syncPreferences: roomSync,
+            archiveStore: archiveStore,
+            libraryTransport: AnyCloudZoneTransport(libraryCloud),
+            transcriptTransport: AnyCloudZoneTransport(transcriptCloud),
+            scheduleTransport: AnyCloudZoneTransport(scheduleCloud)
+        )
+
+        harness.workspace.join(roomA, quiet: true)
+        try await spin { harness.workspace.meeting?.connected == true && !harness.workspace.preparing }
+        let model = try XCTUnwrap(harness.workspace.meeting)
+
+        let started = ContinuousClock.now
+        let left = await harness.workspace.leave(model)
+        XCTAssertTrue(left)
+        XCTAssertLessThan(started.duration(to: .now), .seconds(2), "Leaving must never wait on iCloud sync")
+        XCTAssertTrue(harness.workspace.meetings.isEmpty)
+        XCTAssertEqual(transcriptCloud.connectCalls, 0, "Leave path must not synchronously pull from CloudKit")
+    }
+
+    func testWaitingInviteCardStatusAndControlsForLeavingAndLeftPhases() {
+        XCTAssertEqual(NativeDesktopWaitingInviteCard.statusText(for: .connected), L("You’re connected. Waiting for others."))
+        XCTAssertEqual(NativeDesktopWaitingInviteCard.statusText(for: .connecting), L("Connecting…"))
+        XCTAssertEqual(NativeDesktopWaitingInviteCard.statusText(for: .reconnecting), L("Reconnecting…"))
+        XCTAssertEqual(NativeDesktopWaitingInviteCard.statusText(for: .leaving), L("Leaving…"))
+        XCTAssertEqual(NativeDesktopWaitingInviteCard.statusText(for: .left), L("Leaving…"))
+
+        XCTAssertTrue(NativeDesktopWaitingInviteCard.showsInviteControls(for: .connected))
+        XCTAssertTrue(NativeDesktopWaitingInviteCard.showsInviteControls(for: .connecting))
+        XCTAssertFalse(NativeDesktopWaitingInviteCard.showsInviteControls(for: .reconnecting))
+        XCTAssertFalse(NativeDesktopWaitingInviteCard.showsInviteControls(for: .leaving))
+        XCTAssertFalse(NativeDesktopWaitingInviteCard.showsInviteControls(for: .left))
+    }
 }

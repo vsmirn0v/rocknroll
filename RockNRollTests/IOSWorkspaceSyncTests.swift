@@ -35,9 +35,11 @@ final class IOSWorkspaceSyncTests: XCTestCase {
         var generation = "zone-gen-1"
         var connectError: Error?
         var connectCalls = 0
+        var onConnect: (() async throws -> Void)?
 
         func connect() async throws -> CloudZoneSession {
             connectCalls += 1
+            if let onConnect { try await onConnect() }
             if let connectError { throw connectError }
             return CloudZoneSession(account: "acc-1", generation: generation)
         }
@@ -1670,5 +1672,35 @@ final class IOSWorkspaceSyncTests: XCTestCase {
 
         XCTAssertEqual(f.workspace.outcomesBySession[sid]?.state, "ready", "Deferred automatic summary should run once active meetings end")
         XCTAssertGreaterThan(f.libraryCloud.connectCalls, baselineConnects)
+    }
+
+    func testClearCloudDataCancelsInFlightSyncTaskWithoutDeadlock() async throws {
+        let f = try await makeCoordinator()
+        let connectStarted = expectation(description: "sync entered connect")
+        let connectCancelled = expectation(description: "in-flight sync cancelled by clearCloudData")
+        var didSignalStart = false
+        f.libraryCloud.onConnect = {
+            if !didSignalStart {
+                didSignalStart = true
+                connectStarted.fulfill()
+                do {
+                    try await Task.sleep(for: .seconds(30))
+                } catch is CancellationError {
+                    connectCancelled.fulfill()
+                    throw CancellationError()
+                }
+            }
+        }
+
+        let syncTask = Task { @MainActor in
+            await f.workspace.synchronizeNow(zones: [.library], userInitiated: true)
+        }
+        await fulfillment(of: [connectStarted], timeout: 2.0)
+
+        let started = ContinuousClock.now
+        try await f.workspace.clearCloudData()
+        XCTAssertLessThan(started.duration(to: .now), .seconds(2))
+        await fulfillment(of: [connectCancelled], timeout: 2.0)
+        await syncTask.value
     }
 }

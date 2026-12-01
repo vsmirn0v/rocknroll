@@ -2413,6 +2413,14 @@ final class IOSWorkspaceCoordinator: ObservableObject {
     func clearCloudData() async throws {
         pendingSyncTask?.cancel()
         pendingSyncTask = nil
+        pendingZones.removeAll()
+        deferredForActiveMeeting = false
+        deferredZones.removeAll()
+        needsAnotherPass = false
+        let inFlight = activeSyncTask
+        inFlight?.cancel()
+        _ = await inFlight?.value
+        activeSyncTask = nil
         for transportClear in [
             { () async throws in
                 let s = try await self.libraryTransport.connect()

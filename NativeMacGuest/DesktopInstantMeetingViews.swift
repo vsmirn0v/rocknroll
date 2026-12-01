@@ -422,24 +422,42 @@ struct NativeDesktopWaitingInviteCard: View {
 
     @State private var showingQR = false
 
+    static func statusText(for phase: NativeDesktopMeetingPhase) -> String {
+        switch phase {
+        case .connected:
+            return L("You’re connected. Waiting for others.")
+        case .leaving, .left:
+            return L("Leaving…")
+        case .reconnecting:
+            return L("Reconnecting…")
+        case .idle, .connecting, .lobby, .failed:
+            return L("Connecting…")
+        }
+    }
+
+    static func showsInviteControls(for phase: NativeDesktopMeetingPhase) -> Bool {
+        phase != .reconnecting && phase != .leaving && phase != .left
+    }
+
     var body: some View {
-        let isReconnecting = model.snapshot.phase == .reconnecting
+        let phase = model.snapshot.phase
+        let showInviteControls = Self.showsInviteControls(for: phase)
         VStack(alignment: .leading, spacing: compact ? 10 : 14) {
             HStack(spacing: 8) {
                 Circle()
                     .fill(model.connected ? Color.green : Color.orange)
                     .frame(width: 8, height: 8)
-                Text(model.connected ? L("You’re connected. Waiting for others.") : (isReconnecting ? L("Reconnecting…") : L("Connecting…")))
+                Text(Self.statusText(for: phase))
                     .font(compact ? .subheadline.weight(.semibold) : .headline)
                 Spacer(minLength: 8)
-                if !isReconnecting && (model.invitationCopiedOnJoin || model.copiedToastRevision > 0) {
+                if showInviteControls && (model.invitationCopiedOnJoin || model.copiedToastRevision > 0) {
                     Label(L("Invitation link copied"), systemImage: "checkmark.circle.fill")
                         .font(.caption.weight(.medium))
                         .foregroundStyle(.green)
                 }
             }
 
-            if !isReconnecting {
+            if showInviteControls {
                 if !compact {
                     Text(L("Share the invitation link so others can join this room."))
                         .font(.subheadline)

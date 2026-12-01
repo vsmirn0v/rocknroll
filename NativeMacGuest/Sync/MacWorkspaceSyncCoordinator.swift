@@ -797,15 +797,18 @@ final class MacWorkspaceSyncCoordinator: ObservableObject {
 
     /// Pulls any transcript/chat chunks recorded on iPhone into the local journal so Mac outcome
     /// generation incorporates every participant across devices.
-    func pullAndMergeTranscripts(for sessionID: UUID) async {
+    func pullAndMergeTranscripts(for sessionID: UUID, timeoutSeconds: TimeInterval = 15) async {
         guard syncPreferences.enabled, syncPreferences.syncWorkspace, syncPreferences.transcriptRetention != .off else { return }
-        guard now() >= cloudBackoffUntil else { return }
+        let effectiveBackoff = max(cloudBackoffUntil, backoffGate.backoffUntil(now: now()) ?? .distantPast)
+        guard now() >= effectiveBackoff else { return }
         do {
-            let session = try await connectZone(name: "transcript", transport: transcriptTransport) {
-                self.replica.transcriptToken = nil
-                self.replica.acknowledgedTranscriptDigests.removeAll()
+            let changes = try await CloudOperationTimeout.run(seconds: timeoutSeconds) { [self] in
+                let session = try await connectZone(name: "transcript", transport: transcriptTransport) {
+                    self.replica.transcriptToken = nil
+                    self.replica.acknowledgedTranscriptDigests.removeAll()
+                }
+                return try await transcriptTransport.fetch(session: session, after: replica.transcriptToken)
             }
-            let changes = try await transcriptTransport.fetch(session: session, after: replica.transcriptToken)
             replica.transcriptToken = changes.token
             let changed = replica.workspaceDoc.mergeTranscriptRecords(changes.records)
             if changed.contains(replica.workspaceDoc.resolveCanonicalSessionID(for: sessionID)) || !changes.records.isEmpty {
@@ -814,12 +817,18 @@ final class MacWorkspaceSyncCoordinator: ObservableObject {
             persistReplica()
         } catch {
             syncError = syncErrorDescription(error)
-            if let delay = CloudKitRateLimit.retryAfter(for: error, consecutiveFailures: consecutiveCloudBackoffs + 1) {
+            let ns = error as NSError
+            var fields: [String: Any] = ["pass": "transcripts", "domain": ns.domain, "code": ns.code]
+            let ts = now()
+            if let delay = backoffGate.recordRateLimit(for: error, now: ts)
+                ?? CloudKitRateLimit.retryAfter(for: error, consecutiveFailures: consecutiveCloudBackoffs + 1) {
                 consecutiveCloudBackoffs += 1
-                cloudBackoffUntil = now().addingTimeInterval(delay)
+                cloudBackoffUntil = max(cloudBackoffUntil, ts.addingTimeInterval(delay))
                 nextRetryAt = cloudBackoffUntil
+                fields["retryAfter"] = Int(delay.rounded())
                 scheduleSync(delayMilliseconds: 0, localChanges: false)
             }
+            probeLog("workspace-sync-error", fields)
         }
     }
 

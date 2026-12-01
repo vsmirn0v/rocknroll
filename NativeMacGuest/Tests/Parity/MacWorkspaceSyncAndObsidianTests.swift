@@ -1278,4 +1278,17 @@ final class MacWorkspaceSyncAndObsidianTests: XCTestCase {
             "Deferred sync should flush once the meeting ends"
         )
     }
+
+    func testPullAndMergeTranscriptsTimesOutWhenCloudStalls() async throws {
+        let f = try await makeFixture()
+        let session = MeetingSessionRecord(title: "Stalled Pull", startedAt: Date() - 60, endedAt: Date(), state: .ended)
+        try await f.library.store.upsertSession(session)
+        f.transcriptCloud.onFetch = {
+            try? await Task.sleep(for: .seconds(30))
+        }
+        let started = ContinuousClock.now
+        await f.sync.pullAndMergeTranscripts(for: session.id, timeoutSeconds: 0.1)
+        XCTAssertLessThan(started.duration(to: .now), .seconds(2), "Stalled CloudKit fetch must time out promptly")
+        XCTAssertNotNil(f.sync.syncError)
+    }
 }

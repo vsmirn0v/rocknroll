@@ -34,6 +34,116 @@ public enum CloudZoneError: Error, Equatable, Sendable {
     case generationChanged
 }
 
+public enum CloudOperationTimeout {
+    public static let requestSeconds: TimeInterval = 20
+    public static let resourceSeconds: TimeInterval = 45
+
+    public static func configure(
+        _ operation: CKOperation,
+        requestTimeout: TimeInterval = requestSeconds,
+        resourceTimeout: TimeInterval = resourceSeconds
+    ) {
+        operation.qualityOfService = .utility
+        operation.configuration.qualityOfService = .utility
+        operation.configuration.timeoutIntervalForRequest = requestTimeout
+        operation.configuration.timeoutIntervalForResource = resourceTimeout
+        operation.configuration.isLongLived = false
+    }
+
+    private final class State<T: Sendable>: @unchecked Sendable {
+        private let lock = NSLock()
+        private var continuation: CheckedContinuation<T, Error>?
+        private var pendingResult: Result<T, Error>?
+        private var workTask: Task<Void, Never>?
+        private var timerTask: Task<Void, Never>?
+
+        func install(
+            continuation: CheckedContinuation<T, Error>,
+            workTask: Task<Void, Never>,
+            timerTask: Task<Void, Never>
+        ) {
+            var toResume: Result<T, Error>?
+            var cancelTasks = false
+            lock.lock()
+            if let result = pendingResult {
+                pendingResult = nil
+                toResume = result
+                cancelTasks = true
+            } else {
+                self.continuation = continuation
+                self.workTask = workTask
+                self.timerTask = timerTask
+            }
+            lock.unlock()
+            if cancelTasks {
+                workTask.cancel()
+                timerTask.cancel()
+            }
+            if let toResume {
+                continuation.resume(with: toResume)
+            }
+        }
+
+        func finish(_ result: Result<T, Error>) {
+            var target: CheckedContinuation<T, Error>?
+            var work: Task<Void, Never>?
+            var timer: Task<Void, Never>?
+            lock.lock()
+            if let continuation {
+                self.continuation = nil
+                target = continuation
+                work = workTask
+                timer = timerTask
+                workTask = nil
+                timerTask = nil
+            } else if pendingResult == nil {
+                pendingResult = result
+                work = workTask
+                timer = timerTask
+                workTask = nil
+                timerTask = nil
+            }
+            lock.unlock()
+            work?.cancel()
+            timer?.cancel()
+            target?.resume(with: result)
+        }
+    }
+
+    @MainActor
+    public static func run<T: Sendable>(
+        seconds: TimeInterval = resourceSeconds,
+        operation: @escaping @MainActor () async throws -> T
+    ) async throws -> T {
+        try Task.checkCancellation()
+        let state = State<T>()
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                let workTask = Task { @MainActor in
+                    do {
+                        let value = try await operation()
+                        state.finish(.success(value))
+                    } catch {
+                        state.finish(.failure(error))
+                    }
+                }
+                let timerTask = Task {
+                    let durationNs = UInt64(max(0.01, seconds) * 1_000_000_000)
+                    do {
+                        try await Task.sleep(nanoseconds: durationNs)
+                    } catch {
+                        return
+                    }
+                    state.finish(.failure(URLError(.timedOut)))
+                }
+                state.install(continuation: continuation, workTask: workTask, timerTask: timerTask)
+            }
+        } onCancel: {
+            state.finish(.failure(CancellationError()))
+        }
+    }
+}
+
 public enum CloudKitRateLimit {
     /// Extracts a backoff duration in seconds for transient CloudKit throttling/availability errors.
     /// Returns `nil` when `error` is not a rate-limit or transient server-busy failure.
@@ -368,53 +478,55 @@ public final class CloudEnvelopeTransport<Record: SyncZoneRecord>: CloudZoneTran
         if let cached = cachedSession, let at = cachedSessionAt, Date().timeIntervalSince(at) < 900 {
             return cached
         }
-        do {
-            let status = try await container.accountStatus()
-            guard status == .available else {
-                invalidateCachedZoneState()
-                throw status == .restricted ? CloudZoneError.restricted : CloudZoneError.noAccount
-            }
-            let account = try await container.userRecordID().recordName
+        return try await CloudOperationTimeout.run { [self] in
             do {
-                _ = try await database.recordZone(for: zone)
-            } catch let error as CKError where error.code == .zoneNotFound || error.code == .userDeletedZone {
-                _ = try await database.save(CKRecordZone(zoneID: zone))
-            }
-            let control: CKRecord
-            do {
-                control = try await database.record(for: controlID)
-            } catch let error as CKError where error.code == .unknownItem {
-                let new = CKRecord(recordType: "SyncControl", recordID: controlID)
-                new.encryptedValues["generation"] = UUID().uuidString as CKRecordValue
+                let status = try await container.accountStatus()
+                guard status == .available else {
+                    invalidateCachedZoneState()
+                    throw status == .restricted ? CloudZoneError.restricted : CloudZoneError.noAccount
+                }
+                let account = try await container.userRecordID().recordName
                 do {
-                    control = try await database.save(new)
-                } catch let conflict as CKError where conflict.code == .serverRecordChanged {
+                    _ = try await database.recordZone(for: zone)
+                } catch let error as CKError where error.code == .zoneNotFound || error.code == .userDeletedZone {
+                    _ = try await database.save(CKRecordZone(zoneID: zone))
+                }
+                let control: CKRecord
+                do {
                     control = try await database.record(for: controlID)
+                } catch let error as CKError where error.code == .unknownItem {
+                    let new = CKRecord(recordType: "SyncControl", recordID: controlID)
+                    new.encryptedValues["generation"] = UUID().uuidString as CKRecordValue
+                    do {
+                        control = try await database.save(new)
+                    } catch let conflict as CKError where conflict.code == .serverRecordChanged {
+                        control = try await database.record(for: controlID)
+                    }
                 }
-            }
-            guard let generation = control.encryptedValues["generation"] as? String else {
-                throw CloudZoneError.incompatibleData
-            }
-            if notifications && !subscriptionRegistered {
-                let subscription = CKRecordZoneSubscription(zoneID: zone, subscriptionID: subscriptionID)
-                let info = CKSubscription.NotificationInfo()
-                info.shouldSendContentAvailable = true
-                subscription.notificationInfo = info
-                if (try? await database.save(subscription)) != nil {
-                    subscriptionRegistered = true
+                guard let generation = control.encryptedValues["generation"] as? String else {
+                    throw CloudZoneError.incompatibleData
                 }
+                if notifications && !subscriptionRegistered {
+                    let subscription = CKRecordZoneSubscription(zoneID: zone, subscriptionID: subscriptionID)
+                    let info = CKSubscription.NotificationInfo()
+                    info.shouldSendContentAvailable = true
+                    subscription.notificationInfo = info
+                    if (try? await database.save(subscription)) != nil {
+                        subscriptionRegistered = true
+                    }
+                }
+                let session = CloudZoneSession(account: account, generation: generation)
+                let now = Date()
+                cachedSession = session
+                cachedSessionAt = now
+                lastControlVerifiedAt = now
+                return session
+            } catch {
+                if let ck = error as? CKError, [.zoneNotFound, .userDeletedZone].contains(ck.code) {
+                    invalidateCachedZoneState()
+                }
+                throw error
             }
-            let session = CloudZoneSession(account: account, generation: generation)
-            let now = Date()
-            cachedSession = session
-            cachedSessionAt = now
-            lastControlVerifiedAt = now
-            return session
-        } catch {
-            if let ck = error as? CKError, [.zoneNotFound, .userDeletedZone].contains(ck.code) {
-                invalidateCachedZoneState()
-            }
-            throw error
         }
     }
 
@@ -437,6 +549,7 @@ public final class CloudEnvelopeTransport<Record: SyncZoneRecord>: CloudZoneTran
     }
 
     private func fetchChanges(session: CloudZoneSession, token: CKServerChangeToken?) async throws -> CloudZoneChanges<Record> {
+        try Task.checkCancellation()
         let config = CKFetchRecordZoneChangesOperation.ZoneConfiguration()
         config.previousServerChangeToken = token
         let operation = CKFetchRecordZoneChangesOperation(
@@ -444,85 +557,105 @@ public final class CloudEnvelopeTransport<Record: SyncZoneRecord>: CloudZoneTran
             configurationsByRecordZoneID: [zone: config]
         )
         operation.fetchAllChanges = true
-        operation.qualityOfService = .utility
-        operation.configuration.qualityOfService = .utility
+        CloudOperationTimeout.configure(operation)
         let expectedControlID = controlID
         let targetZone = zone
-        let resultTuple: (changes: CloudZoneChanges<Record>, fetchedSystemFields: [CKRecord.ID: Data]) = try await withCheckedThrowingContinuation { continuation in
-            let lock = NSLock()
-            var records: [Record] = []
-            var deletedNames: [String] = []
-            var fetchedSystemFields: [CKRecord.ID: Data] = [:]
-            var nextToken: CKServerChangeToken?
-            var failure: Error?
-            operation.recordWasChangedBlock = { id, result in
-                do {
-                    let record = try result.get()
-                    if id == expectedControlID {
-                        if record.encryptedValues["generation"] as? String != session.generation {
-                            throw CloudZoneError.generationChanged
+        let resultTuple: (changes: CloudZoneChanges<Record>, fetchedSystemFields: [CKRecord.ID: Data]) = try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                let lock = NSLock()
+                var records: [Record] = []
+                var deletedNames: [String] = []
+                var fetchedSystemFields: [CKRecord.ID: Data] = [:]
+                var nextToken: CKServerChangeToken?
+                var failure: Error?
+                var resumed = false
+                let resumeOnce: (Result<(changes: CloudZoneChanges<Record>, fetchedSystemFields: [CKRecord.ID: Data]), Error>) -> Void = { result in
+                    lock.lock()
+                    guard !resumed else {
+                        lock.unlock()
+                        return
+                    }
+                    resumed = true
+                    lock.unlock()
+                    continuation.resume(with: result)
+                }
+                operation.recordWasChangedBlock = { id, result in
+                    do {
+                        let record = try result.get()
+                        if id == expectedControlID {
+                            if record.encryptedValues["generation"] as? String != session.generation {
+                                throw CloudZoneError.generationChanged
+                            }
+                        } else if let decoded = try Self.decodeChangedItemRecord(
+                            record,
+                            generation: session.generation,
+                            zone: targetZone
+                        ) {
+                            let systemFields = Self.encodeSystemFields(of: record)
+                            lock.lock()
+                            records.append(decoded)
+                            fetchedSystemFields[id] = systemFields
+                            lock.unlock()
                         }
-                    } else if let decoded = try Self.decodeChangedItemRecord(
-                        record,
-                        generation: session.generation,
-                        zone: targetZone
-                    ) {
-                        let systemFields = Self.encodeSystemFields(of: record)
+                    } catch {
                         lock.lock()
-                        records.append(decoded)
-                        fetchedSystemFields[id] = systemFields
+                        failure = error
                         lock.unlock()
                     }
-                } catch {
+                }
+                operation.recordWithIDWasDeletedBlock = { id, _ in
                     lock.lock()
-                    failure = error
+                    if id == expectedControlID {
+                        failure = CloudZoneError.generationChanged
+                    } else {
+                        deletedNames.append(id.recordName)
+                    }
                     lock.unlock()
                 }
-            }
-            operation.recordWithIDWasDeletedBlock = { id, _ in
-                lock.lock()
-                if id == expectedControlID {
-                    failure = CloudZoneError.generationChanged
-                } else {
-                    deletedNames.append(id.recordName)
-                }
-                lock.unlock()
-            }
-            operation.recordZoneFetchResultBlock = { _, result in
-                lock.lock()
-                switch result {
-                case .success(let value): nextToken = value.serverChangeToken
-                case .failure(let error): failure = error
-                }
-                lock.unlock()
-            }
-            operation.fetchRecordZoneChangesResultBlock = { result in
-                lock.lock()
-                let capturedRecords = records
-                let capturedDeleted = deletedNames
-                let capturedFields = fetchedSystemFields
-                let capturedToken = nextToken
-                let capturedFailure = failure
-                lock.unlock()
-                do {
-                    try result.get()
-                    if let capturedFailure { throw capturedFailure }
-                    let encoded = try capturedToken.map {
-                        try NSKeyedArchiver.archivedData(withRootObject: $0, requiringSecureCoding: true)
+                operation.recordZoneFetchResultBlock = { _, result in
+                    lock.lock()
+                    switch result {
+                    case .success(let value): nextToken = value.serverChangeToken
+                    case .failure(let error): failure = error
                     }
-                    continuation.resume(returning: (
-                        CloudZoneChanges(
-                            records: capturedRecords,
-                            deletedCloudRecordNames: capturedDeleted,
-                            token: encoded
-                        ),
-                        capturedFields
-                    ))
-                } catch {
-                    continuation.resume(throwing: error)
+                    lock.unlock()
                 }
+                operation.fetchRecordZoneChangesResultBlock = { result in
+                    lock.lock()
+                    let capturedRecords = records
+                    let capturedDeleted = deletedNames
+                    let capturedFields = fetchedSystemFields
+                    let capturedToken = nextToken
+                    let capturedFailure = failure
+                    lock.unlock()
+                    do {
+                        try result.get()
+                        if let capturedFailure { throw capturedFailure }
+                        let encoded = try capturedToken.map {
+                            try NSKeyedArchiver.archivedData(withRootObject: $0, requiringSecureCoding: true)
+                        }
+                        resumeOnce(.success((
+                            CloudZoneChanges(
+                                records: capturedRecords,
+                                deletedCloudRecordNames: capturedDeleted,
+                                token: encoded
+                            ),
+                            capturedFields
+                        )))
+                    } catch let ck as CKError where ck.code == .operationCancelled && Task.isCancelled {
+                        resumeOnce(.failure(CancellationError()))
+                    } catch {
+                        resumeOnce(.failure(error))
+                    }
+                }
+                if Task.isCancelled {
+                    resumeOnce(.failure(CancellationError()))
+                    return
+                }
+                database.add(operation)
             }
-            database.add(operation)
+        } onCancel: {
+            operation.cancel()
         }
         for (id, fields) in resultTuple.fetchedSystemFields {
             systemFieldsByRecordID[id] = fields
@@ -538,10 +671,12 @@ public final class CloudEnvelopeTransport<Record: SyncZoneRecord>: CloudZoneTran
         let needsControlCheck = cachedSession != session
             || lastControlVerifiedAt.map { Date().timeIntervalSince($0) >= 300 } ?? true
         if needsControlCheck {
-            guard try await container.userRecordID().recordName == session.account else {
-                throw CloudZoneError.noAccount
+            try await CloudOperationTimeout.run { [self] in
+                guard try await container.userRecordID().recordName == session.account else {
+                    throw CloudZoneError.noAccount
+                }
+                try await verifyControl(expectedGeneration: session.generation)
             }
-            _ = try await verifyControl(expectedGeneration: session.generation)
         }
 
         let generation = session.generation
@@ -703,83 +838,125 @@ public final class CloudEnvelopeTransport<Record: SyncZoneRecord>: CloudZoneTran
     }
 
     private func modifyRecordsUtility(saving: [CKRecord], deleting: [CKRecord.ID]) async throws -> [CKRecord.ID: Result<CKRecord, Error>] {
+        try Task.checkCancellation()
         let operation = CKModifyRecordsOperation(recordsToSave: saving.isEmpty ? nil : saving, recordIDsToDelete: deleting.isEmpty ? nil : deleting)
         operation.savePolicy = .ifServerRecordUnchanged
         operation.isAtomic = false
-        operation.qualityOfService = .utility
-        operation.configuration.qualityOfService = .utility
-        return try await withCheckedThrowingContinuation { continuation in
-            let lock = NSLock()
-            var saveOutcomes: [CKRecord.ID: Result<CKRecord, Error>] = [:]
-            var deleteError: Error?
-            operation.perRecordSaveBlock = { recordID, result in
-                lock.lock()
-                saveOutcomes[recordID] = result
-                lock.unlock()
-            }
-            operation.perRecordDeleteBlock = { _, result in
-                if case .failure(let error) = result {
-                    if let ck = error as? CKError,
-                       ck.code == .unknownItem || ck.code == .zoneNotFound || ck.code == .userDeletedZone {
+        CloudOperationTimeout.configure(operation)
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                let lock = NSLock()
+                var saveOutcomes: [CKRecord.ID: Result<CKRecord, Error>] = [:]
+                var deleteError: Error?
+                var resumed = false
+                let resumeOnce: (Result<[CKRecord.ID: Result<CKRecord, Error>], Error>) -> Void = { result in
+                    lock.lock()
+                    guard !resumed else {
+                        lock.unlock()
                         return
                     }
+                    resumed = true
+                    lock.unlock()
+                    continuation.resume(with: result)
+                }
+                operation.perRecordSaveBlock = { recordID, result in
                     lock.lock()
-                    if deleteError == nil { deleteError = error }
+                    saveOutcomes[recordID] = result
                     lock.unlock()
                 }
-            }
-            operation.modifyRecordsResultBlock = { result in
-                lock.lock()
-                let captured = saveOutcomes
-                let capturedDeleteError = deleteError
-                lock.unlock()
-                if let capturedDeleteError {
-                    continuation.resume(throwing: capturedDeleteError)
-                    return
-                }
-                switch result {
-                case .success:
-                    continuation.resume(returning: captured)
-                case .failure(let error):
-                    if Self.isConflict(error as? CKError ?? CKError(.internalError)), !captured.isEmpty {
-                        continuation.resume(returning: captured)
-                    } else {
-                        continuation.resume(throwing: error)
+                operation.perRecordDeleteBlock = { _, result in
+                    if case .failure(let error) = result {
+                        if let ck = error as? CKError,
+                           ck.code == .unknownItem || ck.code == .zoneNotFound || ck.code == .userDeletedZone {
+                            return
+                        }
+                        lock.lock()
+                        if deleteError == nil { deleteError = error }
+                        lock.unlock()
                     }
                 }
+                operation.modifyRecordsResultBlock = { result in
+                    lock.lock()
+                    let captured = saveOutcomes
+                    let capturedDeleteError = deleteError
+                    lock.unlock()
+                    if let capturedDeleteError {
+                        resumeOnce(.failure(capturedDeleteError))
+                        return
+                    }
+                    switch result {
+                    case .success:
+                        resumeOnce(.success(captured))
+                    case .failure(let error):
+                        if let ck = error as? CKError, ck.code == .operationCancelled, Task.isCancelled {
+                            resumeOnce(.failure(CancellationError()))
+                        } else if Self.isConflict(error as? CKError ?? CKError(.internalError)), !captured.isEmpty {
+                            resumeOnce(.success(captured))
+                        } else {
+                            resumeOnce(.failure(error))
+                        }
+                    }
+                }
+                if Task.isCancelled {
+                    resumeOnce(.failure(CancellationError()))
+                    return
+                }
+                database.add(operation)
             }
-            database.add(operation)
+        } onCancel: {
+            operation.cancel()
         }
     }
 
     private func fetchRecordsUtility(ids: [CKRecord.ID]) async throws -> [CKRecord.ID: Result<CKRecord, Error>] {
+        try Task.checkCancellation()
         let operation = CKFetchRecordsOperation(recordIDs: ids)
-        operation.qualityOfService = .utility
-        operation.configuration.qualityOfService = .utility
-        return try await withCheckedThrowingContinuation { continuation in
-            let lock = NSLock()
-            var fetched: [CKRecord.ID: Result<CKRecord, Error>] = [:]
-            operation.perRecordResultBlock = { recordID, result in
-                lock.lock()
-                fetched[recordID] = result
-                lock.unlock()
-            }
-            operation.fetchRecordsResultBlock = { result in
-                lock.lock()
-                let captured = fetched
-                lock.unlock()
-                switch result {
-                case .success:
-                    continuation.resume(returning: captured)
-                case .failure(let error):
-                    if !captured.isEmpty {
-                        continuation.resume(returning: captured)
-                    } else {
-                        continuation.resume(throwing: error)
+        CloudOperationTimeout.configure(operation)
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                let lock = NSLock()
+                var fetched: [CKRecord.ID: Result<CKRecord, Error>] = [:]
+                var resumed = false
+                let resumeOnce: (Result<[CKRecord.ID: Result<CKRecord, Error>], Error>) -> Void = { result in
+                    lock.lock()
+                    guard !resumed else {
+                        lock.unlock()
+                        return
+                    }
+                    resumed = true
+                    lock.unlock()
+                    continuation.resume(with: result)
+                }
+                operation.perRecordResultBlock = { recordID, result in
+                    lock.lock()
+                    fetched[recordID] = result
+                    lock.unlock()
+                }
+                operation.fetchRecordsResultBlock = { result in
+                    lock.lock()
+                    let captured = fetched
+                    lock.unlock()
+                    switch result {
+                    case .success:
+                        resumeOnce(.success(captured))
+                    case .failure(let error):
+                        if let ck = error as? CKError, ck.code == .operationCancelled, Task.isCancelled {
+                            resumeOnce(.failure(CancellationError()))
+                        } else if !captured.isEmpty {
+                            resumeOnce(.success(captured))
+                        } else {
+                            resumeOnce(.failure(error))
+                        }
                     }
                 }
+                if Task.isCancelled {
+                    resumeOnce(.failure(CancellationError()))
+                    return
+                }
+                database.add(operation)
             }
-            database.add(operation)
+        } onCancel: {
+            operation.cancel()
         }
     }
 
@@ -788,10 +965,12 @@ public final class CloudEnvelopeTransport<Record: SyncZoneRecord>: CloudZoneTran
         let needsControlCheck = cachedSession != session
             || lastControlVerifiedAt.map { Date().timeIntervalSince($0) >= 300 } ?? true
         if needsControlCheck {
-            guard try await container.userRecordID().recordName == session.account else {
-                throw CloudZoneError.noAccount
+            try await CloudOperationTimeout.run { [self] in
+                guard try await container.userRecordID().recordName == session.account else {
+                    throw CloudZoneError.noAccount
+                }
+                try await verifyControl(expectedGeneration: session.generation)
             }
-            _ = try await verifyControl(expectedGeneration: session.generation)
         }
         let ckIDs = syncRecordIDs.map { recordID(for: $0) }
         for offset in stride(from: 0, to: ckIDs.count, by: Self.maxBatchRecords) {
@@ -815,34 +994,37 @@ public final class CloudEnvelopeTransport<Record: SyncZoneRecord>: CloudZoneTran
     public func clear(session: CloudZoneSession) async throws {
         let previousAccount = cachedSession?.account
         invalidateCachedZoneState()
-        if previousAccount != session.account {
-            guard try await container.userRecordID().recordName == session.account else {
-                throw CloudZoneError.noAccount
+        try await CloudOperationTimeout.run { [self] in
+            if previousAccount != session.account {
+                guard try await container.userRecordID().recordName == session.account else {
+                    throw CloudZoneError.noAccount
+                }
             }
-        }
-        do {
-            _ = try await verifyControl(expectedGeneration: session.generation)
-            _ = try await database.deleteRecordZone(withID: zone)
-        } catch let error as CKError where error.code == .zoneNotFound || error.code == .userDeletedZone {
-            // Already deleted.
+            do {
+                try await verifyControl(expectedGeneration: session.generation)
+                _ = try await database.deleteRecordZone(withID: zone)
+            } catch let error as CKError where error.code == .zoneNotFound || error.code == .userDeletedZone {
+                // Already deleted.
+            }
         }
         _ = try await connect()
     }
 
-    private func verifyControl(expectedGeneration: String) async throws -> CKRecord {
-        let control: CKRecord
-        do {
-            control = try await database.record(for: controlID)
-        } catch let error as CKError where error.code == .zoneNotFound || error.code == .userDeletedZone || error.code == .unknownItem {
-            invalidateCachedZoneState()
-            throw CloudZoneError.generationChanged
+    private func verifyControl(expectedGeneration: String) async throws {
+        try await CloudOperationTimeout.run { [self] in
+            let control: CKRecord
+            do {
+                control = try await database.record(for: controlID)
+            } catch let error as CKError where error.code == .zoneNotFound || error.code == .userDeletedZone || error.code == .unknownItem {
+                invalidateCachedZoneState()
+                throw CloudZoneError.generationChanged
+            }
+            guard control.encryptedValues["generation"] as? String == expectedGeneration else {
+                invalidateCachedZoneState()
+                throw CloudZoneError.generationChanged
+            }
+            lastControlVerifiedAt = Date()
         }
-        guard control.encryptedValues["generation"] as? String == expectedGeneration else {
-            invalidateCachedZoneState()
-            throw CloudZoneError.generationChanged
-        }
-        lastControlVerifiedAt = Date()
-        return control
     }
 
     nonisolated internal static func decodeChangedItemRecord(
