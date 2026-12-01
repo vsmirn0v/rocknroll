@@ -2,6 +2,17 @@
   "schemaVersion": 1,
   "mac": [
     {
+      "build": 173,
+      "version": "0.3.0",
+      "channel": "beta",
+      "date": "2026-12-01",
+      "commit": "bef78d0e",
+      "items": [
+        "Enforce hard timeouts and instant cancellation on CloudKit operations so leaving stalled meetings and UI interactions stay responsive.",
+        "Fix cancelled calendar meetings staying visible across Mac and iOS iCloud schedule sync, refresh EventKit cache on read, and keep visible Mac windows updating live."
+      ]
+    },
+    {
       "build": 172,
       "version": "0.3.0",
       "channel": "beta",
@@ -1042,6 +1053,17 @@
     }
   ],
   "ios": [
+    {
+      "build": 180,
+      "version": "0.2.0",
+      "channel": "beta",
+      "date": "2026-12-01",
+      "commit": "bef78d0e",
+      "items": [
+        "Keep meeting leave and UI responsive by enforcing hard timeouts and instant cancellation on CloudKit operations",
+        "Fix cancelled calendar meetings staying visible across Mac and iOS iCloud schedule sync, and refresh EventKit cache on read"
+      ]
+    },
     {
       "build": 179,
       "version": "0.2.0",
