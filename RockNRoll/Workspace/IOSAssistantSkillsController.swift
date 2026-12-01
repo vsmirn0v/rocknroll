@@ -158,10 +158,9 @@ final class IOSAssistantSkillsController: ObservableObject {
                 if self.keyedRealtimeProviders != next {
                     self.keyedRealtimeProviders = next
                 }
-                await Task.yield()
+                await self.refreshAsync()
                 guard !Task.isCancelled else { return }
-                self.refresh()
-                self.startWatcher()
+                await self.startWatcherAsync()
             }
         }
         workspace?.skillsController = self
@@ -197,7 +196,94 @@ final class IOSAssistantSkillsController: ObservableObject {
 
     // MARK: - Storage Resolution & Watcher
 
-    static func defaultLocalRootURL() -> URL {
+    private struct LoadedRepositorySnapshot: Sendable {
+        let skills: [AssistantSkill]
+        let presets: [AssistantRolePreset]
+        let prompts: [AssistantPromptDocument]
+        let people: AssistantPeopleDirectory
+        let teamContext: AssistantTeamContextDocument
+        let isObsidianBacked: Bool
+        let folderPath: String
+        let refreshedBookmark: Data?
+    }
+
+    nonisolated private static func loadRepositorySnapshot(
+        customRootURL: URL?,
+        bookmark: Data?
+    ) -> LoadedRepositorySnapshot {
+        var resolvedVaultURL: URL?
+        var stopAccess = false
+        var refreshedBookmark: Data?
+        let repo: AssistantSkillRepository
+        if let customRootURL {
+            repo = AssistantSkillRepository(rootURL: customRootURL)
+        } else if let bookmark {
+            var stale = false
+            if let vaultURL = try? URL(
+                resolvingBookmarkData: bookmark,
+                options: [],
+                relativeTo: nil,
+                bookmarkDataIsStale: &stale
+            ) {
+                stopAccess = vaultURL.startAccessingSecurityScopedResource()
+                if stale, let refreshed = try? vaultURL.bookmarkData(
+                    options: .minimalBookmark,
+                    includingResourceValuesForKeys: nil,
+                    relativeTo: nil
+                ) {
+                    refreshedBookmark = refreshed
+                }
+                resolvedVaultURL = vaultURL
+                repo = AssistantSkillRepository(rootURL: vaultURL.appendingPathComponent("Rock Assistant", isDirectory: true))
+            } else {
+                repo = AssistantSkillRepository(rootURL: defaultLocalRootURL())
+            }
+        } else {
+            repo = AssistantSkillRepository(rootURL: defaultLocalRootURL())
+        }
+        defer {
+            if stopAccess {
+                resolvedVaultURL?.stopAccessingSecurityScopedResource()
+            }
+        }
+        try? repo.ensureDefaultsInstalled()
+        return LoadedRepositorySnapshot(
+            skills: repo.listSkills(),
+            presets: repo.listPresets(),
+            prompts: repo.listPrompts(),
+            people: repo.loadPeople(),
+            teamContext: repo.loadTeamContext(),
+            isObsidianBacked: resolvedVaultURL != nil,
+            folderPath: repo.rootURL.path,
+            refreshedBookmark: refreshedBookmark
+        )
+    }
+
+    nonisolated private static func resolveWatcherRoot(
+        customRootURL: URL?,
+        bookmark: Data?
+    ) -> (watchRoot: URL, watchedVaultURL: URL?) {
+        if customRootURL == nil, let bookmark {
+            var stale = false
+            if let vaultURL = try? URL(
+                resolvingBookmarkData: bookmark,
+                options: [],
+                relativeTo: nil,
+                bookmarkDataIsStale: &stale
+            ), vaultURL.startAccessingSecurityScopedResource() {
+                let candidate = vaultURL.appendingPathComponent("Rock Assistant", isDirectory: true)
+                let repo = AssistantSkillRepository(rootURL: candidate)
+                try? repo.ensureDefaultsInstalled()
+                return (candidate, vaultURL)
+            }
+        }
+        let watchRoot = customRootURL ?? defaultLocalRootURL()
+        let repo = AssistantSkillRepository(rootURL: watchRoot)
+        try? repo.ensureDefaultsInstalled()
+        return (watchRoot, nil)
+    }
+
+    nonisolated static func defaultLocalRootURL() -> URL {
         let base = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first
             ?? FileManager.default.temporaryDirectory
         return base.appendingPathComponent("Rock Assistant", isDirectory: true)
@@ -282,6 +368,28 @@ final class IOSAssistantSkillsController: ObservableObject {
         }
     }
 
+    func refreshAsync() async {
+        let customRoot = customRootURL
+        let bookmark = customRoot == nil ? preferences.data(forKey: Keys.vaultBookmark) : nil
+        let snapshot = await Task.detached(priority: .utility) {
+            Self.loadRepositorySnapshot(customRootURL: customRoot, bookmark: bookmark)
+        }.value
+        guard !Task.isCancelled else { return }
+        if customRoot == nil,
+           let refreshed = snapshot.refreshedBookmark,
+           preferences.data(forKey: Keys.vaultBookmark) == bookmark {
+            preferences.set(refreshed, forKey: Keys.vaultBookmark)
+        }
+        skills = snapshot.skills
+        presets = snapshot.presets
+        prompts = snapshot.prompts
+        people = snapshot.people
+        teamContext = snapshot.teamContext
+        isObsidianBacked = snapshot.isObsidianBacked
+        folderPath = snapshot.folderPath
+        hasLoadedOnce = true
+    }
+
     @discardableResult
     func savePreset(_ preset: AssistantRolePreset) throws -> AssistantRolePreset {
         let saved = try withRepository { repo, _ in
@@ -325,7 +433,31 @@ final class IOSAssistantSkillsController: ObservableObject {
         let watcher = AssistantSkillFolderWatcher(rootURL: watchRoot) { [weak self] in
             Task { @MainActor [weak self] in
                 guard let self else { return }
-                self.refresh()
+                await self.refreshAsync()
+                self.notifyLocalCloudSyncableChange()
+            }
+        }
+        watcher.start()
+        folderWatcher = watcher
+    }
+
+    func startWatcherAsync() async {
+        let customRoot = customRootURL
+        let bookmark = customRoot == nil ? preferences.data(forKey: Keys.vaultBookmark) : nil
+        let resolved = await Task.detached(priority: .utility) {
+            Self.resolveWatcherRoot(customRootURL: customRoot, bookmark: bookmark)
+        }.value
+        guard !Task.isCancelled,
+              (customRoot != nil || preferences.data(forKey: Keys.vaultBookmark) == bookmark) else {
+            resolved.watchedVaultURL?.stopAccessingSecurityScopedResource()
+            return
+        }
+        stopWatcher()
+        watchedVaultURL = resolved.watchedVaultURL
+        let watcher = AssistantSkillFolderWatcher(rootURL: resolved.watchRoot) { [weak self] in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                await self.refreshAsync()
                 self.notifyLocalCloudSyncableChange()
             }
         }
@@ -479,11 +611,23 @@ final class IOSAssistantSkillsController: ObservableObject {
         }
     }
 
+    func currentCloudSyncInputAsync() async -> AssistantCloudSync.LocalSnapshotInput {
+        await waitForInitialLoad()
+        if !hasLoadedOnce {
+            await refreshAsync()
+        }
+        return makeCloudSyncInput()
+    }
+
     func currentCloudSyncInput() -> AssistantCloudSync.LocalSnapshotInput {
         if !hasLoadedOnce {
             refresh()
         }
-        return AssistantCloudSync.LocalSnapshotInput(
+        return makeCloudSyncInput()
+    }
+
+    private func makeCloudSyncInput() -> AssistantCloudSync.LocalSnapshotInput {
+        AssistantCloudSync.LocalSnapshotInput(
             people: people,
             teamContext: teamContext,
             skills: skills,

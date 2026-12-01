@@ -109,7 +109,7 @@ final class IOSWorkspaceCoordinator: ObservableObject {
     private let syncPreferences: RoomSyncCoordinator
     private let preferences: UserDefaults
     var summaryPromptProvider: (() -> String?)?
-    var assistantSyncInputProvider: (() -> AssistantCloudSync.LocalSnapshotInput)?
+    var assistantSyncInputProvider: (() async -> AssistantCloudSync.LocalSnapshotInput)?
     var onAssistantSettingsSynced: (([String: SyncedMeetingContextSettings], AssistantLocalSyncBaseline?) -> AssistantLocalSyncBaseline?)?
     private let outcomeWriter: any PortableOutcomeWriting
     let keychain: WorkspaceAPIKeychain
@@ -400,13 +400,19 @@ final class IOSWorkspaceCoordinator: ObservableObject {
 
         Task { @MainActor [weak self] in
             guard let self else { return }
+            let startedAt = ProcessInfo.processInfo.systemUptime
             self.snapshotSessionIDs = await MeetingSnapshotStore.shared.allSessionIDsWithSnapshots()
             await self.loadReplicaFromDiskIfNeeded()
+            await Task.yield()
             await self.ingestLocalAssistantStateIntoDocument()
             await self.reloadFromStore()
             await self.migrateLegacyTaskProfileName()
             await self.seedTaskProfileWithMeetingName(self.preferences.string(forKey: "savedDisplayName") ?? "")
             await self.refreshArchiveStats()
+            AppDiagnostics.log("startup-timing", [
+                "phase": "ios-workspace-start",
+                "ms": Int(((ProcessInfo.processInfo.systemUptime - startedAt) * 1000).rounded())
+            ])
             if !self.syncPreferences.enabled || !self.syncPreferences.shareCalendar {
                 self.calendar?.applyRemoteSchedule([], deletedOccurrences: [], localDeviceID: self.deviceID)
             } else {
@@ -466,7 +472,7 @@ final class IOSWorkspaceCoordinator: ObservableObject {
     }
 
     private func ingestLocalAssistantStateIntoDocument() async {
-        guard let input = assistantSyncInputProvider?() else { return }
+        guard let input = await assistantSyncInputProvider?() else { return }
         var workspaceDoc = replica.workspaceDoc
         var baseline = replica.lastExportedAssistantBaseline
         let changedKeys = AssistantCloudSync.exportLocalState(
@@ -3490,31 +3496,31 @@ final class IOSWorkspaceCoordinator: ObservableObject {
         let url = replicaURL
         let cursorsURL = self.cursorsURL
         let sidecarURL = transcriptSidecarURL
-        let result = await Task.detached(priority: .userInitiated) { () -> (loaded: ReplicaState?, cursorState: WorkspaceSyncCursorState?, cursorDigest: String?, sidecarChunks: [String: SyncedTranscriptChunk], sidecarDigests: [String: String]) in
+        let result = await Task.detached(priority: .userInitiated) { () -> (loaded: ReplicaState?, initialMetaDigest: String?, cursorState: WorkspaceSyncCursorState?, cursorDigest: String?, sidecarChunks: [String: SyncedTranscriptChunk], sidecarDigests: [String: String]) in
             let loaded: ReplicaState? = (try? Data(contentsOf: url)).flatMap { try? JSONDecoder().decode(ReplicaState.self, from: $0) }
+            let hasInlineCursors = loaded.map {
+                $0.libraryToken != nil ||
+                    $0.transcriptToken != nil ||
+                    $0.scheduleToken != nil ||
+                    !$0.zoneGenerations.isEmpty ||
+                    !$0.acknowledgedLibraryDigests.isEmpty ||
+                    !$0.acknowledgedTranscriptDigests.isEmpty ||
+                    !$0.acknowledgedScheduleDigests.isEmpty ||
+                    !$0.workspaceDoc.cloudTranscriptIndex.isEmpty
+            } ?? false
+            let initialMetaDigest: String?
+            if let loaded, !loaded.migratedFromLegacyFormat, loaded.workspaceDoc.transcriptChunks.isEmpty, !hasInlineCursors {
+                initialMetaDigest = SyncRecordDigest.sha256(loaded)
+            } else {
+                initialMetaDigest = nil
+            }
             let cursors = WorkspaceSyncCursorSidecar.loadWithDigest(from: cursorsURL)
             let sidecar = WorkspaceTranscriptChunkSidecar.loadChunksWithDigests(from: sidecarURL)
-            return (loaded, cursors.state, cursors.digest, sidecar.chunks, sidecar.digests)
+            return (loaded, initialMetaDigest, cursors.state, cursors.digest, sidecar.chunks, sidecar.digests)
         }.value
 
-        let hasInlineCursors = result.loaded.map {
-            $0.libraryToken != nil ||
-                $0.transcriptToken != nil ||
-                $0.scheduleToken != nil ||
-                !$0.zoneGenerations.isEmpty ||
-                !$0.acknowledgedLibraryDigests.isEmpty ||
-                !$0.acknowledgedTranscriptDigests.isEmpty ||
-                !$0.acknowledgedScheduleDigests.isEmpty ||
-                !$0.workspaceDoc.cloudTranscriptIndex.isEmpty
-        } ?? false
-        let initialMetaDigest: String?
-        if let loaded = result.loaded, !loaded.migratedFromLegacyFormat, loaded.workspaceDoc.transcriptChunks.isEmpty, !hasInlineCursors {
-            initialMetaDigest = SyncRecordDigest.sha256(loaded)
-        } else {
-            initialMetaDigest = nil
-        }
         replicaDiskState.withLock { state in
-            if state.metaDigest == nil { state.metaDigest = initialMetaDigest }
+            if state.metaDigest == nil { state.metaDigest = result.initialMetaDigest }
             if state.cursorsDigest == nil { state.cursorsDigest = result.cursorDigest }
             for (id, digest) in result.sidecarDigests where state.chunkDigests[id] == nil {
                 state.chunkDigests[id] = digest

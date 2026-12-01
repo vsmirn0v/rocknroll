@@ -7,6 +7,7 @@ final class AppDelegate: UIResponder, UIApplicationDelegate {
     static let instantMeetingShortcutType = "dev.vsmirn0v.conferenceguest.instantRoom"
 
     func application(_ application: UIApplication, didFinishLaunchingWithOptions options: [UIApplication.LaunchOptionsKey: Any]?) -> Bool {
+        let launchStartedAt = ProcessInfo.processInfo.systemUptime
         AppDiagnostics.start()
         #if DEBUG
         ColdJoinDeviceFixture.bootstrap()
@@ -21,6 +22,10 @@ final class AppDelegate: UIResponder, UIApplicationDelegate {
                 icon: UIApplicationShortcutIcon(systemImageName: "video.badge.plus")
             )
         ]
+        AppDiagnostics.log("startup-timing", [
+            "phase": "did-finish-launching",
+            "ms": Int(((ProcessInfo.processInfo.systemUptime - launchStartedAt) * 1000).rounded())
+        ])
         return true
     }
     func application(_ application: UIApplication, didReceiveRemoteNotification userInfo: [AnyHashable: Any],

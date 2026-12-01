@@ -2287,7 +2287,7 @@ final class IOSAssistantTalkTests: XCTestCase {
         )
         defer { skills.stopWatcher() }
         ws1.assistantSyncInputProvider = { [weak skills] in
-            skills?.currentCloudSyncInput() ?? .init(
+            await skills?.currentCloudSyncInputAsync() ?? .init(
                 people: .init(), teamContext: .init(), skills: [], prompts: [], preferences: .init()
             )
         }
@@ -2640,6 +2640,30 @@ final class IOSAssistantTalkTests: XCTestCase {
         XCTAssertTrue(controller.keyedRealtimeProviders.contains(.yandexRealtime))
         XCTAssertTrue(controller.keyedRealtimeProviders.contains(.openAIRealtime))
         XCTAssertFalse(controller.skills.isEmpty)
+        controller.stopWatcher()
+    }
+
+    func testSkillsControllerAsyncCloudInputLoadsOffMainActorAfterInit() async throws {
+        let suite = SuiteBox()
+        let service = "ios-skills-async-cloud-\(UUID().uuidString)"
+        let keychain = WorkspaceAPIKeychain(service: service)
+        let tempRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("IOSAssistantSkillsCloudAsyncTests-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempRoot, withIntermediateDirectories: true)
+        addTeardownBlock { try? FileManager.default.removeItem(at: tempRoot) }
+
+        let controller = IOSAssistantSkillsController(
+            workspace: nil,
+            preferences: suite.defaults,
+            keychain: keychain,
+            customRootURL: tempRoot,
+            preloadSynchronously: false
+        )
+
+        XCTAssertTrue(controller.skills.isEmpty, "Async init must not populate skills synchronously on @MainActor")
+        let input = await controller.currentCloudSyncInputAsync()
+        XCTAssertFalse(input.skills.isEmpty)
+        XCTAssertFalse(input.prompts.isEmpty)
         controller.stopWatcher()
     }
 }

@@ -603,7 +603,7 @@ final class ConferenceModel: ObservableObject {
                     preferences: LocalAssistantPortablePreferences()
                 )
             }
-            return self.assistantSkills.currentCloudSyncInput()
+            return await self.assistantSkills.currentCloudSyncInputAsync()
         }
         workspace.onAssistantSettingsSynced = { [weak self] settings, baseline in
             self?.assistantSkills.applyRemoteCloudSync(settings: settings, previousBaseline: baseline)

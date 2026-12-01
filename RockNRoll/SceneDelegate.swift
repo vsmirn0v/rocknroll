@@ -15,6 +15,7 @@ final class SceneDelegate: UIResponder, UIWindowSceneDelegate {
         willConnectTo session: UISceneSession,
         options connectionOptions: UIScene.ConnectionOptions
     ) {
+        let sceneStartedAt = ProcessInfo.processInfo.systemUptime
         guard let windowScene = scene as? UIWindowScene else { return }
         #if DEBUG
         if ProcessInfo.processInfo.environment["CONFERENCE_TEST_COLD_JOIN_CLEANUP"] == "1" {
@@ -70,6 +71,15 @@ final class SceneDelegate: UIResponder, UIWindowSceneDelegate {
         window.makeKeyAndVisible()
         self.window = window
         self.conference = model
+        AppDiagnostics.log("startup-timing", [
+            "phase": "scene-will-connect",
+            "ms": Int(((ProcessInfo.processInfo.systemUptime - sceneStartedAt) * 1000).rounded())
+        ])
+        DispatchQueue.main.async {
+            AppDiagnostics.log("startup-first-turn", [
+                "ms": Int(((ProcessInfo.processInfo.systemUptime - sceneStartedAt) * 1000).rounded())
+            ])
+        }
         model.configure(container: controller)
         model.registerMeetingUnderlay(hosting.view)
         BackgroundAudioJoinPrototype.shared.attach(model, container: controller)
