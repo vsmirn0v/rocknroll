@@ -2,6 +2,16 @@
   "schemaVersion": 1,
   "mac": [
     {
+      "build": 178,
+      "version": "0.3.0",
+      "channel": "beta",
+      "date": "2026-12-01",
+      "commit": "4bf84a96",
+      "items": [
+        "Eliminate post-launch beachball during initial workspace sync and model warm-up by moving library/transcript SHA-256 digest computation, transcript chunk export and archiving, calendar session coalescing, and Obsidian vault bookmark resolution off the main thread, and adding startup main-thread hitch diagnostics."
+      ]
+    },
+    {
       "build": 177,
       "version": "0.3.0",
       "channel": "beta",
