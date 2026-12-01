@@ -47,16 +47,16 @@ final class IOSWorkspaceCoordinator: ObservableObject {
     static let outcomeConfigDefaultsKey = "workspace.portableOutcomeConfig"
     static let autoSeededTaskAliasesDefaultsKey = "ios.workspace.autoSeededTaskAliases"
 
-    @Published private(set) var sessions: [IOSMeetingSessionItem] = []
-    @Published private(set) var notesBySession: [UUID: IOSMeetingNoteItem] = [:]
-    @Published private(set) var outcomesBySession: [UUID: IOSMeetingOutcomeItem] = [:]
-    @Published private(set) var tasks: [IOSMeetingTaskItem] = []
+    @Published private(set) var sessions: [IOSMeetingSessionItem] = [] { didSet { viewModelVersion &+= 1 } }
+    @Published private(set) var notesBySession: [UUID: IOSMeetingNoteItem] = [:] { didSet { viewModelVersion &+= 1 } }
+    @Published private(set) var outcomesBySession: [UUID: IOSMeetingOutcomeItem] = [:] { didSet { viewModelVersion &+= 1 } }
+    @Published private(set) var tasks: [IOSMeetingTaskItem] = [] { didSet { viewModelVersion &+= 1 } }
     @Published private(set) var taskProfile = IOSTaskProfile()
     @Published private(set) var taskArchiveDates: [UUID: Date] = [:]
     @Published private(set) var contextSettings: [String: SyncedMeetingContextSettings] = [:]
-    @Published private(set) var expertBlocksBySession: [UUID: [SyncedMeetingExpertBlock]] = [:]
+    @Published private(set) var expertBlocksBySession: [UUID: [SyncedMeetingExpertBlock]] = [:] { didSet { viewModelVersion &+= 1 } }
     @Published private(set) var roleObservationsBySession: [UUID: SyncedRoleObservationLog] = [:]
-    @Published private(set) var generatingExpertSessionIDs: Set<UUID> = []
+    @Published private(set) var generatingExpertSessionIDs: Set<UUID> = [] { didSet { viewModelVersion &+= 1 } }
     @Published private(set) var expertSummaryErrors: [UUID: String] = [:]
     private(set) lazy var taskSync: WorkspaceTaskSyncController = makeTaskSyncController()
     weak var skillsController: IOSAssistantSkillsController?
@@ -89,9 +89,9 @@ final class IOSWorkspaceCoordinator: ObservableObject {
         outcomeConfig.hasOnDeviceOrRemoteWriter && (!outcomeConfig.providerKind.needsKey || remoteAISharingAllowed)
     }
 
-    @Published private(set) var generatingSessionIDs: Set<UUID> = []
-    @Published private(set) var outcomeErrors: [UUID: String] = [:]
-    @Published private(set) var snapshotSessionIDs: Set<UUID> = []
+    @Published private(set) var generatingSessionIDs: Set<UUID> = [] { didSet { viewModelVersion &+= 1 } }
+    @Published private(set) var outcomeErrors: [UUID: String] = [:] { didSet { viewModelVersion &+= 1 } }
+    @Published private(set) var snapshotSessionIDs: Set<UUID> = [] { didSet { viewModelVersion &+= 1 } }
     @Published private(set) var archiveStats = TranscriptArchiveStats(archivedCount: 0, totalBytes: 0, folderName: nil, usesCustomFolder: false)
     @Published private(set) var lastSyncedAt: Date?
     @Published private(set) var syncError: String?
@@ -128,6 +128,8 @@ final class IOSWorkspaceCoordinator: ObservableObject {
         didSet { replicaRevision &+= 1 }
     }
     private var replicaRevision: UInt64 = 0
+    private var viewModelVersion: UInt64 = 0
+    private var derivedHistoryCacheStorage: DerivedHistoryCache?
     private var lastPersistedRevision: UInt64?
     private var started = false
     private var activeSyncTask: Task<Void, Never>?
@@ -846,16 +848,15 @@ final class IOSWorkspaceCoordinator: ObservableObject {
     }
 
     func relatedSnapshotSessionIDs(for sessionID: UUID, includeHistoryGroup: Bool = true) -> [UUID] {
+        let cache = derivedHistoryCache()
         let canonical = replica.workspaceDoc.resolveCanonicalSessionID(for: sessionID)
         var ids: Set<UUID> = [sessionID, canonical]
+        if let related = cache.relatedIDsByCanonical[canonical] {
+            ids.formUnion(related)
+        }
         if includeHistoryGroup {
             for source in linkedHistorySources(for: canonical) {
                 ids.insert(source.id)
-            }
-        }
-        for sid in replica.workspaceDoc.sessions.keys {
-            if replica.workspaceDoc.resolveCanonicalSessionID(for: sid) == canonical {
-                ids.insert(sid)
             }
         }
         return ids.sorted { $0.uuidString < $1.uuidString }
@@ -2191,60 +2192,152 @@ final class IOSWorkspaceCoordinator: ObservableObject {
 
     // MARK: - Transcripts & Archive
 
+    private struct DerivedHistoryCache {
+        let replicaRevision: UInt64
+        let viewModelVersion: UInt64
+        let historySessions: [IOSMeetingSessionItem]
+        let meaningfulHistorySessions: [IOSMeetingSessionItem]
+        let sourcesByHistoryID: [UUID: [IOSMeetingSessionItem]]
+        let openTaskCountsBySession: [UUID: Int]
+        let relatedIDsByCanonical: [UUID: [UUID]]
+    }
+
+    private func derivedHistoryCache() -> DerivedHistoryCache {
+        if let cached = derivedHistoryCacheStorage,
+           cached.replicaRevision == replicaRevision,
+           cached.viewModelVersion == viewModelVersion {
+            return cached
+        }
+        let workspaceDoc = replica.workspaceDoc
+        let visibleIDs = Set(sessions.map(\.id))
+        var historySessions: [IOSMeetingSessionItem] = []
+        historySessions.reserveCapacity(sessions.count)
+        var sourcesByHistoryID: [UUID: [IOSMeetingSessionItem]] = [:]
+        var relatedIDsByCanonical: [UUID: [UUID]] = [:]
+
+        for sid in workspaceDoc.sessions.keys {
+            let canonical = workspaceDoc.resolveCanonicalSessionID(for: sid)
+            relatedIDsByCanonical[canonical, default: []].append(sid)
+        }
+        for session in sessions {
+            let historyID = workspaceDoc.resolveHistorySessionID(for: session.id, visibleIDs: visibleIDs)
+            sourcesByHistoryID[historyID, default: []].append(session)
+            if historyID == session.id {
+                historySessions.append(session)
+            }
+        }
+
+        var taskCountsBySession: [UUID: Int] = [:]
+        var openTaskCountsBySession: [UUID: Int] = [:]
+        for task in tasks {
+            taskCountsBySession[task.sessionID, default: 0] += 1
+            if !task.done {
+                openTaskCountsBySession[task.sessionID, default: 0] += 1
+            }
+        }
+
+        var canonicalSnapshotMatches: Set<UUID> = []
+        for sid in snapshotSessionIDs {
+            canonicalSnapshotMatches.insert(workspaceDoc.resolveCanonicalSessionID(for: sid))
+        }
+
+        var chunksByCanonicalStorage: [UUID: [SyncedTranscriptChunk]]?
+        func chunks(for canonicalID: UUID) -> [SyncedTranscriptChunk] {
+            if chunksByCanonicalStorage == nil {
+                var grouped: [UUID: [SyncedTranscriptChunk]] = [:]
+                for chunk in workspaceDoc.transcriptChunks.values where !chunk.isDeleted && !chunk.events.isEmpty {
+                    let sid = workspaceDoc.resolveCanonicalSessionID(for: chunk.sessionID)
+                    grouped[sid, default: []].append(chunk)
+                }
+                chunksByCanonicalStorage = grouped
+            }
+            return chunksByCanonicalStorage?[canonicalID] ?? []
+        }
+
+        let meaningfulHistorySessions = historySessions.filter { session in
+            let sources = sourcesByHistoryID[session.id] ?? [session]
+            return sources.contains { src in
+                let canonicalID = workspaceDoc.resolveCanonicalSessionID(for: src.id)
+                let note = notesBySession[src.id]
+                let outcome = outcomesBySession[src.id]
+                let isFailedOutcome = outcome?.state == "failed" || outcomeErrors[src.id] != nil
+                let hasFailedWithInput = isFailedOutcome && chunks(for: canonicalID).contains { chunk in
+                    chunk.events.contains { event in
+                        (event.kind == "transcript" || event.kind == "chat") &&
+                        !event.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    }
+                }
+                let hasSnapshots = snapshotSessionIDs.contains(src.id) || canonicalSnapshotMatches.contains(canonicalID)
+                let hasExperts = !(expertBlocksBySession[src.id]?.filter { !$0.isDeleted.value }.isEmpty ?? true)
+                let input = MeetingMeaningfulnessInput(
+                    hasNotes: note?.isEmpty == false,
+                    notePreview: note?.markdown,
+                    outcomeSummary: outcome?.summary,
+                    decisionsCount: outcome?.decisions.count ?? 0,
+                    tasksCount: taskCountsBySession[src.id] ?? 0,
+                    openQuestionsCount: outcome?.openQuestions.count ?? 0,
+                    isGeneratingOutcome: generatingSessionIDs.contains(src.id) || outcome?.state == "pending",
+                    hasFailedOutcomeWithInput: hasFailedWithInput,
+                    hasSnapshots: hasSnapshots,
+                    hasExpertBlocks: hasExperts
+                )
+                return MeetingContentMeaningfulness.isMeaningful(input) {
+                    let sessionChunks = chunks(for: canonicalID)
+                    return AnySequence<String> {
+                        var chunkIndex = 0
+                        var eventIndex = 0
+                        return AnyIterator {
+                            while chunkIndex < sessionChunks.count {
+                                let events = sessionChunks[chunkIndex].events
+                                if eventIndex < events.count {
+                                    let event = events[eventIndex]
+                                    eventIndex += 1
+                                    if event.kind == "transcript" || event.kind == "chat" {
+                                        let trimmed = event.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                                        if !trimmed.isEmpty {
+                                            return trimmed
+                                        }
+                                    }
+                                } else {
+                                    chunkIndex += 1
+                                    eventIndex = 0
+                                }
+                            }
+                            return nil
+                        }
+                    }
+                }
+            }
+        }
+
+        let built = DerivedHistoryCache(
+            replicaRevision: replicaRevision,
+            viewModelVersion: viewModelVersion,
+            historySessions: historySessions,
+            meaningfulHistorySessions: meaningfulHistorySessions,
+            sourcesByHistoryID: sourcesByHistoryID,
+            openTaskCountsBySession: openTaskCountsBySession,
+            relatedIDsByCanonical: relatedIDsByCanonical
+        )
+        derivedHistoryCacheStorage = built
+        return built
+    }
+
     var historySessions: [IOSMeetingSessionItem] {
-        let ids = Set(sessions.map(\.id))
-        return sessions.filter { replica.workspaceDoc.resolveHistorySessionID(for: $0.id, visibleIDs: ids) == $0.id }
+        derivedHistoryCache().historySessions
+    }
+
+    var openTaskCountsBySession: [UUID: Int] {
+        derivedHistoryCache().openTaskCountsBySession
     }
 
     func visibleHistorySessions(includeEmpty: Bool) -> [IOSMeetingSessionItem] {
-        let all = historySessions
-        guard !includeEmpty else { return all }
-        let visibleIDs = Set(sessions.map(\.id))
-        var sourcesByHistoryID: [UUID: [IOSMeetingSessionItem]] = [:]
-        for session in sessions {
-            let historyID = replica.workspaceDoc.resolveHistorySessionID(for: session.id, visibleIDs: visibleIDs)
-            sourcesByHistoryID[historyID, default: []].append(session)
-        }
-        let taskCountsBySession = tasks.reduce(into: [UUID: Int]()) { counts, task in
-            counts[task.sessionID, default: 0] += 1
-        }
-        let transcriptTextsBySession = replica.workspaceDoc.transcriptTextsByCanonicalSession()
-        return all.filter { session in
-            let sources = sourcesByHistoryID[session.id] ?? [session]
-            return sources.contains { src in
-                let canonicalID = replica.workspaceDoc.resolveCanonicalSessionID(for: src.id)
-                let note = notesBySession[src.id]
-                let outcome = outcomesBySession[src.id]
-                let texts = transcriptTextsBySession[canonicalID] ?? []
-                let hasFailedWithInput = (outcome?.state == "failed" || outcomeErrors[src.id] != nil) && !texts.isEmpty
-                let hasSnapshots = relatedSnapshotSessionIDs(for: src.id, includeHistoryGroup: false).contains {
-                    snapshotSessionIDs.contains($0)
-                }
-                let hasExperts = !(expertBlocksBySession[src.id]?.filter { !$0.isDeleted.value }.isEmpty ?? true)
-                return MeetingContentMeaningfulness.isMeaningful(
-                    MeetingMeaningfulnessInput(
-                        hasNotes: note?.isEmpty == false,
-                        notePreview: note?.markdown,
-                        outcomeSummary: outcome?.summary,
-                        decisionsCount: outcome?.decisions.count ?? 0,
-                        tasksCount: taskCountsBySession[src.id] ?? 0,
-                        openQuestionsCount: outcome?.openQuestions.count ?? 0,
-                        isGeneratingOutcome: generatingSessionIDs.contains(src.id) || outcome?.state == "pending",
-                        hasFailedOutcomeWithInput: hasFailedWithInput,
-                        hasSnapshots: hasSnapshots,
-                        hasExpertBlocks: hasExperts,
-                        transcriptTexts: texts
-                    )
-                )
-            }
-        }
+        let cache = derivedHistoryCache()
+        return includeEmpty ? cache.historySessions : cache.meaningfulHistorySessions
     }
 
     func linkedHistorySources(for id: UUID) -> [IOSMeetingSessionItem] {
-        let ids = Set(sessions.map(\.id))
-        return sessions.filter {
-            $0.id != id && replica.workspaceDoc.resolveHistorySessionID(for: $0.id, visibleIDs: ids) == id
-        }
+        (derivedHistoryCache().sourcesByHistoryID[id] ?? []).filter { $0.id != id }
     }
 
     func calendarAssociation(for sessionID: UUID) -> MeetingCalendarAssociation? {
@@ -2255,19 +2348,78 @@ final class IOSWorkspaceCoordinator: ObservableObject {
     func historyTranscriptForDisplay(sessionID: UUID) async -> (events: [SyncedTranscriptEvent], isLocalArchiveOnly: Bool) {
         let sources = linkedHistorySources(for: sessionID)
         guard !sources.isEmpty else { return await transcriptForDisplay(sessionID: sessionID) }
-        var byID: [String: SyncedTranscriptEvent] = [:]
+        var perSource: [[SyncedTranscriptEvent]] = []
+        perSource.reserveCapacity(1 + sources.count)
         var archiveOnly = true
         for id in [sessionID] + sources.map(\.id) {
             let (events, local) = await transcriptForDisplay(sessionID: id)
             if !events.isEmpty { archiveOnly = archiveOnly && local }
-            for event in events {
-                let older = byID[event.id]
-                var preferred = older.map { $0.revisions.count > event.revisions.count ? $0 : event } ?? event
-                preferred.isBookmarked = event.isBookmarked || older?.isBookmarked == true
-                byID[event.id] = preferred
+            perSource.append(events)
+        }
+        let merged = await Task.detached(priority: .userInitiated) {
+            var byID: [String: SyncedTranscriptEvent] = [:]
+            for events in perSource {
+                for event in events {
+                    let older = byID[event.id]
+                    var preferred = older.map { $0.revisions.count > event.revisions.count ? $0 : event } ?? event
+                    preferred.isBookmarked = event.isBookmarked || older?.isBookmarked == true
+                    byID[event.id] = preferred
+                }
+            }
+            return byID.values.sorted { ($0.occurredAt, $0.id) < ($1.occurredAt, $1.id) }
+        }.value
+        return (merged, archiveOnly)
+    }
+
+    func hasLocalOnlyTranscript(sessionID: UUID) async -> Bool {
+        let sources = linkedHistorySources(for: sessionID)
+        let targetIDs = [sessionID] + sources.map(\.id)
+        let doc = replica.workspaceDoc
+        let retention = syncPreferences.transcriptRetention
+        let retentionInterval = retention.timeInterval
+        let now = Date()
+        var startedAtByCanonical: [UUID: Date] = [:]
+        var canonicals: [UUID] = []
+        for id in targetIDs {
+            let sid = doc.resolveCanonicalSessionID(for: id)
+            if !canonicals.contains(sid) {
+                canonicals.append(sid)
+                startedAtByCanonical[sid] = sessions.first(where: { $0.id == sid })?.startedAt ?? now
             }
         }
-        return (byID.values.sorted { ($0.occurredAt, $0.id) < ($1.occurredAt, $1.id) }, archiveOnly)
+        let targetCanonicalSet = Set(canonicals)
+        let chunkCheck = await Task.detached(priority: .utility) { () -> (hasAnyByCanonical: Set<UUID>, hasSpeechByCanonical: Set<UUID>) in
+            var hasAny: Set<UUID> = []
+            var hasSpeech: Set<UUID> = []
+            for chunk in doc.transcriptChunks.values where !chunk.isDeleted && !chunk.events.isEmpty {
+                let sid = doc.resolveCanonicalSessionID(for: chunk.sessionID)
+                guard targetCanonicalSet.contains(sid) else { continue }
+                hasAny.insert(sid)
+                if !hasSpeech.contains(sid) && chunk.events.contains(where: { $0.kind == "transcript" }) {
+                    hasSpeech.insert(sid)
+                }
+            }
+            return (hasAny, hasSpeech)
+        }.value
+
+        for sid in canonicals {
+            if chunkCheck.hasAnyByCanonical.contains(sid) {
+                guard chunkCheck.hasSpeechByCanonical.contains(sid) else { continue }
+                let startedAt = startedAtByCanonical[sid] ?? now
+                let agedOut = retentionInterval.map { now.timeIntervalSince(startedAt) > $0 } ?? (retention == .off)
+                if agedOut { return true }
+                continue
+            }
+            let local = (try? await store.loadTranscriptEvents(sessionID: sid)) ?? []
+            if !local.isEmpty {
+                if local.contains(where: { $0.kind == "transcript" }) { return true }
+                continue
+            }
+            if let archived = await archiveStore.loadTranscript(sessionID: sid), !archived.isEmpty {
+                if archived.contains(where: { $0.kind == "transcript" }) { return true }
+            }
+        }
+        return false
     }
 
     func transcriptForDisplay(sessionID: UUID) async -> (events: [SyncedTranscriptEvent], isLocalArchiveOnly: Bool) {

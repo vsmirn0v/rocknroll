@@ -1463,6 +1463,7 @@ final class IOSWorkspaceSyncTests: XCTestCase {
 
     func testLegacyReplicaMigratesToDigestsAndSidecarWithoutReuploadOrIdleRewrite() async throws {
         var f = try await makeCoordinator()
+        f.workspace.outcomeConfig.autoGenerateOnLeave = false
         let url = try XCTUnwrap(URL(string: "https://rock.glowsoft.ru/jams/legacy-ios"))
         let controllerID = UUID()
         let sid = f.workspace.beginSession(
@@ -1875,5 +1876,104 @@ final class IOSWorkspaceSyncTests: XCTestCase {
         await f.workspace.synchronizeNow()
         XCTAssertTrue(f.libraryCloud.savedRecordIDs.isEmpty, "Unchanged library records must not re-upload after off-main digest computation")
         XCTAssertTrue(f.transcriptCloud.savedRecordIDs.isEmpty, "Unchanged transcript chunks must not re-upload after off-main digest computation")
+    }
+
+    func testVisibleHistorySessionsUsesLazyMeaningfulnessAndCachesAcrossCalls() async throws {
+        let f = try await makeCoordinator(isOnline: { true }, graceOverride: 0.05)
+        f.workspace.outcomeConfig.autoGenerateOnLeave = false
+        let now = Date()
+
+        // 1. Empty session: hidden by default, shown with includeEmpty: true.
+        let emptyCID = UUID()
+        let emptyURL = URL(string: "https://meet.example.com/empty-room")!
+        let emptySID = f.workspace.beginSession(
+            controllerID: emptyCID,
+            requestedWorkspaceID: nil,
+            title: "Empty Session",
+            invitation: emptyURL,
+            roomIdentity: emptyURL.absoluteString,
+            calendarMeeting: nil
+        )
+        f.workspace.finishSession(controllerID: emptyCID, endedAt: now.addingTimeInterval(15))
+        try await Task.sleep(for: .milliseconds(60))
+
+        // 2. Filler-only session ("test hello 1 2 3"): hidden by default.
+        let fillerCID = UUID()
+        let fillerURL = URL(string: "https://meet.example.com/filler-room")!
+        let fillerSID = f.workspace.beginSession(
+            controllerID: fillerCID,
+            requestedWorkspaceID: nil,
+            title: "Mic Check",
+            invitation: fillerURL,
+            roomIdentity: fillerURL.absoluteString,
+            calendarMeeting: nil
+        )
+        f.workspace.recordLiveEvents(
+            controllerID: fillerCID,
+            events: [
+                SyncedTranscriptEvent(
+                    id: "filler-1",
+                    kind: "transcript",
+                    occurredAt: now,
+                    speaker: "Vlad",
+                    isOwn: true,
+                    text: "test hello 1 2 3",
+                    deviceID: f.roomSync.deviceID
+                )
+            ],
+            micIntervals: []
+        )
+        f.workspace.finishSession(controllerID: fillerCID, endedAt: now.addingTimeInterval(20))
+        try await Task.sleep(for: .milliseconds(60))
+
+        // 3. Substantive transcript session: visible by default.
+        let liveCID = UUID()
+        let liveURL = URL(string: "https://meet.example.com/substantive-room")!
+        let liveSID = f.workspace.beginSession(
+            controllerID: liveCID,
+            requestedWorkspaceID: nil,
+            title: "Architecture Review",
+            invitation: liveURL,
+            roomIdentity: liveURL.absoluteString,
+            calendarMeeting: nil
+        )
+        f.workspace.recordLiveEvents(
+            controllerID: liveCID,
+            events: [
+                SyncedTranscriptEvent(
+                    id: "sub-1",
+                    kind: "transcript",
+                    occurredAt: now,
+                    speaker: "Vlad",
+                    isOwn: true,
+                    text: "Let us cache derived history sessions and remove synchronous Markdown parsing.",
+                    deviceID: f.roomSync.deviceID
+                )
+            ],
+            micIntervals: []
+        )
+        f.workspace.finishSession(controllerID: liveCID, endedAt: now.addingTimeInterval(40))
+        try await Task.sleep(for: .milliseconds(80))
+
+        XCTAssertEqual(Set(f.workspace.visibleHistorySessions(includeEmpty: true).map(\.id)), [emptySID, fillerSID, liveSID])
+        XCTAssertEqual(f.workspace.visibleHistorySessions(includeEmpty: false).map(\.id), [liveSID])
+        // Repeated read hits cache cleanly with identical results.
+        XCTAssertEqual(f.workspace.visibleHistorySessions(includeEmpty: false).map(\.id), [liveSID])
+
+        // Adding a task to emptySID immediately invalidates DerivedHistoryCache and updates openTaskCountsBySession.
+        let added = await f.workspace.addTask(sessionID: emptySID, text: "Follow up on agenda", owner: "Vlad", dueDay: nil, reminderAt: nil)
+        let createdTask = try XCTUnwrap(added?.item)
+        XCTAssertEqual(Set(f.workspace.visibleHistorySessions(includeEmpty: false).map(\.id)), [emptySID, liveSID])
+        XCTAssertEqual(f.workspace.openTaskCountsBySession[emptySID], 1)
+
+        await f.workspace.toggleTaskDone(createdTask.id)
+        XCTAssertNil(f.workspace.openTaskCountsBySession[emptySID])
+
+        // Retained 30-day cloud sync + chunk present => not aged out / local-only; retention off => local-only.
+        let retainedLocalOnly = await f.workspace.hasLocalOnlyTranscript(sessionID: liveSID)
+        XCTAssertFalse(retainedLocalOnly)
+        f.roomSync.setTranscriptRetention(.off)
+        let offLocalOnly = await f.workspace.hasLocalOnlyTranscript(sessionID: liveSID)
+        XCTAssertTrue(offLocalOnly)
     }
 }

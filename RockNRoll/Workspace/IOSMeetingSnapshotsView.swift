@@ -1,4 +1,5 @@
 import ConferenceCore
+import ImageIO
 import SwiftUI
 import UIKit
 
@@ -78,7 +79,17 @@ private struct IOSSnapshotThumbnailCard: View {
         .task(id: record.relativeFileName) {
             let url = await MeetingSnapshotStore.shared.imageURL(for: record)
             thumbnail = await Task.detached(priority: .utility) {
-                UIImage(contentsOfFile: url.path)
+                let options: [CFString: Any] = [
+                    kCGImageSourceShouldCache: false,
+                    kCGImageSourceCreateThumbnailFromImageAlways: true,
+                    kCGImageSourceThumbnailMaxPixelSize: 468,
+                    kCGImageSourceCreateThumbnailWithTransform: true
+                ]
+                if let source = CGImageSourceCreateWithURL(url as CFURL, nil),
+                   let cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) {
+                    return UIImage(cgImage: cgImage)
+                }
+                return UIImage(contentsOfFile: url.path)
             }.value
         }
     }

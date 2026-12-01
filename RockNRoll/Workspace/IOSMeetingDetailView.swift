@@ -46,8 +46,12 @@ struct IOSMeetingDetailView: View {
     @State private var newTaskReminder = Date().addingTimeInterval(3600)
 
     @State private var transcriptEvents: [SyncedTranscriptEvent] = []
+    @State private var transcriptByID: [String: SyncedTranscriptEvent] = [:]
     @State private var foldedTranscriptIndex: [String: String] = [:]
     @State private var transcriptIsLocalOnly = false
+    @State private var hasLocalOnlyTranscript = false
+    @State private var loadedTranscriptSessionID: UUID?
+    @State private var isLoadingTranscript = false
     @State private var transcriptSearch = ""
     @State private var copiedTranscriptFeedback = false
     @State private var cachedPreviewMarkdown: AttributedString?
@@ -238,12 +242,26 @@ struct IOSMeetingDetailView: View {
             loadInitialState()
         }
         .onChange(of: sessionID) { _, _ in
+            loadedTranscriptSessionID = nil
+            transcriptEvents = []
+            transcriptByID = [:]
+            foldedTranscriptIndex = [:]
+            transcriptIsLocalOnly = false
+            hasLocalOnlyTranscript = false
+            isLoadingTranscript = false
             loadInitialState()
-            Task { await loadTranscript() }
         }
-        .onChange(of: tab) { oldTab, _ in
+        .onChange(of: tab) { oldTab, newTab in
             if oldTab == .settings {
                 flushPendingJiraDraftsIfNeeded()
+            }
+            if newTab == .transcript {
+                Task { await ensureTranscriptLoaded(buildSearchIndex: true) }
+            }
+        }
+        .onChange(of: showingAddExpertSummary) { _, isShowing in
+            if isShowing {
+                Task { await ensureTranscriptLoaded(buildSearchIndex: false) }
             }
         }
         .onChange(of: previewNotes) { _, isPreview in
@@ -253,7 +271,7 @@ struct IOSMeetingDetailView: View {
             if previewNotes { refreshNotePreviewIfNeeded() }
         }
         .task(id: sessionID) {
-            await loadTranscript()
+            await loadSummaryTranscriptMetadataIfNeeded()
         }
         .onDisappear {
             flushPendingJiraDraftsIfNeeded()
@@ -650,7 +668,7 @@ struct IOSMeetingDetailView: View {
                     Label(L("Save in Obsidian on Mac"), systemImage: "square.and.arrow.down.on.square")
                 }
                 .disabled(!sync.enabled)
-                if transcriptIsLocalOnly, transcriptEvents.contains(where: { $0.kind == "transcript" }) {
+                if hasLocalOnlyTranscript || (transcriptIsLocalOnly && transcriptEvents.contains(where: { $0.kind == "transcript" })) {
                     Text(L("This transcript is stored locally on this iPhone. Obsidian export uses the transcript available on the Mac."))
                         .font(.caption)
                         .foregroundStyle(.secondary)
@@ -808,7 +826,10 @@ struct IOSMeetingDetailView: View {
                 .padding(.horizontal)
             }
 
-            if filtered.isEmpty {
+            if isLoadingTranscript && transcriptEvents.isEmpty {
+                ProgressView()
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else if filtered.isEmpty {
                 ContentUnavailableView(
                     L("No Transcript"),
                     systemImage: "text.alignleft",
@@ -1329,15 +1350,63 @@ struct IOSMeetingDetailView: View {
         presenter.present(sheet, animated: true)
     }
 
-    private func loadTranscript() async {
-        let (events, isLocal) = await workspace.historyTranscriptForDisplay(sessionID: sessionID)
-        var index: [String: String] = Dictionary(minimumCapacity: events.count)
-        for event in events {
-            index[event.id] = "\((event.speaker ?? "")) \(event.text)".workspaceFolded
+    private func loadSummaryTranscriptMetadataIfNeeded() async {
+        let targetSessionID = sessionID
+        let localOnly = await workspace.hasLocalOnlyTranscript(sessionID: targetSessionID)
+        guard !Task.isCancelled, sessionID == targetSessionID else { return }
+        hasLocalOnlyTranscript = localOnly
+
+        let needsFullTranscriptImmediately = tab == .transcript
+            || showingAddExpertSummary
+            || (workspace.expertBlocksBySession[resolvedSessionID] ?? []).contains {
+                !$0.isDeleted.value && $0.citations.value.values.contains { !$0.isEmpty }
+            }
+        if needsFullTranscriptImmediately {
+            await ensureTranscriptLoaded(buildSearchIndex: tab == .transcript)
         }
+    }
+
+    private func ensureTranscriptLoaded(buildSearchIndex: Bool) async {
+        let targetSessionID = sessionID
+        if loadedTranscriptSessionID == targetSessionID {
+            if buildSearchIndex && foldedTranscriptIndex.isEmpty && !transcriptEvents.isEmpty {
+                let eventsSnapshot = transcriptEvents
+                let index = await Task.detached(priority: .utility) {
+                    var built: [String: String] = Dictionary(minimumCapacity: eventsSnapshot.count)
+                    for event in eventsSnapshot {
+                        built[event.id] = "\((event.speaker ?? "")) \(event.text)".workspaceFolded
+                    }
+                    return built
+                }.value
+                guard !Task.isCancelled, sessionID == targetSessionID else { return }
+                foldedTranscriptIndex = index
+            }
+            return
+        }
+
+        isLoadingTranscript = true
+        let (events, isLocal) = await workspace.historyTranscriptForDisplay(sessionID: targetSessionID)
+        let built = await Task.detached(priority: .userInitiated) { () -> (byID: [String: SyncedTranscriptEvent], index: [String: String]) in
+            var byID: [String: SyncedTranscriptEvent] = Dictionary(minimumCapacity: events.count)
+            var index: [String: String] = buildSearchIndex ? Dictionary(minimumCapacity: events.count) : [:]
+            for event in events {
+                byID[event.id] = event
+                if buildSearchIndex {
+                    index[event.id] = "\((event.speaker ?? "")) \(event.text)".workspaceFolded
+                }
+            }
+            return (byID, index)
+        }.value
+        guard !Task.isCancelled, sessionID == targetSessionID else { return }
         transcriptEvents = events
-        foldedTranscriptIndex = index
+        transcriptByID = built.byID
+        foldedTranscriptIndex = built.index
         transcriptIsLocalOnly = isLocal
+        if isLocal && events.contains(where: { $0.kind == "transcript" }) {
+            hasLocalOnlyTranscript = true
+        }
+        loadedTranscriptSessionID = targetSessionID
+        isLoadingTranscript = false
     }
 
     private func obsidianStateLabel(_ state: String) -> String {
@@ -1377,7 +1446,7 @@ struct IOSMeetingDetailView: View {
                     IOSExpertBlockCardView(
                         block: block,
                         isPrimary: isPrimary,
-                        transcriptEvents: transcriptEvents,
+                        transcriptByID: transcriptByID,
                         isGenerating: workspace.generatingExpertSessionIDs.contains(resolvedSessionID),
                         onSetPrimary: {
                             Task { try? await workspace.setPrimaryExpertBlock(sessionID: resolvedSessionID, blockID: block.id) }
@@ -1437,7 +1506,7 @@ struct IOSMeetingDetailView: View {
 private struct IOSExpertBlockCardView: View {
     let block: SyncedMeetingExpertBlock
     let isPrimary: Bool
-    let transcriptEvents: [SyncedTranscriptEvent]
+    let transcriptByID: [String: SyncedTranscriptEvent]
     let isGenerating: Bool
     let onSetPrimary: () -> Void
     let onEdit: () -> Void
@@ -1446,11 +1515,15 @@ private struct IOSExpertBlockCardView: View {
     let onDelete: () -> Void
     let onJumpToTranscriptSnippet: (String) -> Void
 
+    @State private var cachedAttributedBody: AttributedString?
+    @State private var cachedBodySource = ""
+
     private var citationEntries: [(label: String, snippet: String)] {
         let sortedIDs = Array(Set(block.citations.value.values.flatMap { $0 })).sorted()
         var result: [(String, String)] = []
+        result.reserveCapacity(sortedIDs.count)
         for (idx, eventID) in sortedIDs.enumerated() {
-            if let ev = transcriptEvents.first(where: { $0.id == eventID }) {
+            if let ev = transcriptByID[eventID] {
                 let quote = String(ev.text.trimmingCharacters(in: .whitespacesAndNewlines).prefix(32))
                 result.append(("L\(idx + 1)", quote))
             }
@@ -1502,13 +1575,24 @@ private struct IOSExpertBlockCardView: View {
                     .foregroundStyle(.primary)
             }
 
-            if !block.markdownBody.value.isEmpty {
-                if let attr = try? AttributedString(markdown: block.markdownBody.value) {
-                    Text(attr)
-                        .font(.footnote)
-                } else {
-                    Text(block.markdownBody.value)
-                        .font(.footnote)
+            let markdown = block.markdownBody.value
+            if !markdown.isEmpty {
+                Group {
+                    if cachedBodySource == markdown, let attr = cachedAttributedBody {
+                        Text(attr)
+                    } else {
+                        Text(markdown)
+                    }
+                }
+                .font(.footnote)
+                .task(id: markdown) {
+                    if cachedBodySource == markdown, cachedAttributedBody != nil { return }
+                    let parsed = await Task.detached(priority: .userInitiated) {
+                        try? AttributedString(markdown: markdown)
+                    }.value
+                    guard !Task.isCancelled, block.markdownBody.value == markdown else { return }
+                    cachedBodySource = markdown
+                    cachedAttributedBody = parsed
                 }
             }
 

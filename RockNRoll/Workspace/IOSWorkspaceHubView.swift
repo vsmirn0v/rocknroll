@@ -246,7 +246,9 @@ struct IOSWorkspaceHubView: View {
             }
         }
         .task {
-            await workspace.reloadFromStore()
+            if workspace.sessions.isEmpty {
+                await workspace.reloadFromStore()
+            }
         }
     }
 
@@ -412,11 +414,7 @@ struct IOSWorkspaceHubView: View {
                 Button(L("Show empty meetings")) { showEmptyMeetings = true }
             }
         } else {
-            let openTaskCounts = workspace.tasks.reduce(into: [UUID: Int]()) { counts, task in
-                if !task.done {
-                    counts[task.sessionID, default: 0] += 1
-                }
-            }
+            let openTaskCounts = workspace.openTaskCountsBySession
             let sections = historySections(from: history)
             let markers = historyDayMarkers(for: sections)
             let activeDay = selectedHistoryDay ?? sections.first?.dayStart
