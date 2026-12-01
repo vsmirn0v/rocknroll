@@ -18,6 +18,8 @@ import Foundation
     private var settingsWrite: Task<Void, Never>?
     private var settingsWriteGeneration = 0
     private var statusLoop: Task<Void, Never>?
+    private var cachedVaultBookmark: Data?
+    private var cachedVaultName: String?
     var onDestinationChanged: (@MainActor () async -> Void)?
 
     var isEnabled: Bool { destination?.enabled == true }
@@ -32,7 +34,10 @@ import Foundation
         let root = library.store.storeRoot.appendingPathComponent("ExportBackups", isDirectory: true)
         let journal = library.workspaceJournal
         let resolvedWorker = worker ?? ObsidianExportWorker(store: library.store, backupRoot: root, transcriptProvider: { session in
-            let events = await journal.exportSyncedEvents(sessionID: session.id, deviceID: "")
+            let rawEvents = await journal.session(id: session.id)?.events ?? []
+            let events = await Task.detached(priority: .utility) {
+                MeetingWorkspaceJournal.syncedTranscriptEvents(from: rawEvents, deviceID: "")
+            }.value
             if let body = MeetingMarkdownTemplate.transcriptBody(events: events, startedAt: session.recordedStart) {
                 return body
             }
@@ -282,8 +287,17 @@ import Foundation
             + ((try? await library.store.heldDeferredObsidianCount(destinationID: destination.id)) ?? 0)
         lastError = rows.first(where: { $0.paused })?.lastErrorCode
         lastSuccess = try? await library.store.latestObsidianDelivery(destinationID: destination.id)
-        vaultName = destination.vaultBookmark.flatMap(ObsidianVaultAccess.bookmarkedURL)?.lastPathComponent
-        if destination.vaultBookmark != nil {
+        if let bookmark = destination.vaultBookmark {
+            if cachedVaultBookmark != bookmark {
+                let resolvedName = await Task.detached(priority: .utility) {
+                    ObsidianVaultAccess.bookmarkedURL(bookmark)?.lastPathComponent
+                }.value
+                if self.destination?.vaultBookmark == bookmark {
+                    cachedVaultBookmark = bookmark
+                    cachedVaultName = resolvedName
+                }
+            }
+            vaultName = cachedVaultName
             waitingForVault = !(await worker.isVaultAccessible(for: destination))
             // Pick up any refreshed bookmark persisted by the worker without overwriting an in-flight user edit.
             if settingsWrite == nil, let latest = try? await library.store.destination(),
@@ -292,6 +306,9 @@ import Foundation
                 self.destination = latest
             }
         } else {
+            cachedVaultBookmark = nil
+            cachedVaultName = nil
+            vaultName = nil
             waitingForVault = false
         }
     }

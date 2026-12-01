@@ -567,7 +567,7 @@ struct MeetingWorkspaceSession: Codable, Equatable, Identifiable {
         Self.syncedTranscriptEvents(from: session(id: sessionID)?.events ?? [], deviceID: deviceID)
     }
 
-    static func syncedTranscriptEvents(from events: [MeetingWorkspaceEvent], deviceID: String = "") -> [SyncedTranscriptEvent] {
+    nonisolated static func syncedTranscriptEvents(from events: [MeetingWorkspaceEvent], deviceID: String = "") -> [SyncedTranscriptEvent] {
         events.compactMap { event -> SyncedTranscriptEvent? in
             let isAssistant = event.source == "assistantVoice"
                 || AssistantSpeechLedger.isAssistantSpeaker(event.author, role: nil)

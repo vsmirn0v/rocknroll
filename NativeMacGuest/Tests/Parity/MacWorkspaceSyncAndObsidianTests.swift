@@ -1313,4 +1313,63 @@ final class MacWorkspaceSyncAndObsidianTests: XCTestCase {
         try await f.sync.persistReplicaCheckpoint()
         XCTAssertEqual(f.sync.historySessionID(childID), parentID)
     }
+
+    func testReconcileOffMainActorExportsChunksCachesDigestsAndRefreshesVaultName() async throws {
+        let f = try await makeFixture()
+        let startedAt = Date() - 600
+        let endedAt = Date() - 120
+        let session = MeetingSessionRecord(
+            title: "Async Sync Session",
+            invitation: URL(string: "https://example.test/calls/async-sync"),
+            startedAt: startedAt,
+            endedAt: endedAt,
+            state: .ended
+        )
+        try await f.library.store.upsertSession(session)
+        await f.library.prepare()
+        let journal = f.library.workspaceJournal
+        journal.begin(sessionID: session.id, title: session.title, calendarSeriesID: nil, roomIdentity: nil, at: startedAt)
+        journal.observe(sessionID: session.id, events: [
+            MeetingWorkspaceEvent(
+                id: "ev-1",
+                kind: .transcript,
+                occurredAt: startedAt.addingTimeInterval(15),
+                source: "own",
+                author: "Alex",
+                text: "Testing off-main-thread chunk export"
+            )
+        ])
+        journal.end(sessionID: session.id, at: endedAt)
+
+        await f.sync.synchronizeNow()
+        try await Task.sleep(for: .milliseconds(200))
+
+        XCTAssertFalse(f.libraryCloud.savedRecordIDs.isEmpty)
+        XCTAssertFalse(f.transcriptCloud.savedRecordIDs.isEmpty)
+        let savedLibraryCount = f.libraryCloud.savedRecordIDs.count
+        let savedTranscriptCount = f.transcriptCloud.savedRecordIDs.count
+
+        // Second sync with unchanged records must reuse off-main-actor cached digests and skip re-upload.
+        await f.sync.synchronizeNow()
+        XCTAssertEqual(f.libraryCloud.savedRecordIDs.count, savedLibraryCount)
+        XCTAssertEqual(f.transcriptCloud.savedRecordIDs.count, savedTranscriptCount)
+
+        let archived = await f.archiveStore.loadTranscript(sessionID: session.id)
+        XCTAssertEqual(archived?.map(\.text), ["Testing off-main-thread chunk export"])
+
+        let vaultURL = temp.appendingPathComponent("TestObsidianVault", isDirectory: true)
+        try FileManager.default.createDirectory(at: vaultURL, withIntermediateDirectories: true)
+        let bookmark = try vaultURL.bookmarkData(options: .minimalBookmark, includingResourceValuesForKeys: nil, relativeTo: nil)
+        try await f.library.store.saveDestination(ObsidianDestinationRecord(enabled: true, vaultBookmark: bookmark))
+
+        let obsidian = ObsidianExportCoordinator(library: f.library, archive: f.archiveStore)
+        obsidian.load()
+        let deadline = ContinuousClock.now + .seconds(2)
+        while obsidian.vaultName == nil && ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        obsidian.stopStatusLoop()
+        XCTAssertEqual(obsidian.vaultName, "TestObsidianVault")
+        await f.library.close()
+    }
 }

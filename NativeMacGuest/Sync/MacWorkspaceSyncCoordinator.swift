@@ -73,6 +73,8 @@ final class MacWorkspaceSyncCoordinator: ObservableObject {
     private var micOpenStartBySession: [UUID: Date] = [:]
     private var remoteEventIDsBySession: [UUID: Set<String>] = [:]
     private var archivedFingerprints: [UUID: Int] = [:]
+    private var archiveTask: Task<Void, Never>?
+    private var loggedInitialSyncTiming = false
 
     private var lastLocalSchedule: (meetings: [CalendarMeeting], bindings: [String: URL], suppressed: [String: Date], activeCalendarIDs: Set<String>)?
     private var cancellables: Set<AnyCancellable> = []
@@ -953,9 +955,23 @@ final class MacWorkspaceSyncCoordinator: ObservableObject {
 
     private func runSyncLoop() async {
         isSyncing = true
+        let recordInitialTiming = !loggedInitialSyncTiming
+        let syncPassStartedAt = ProcessInfo.processInfo.systemUptime
+        var reconcileMs: Int?
         defer {
             isSyncing = false
             isManualSyncing = false
+            if recordInitialTiming && !loggedInitialSyncTiming {
+                loggedInitialSyncTiming = true
+                var fields: [String: Any] = [
+                    "phase": "mac-sync-pass",
+                    "ms": Int(((ProcessInfo.processInfo.systemUptime - syncPassStartedAt) * 1000).rounded())
+                ]
+                if let reconcileMs {
+                    fields["reconcileMs"] = reconcileMs
+                }
+                probeLog("startup-timing", fields)
+            }
         }
         await loadReplicaFromDiskIfNeeded()
 
@@ -966,8 +982,15 @@ final class MacWorkspaceSyncCoordinator: ObservableObject {
             if localHistoryNeedsReconciliation {
                 // Clear before awaiting so edits arriving during reconciliation retain a follow-up.
                 localHistoryNeedsReconciliation = false
-                do { try await reconcileLocalHistory() }
-                catch DeferredHistoryMerge.unsavedNotes {
+                let reconcileStartedAt = ProcessInfo.processInfo.systemUptime
+                do {
+                    try await reconcileLocalHistory()
+                    let elapsedMs = Int(((ProcessInfo.processInfo.systemUptime - reconcileStartedAt) * 1000).rounded())
+                    if reconcileMs == nil { reconcileMs = elapsedMs }
+                    if recordInitialTiming && !loggedInitialSyncTiming {
+                        probeLog("startup-timing", ["phase": "mac-sync-reconcile", "ms": elapsedMs])
+                    }
+                } catch DeferredHistoryMerge.unsavedNotes {
                     localHistoryNeedsReconciliation = true
                     requestedZones.formUnion(zonesToRun)
                     break
@@ -1130,17 +1153,38 @@ final class MacWorkspaceSyncCoordinator: ObservableObject {
         ingestLocalContextSettings()
         await pushAutoExportOverridesToLibrary()
         _ = await ingestLocalAssistantStateIntoDocument()
-        exportLocalTranscriptsAndArchive(snapshot: snapshot)
+        await exportLocalTranscriptsAndArchive(snapshot: snapshot)
         let associations = (calendar?.meetings ?? []).compactMap { event -> MeetingCalendarAssociation? in
             guard !event.allDay, !event.tentative, let room = event.roomIdentity else { return nil }
             return MeetingCalendarAssociation(event, room: room)
         }
-        var report = MeetingWorkspaceSyncDocument.LibraryMergeOutcome()
-        report.changedSessions = replica.workspaceDoc.inferCalendarAssociations(from: associations)
         let drafts = Set(snapshot.sessions.filter { notes.draft(sessionID: $0.id)?.isDirty == true }.map(\.id))
-        let redirects = replica.workspaceDoc.coalesceOverlappingSessions(excludingSessions: drafts)
-        for redirect in redirects {
-            report.changedSessions.formUnion([redirect.winner, redirect.loser])
+        let beforeRevision = replicaRevision
+        let baseDoc = replica.workspaceDoc
+        let inferred = await Task.detached(priority: .utility) { () -> (doc: MeetingWorkspaceSyncDocument, changedSessions: Set<UUID>, redirects: [(loser: UUID, winner: UUID)]) in
+            var workingDoc = baseDoc
+            var changed = workingDoc.inferCalendarAssociations(from: associations)
+            let redirects = workingDoc.coalesceOverlappingSessions(excludingSessions: drafts)
+            for redirect in redirects {
+                changed.formUnion([redirect.winner, redirect.loser])
+            }
+            return (workingDoc, changed, redirects)
+        }.value
+        var report = MeetingWorkspaceSyncDocument.LibraryMergeOutcome()
+        let redirects: [(loser: UUID, winner: UUID)]
+        if replicaRevision == beforeRevision {
+            if inferred.doc != replica.workspaceDoc {
+                replica.workspaceDoc = inferred.doc
+            }
+            report.changedSessions = inferred.changedSessions
+            redirects = inferred.redirects
+        } else {
+            report.changedSessions = replica.workspaceDoc.inferCalendarAssociations(from: associations)
+            let currentDrafts = Set(snapshot.sessions.filter { notes.draft(sessionID: $0.id)?.isDirty == true }.map(\.id))
+            redirects = replica.workspaceDoc.coalesceOverlappingSessions(excludingSessions: currentDrafts)
+            for redirect in redirects {
+                report.changedSessions.formUnion([redirect.winner, redirect.loser])
+            }
         }
         guard !report.changedSessions.isEmpty else {
             replica.pendingHistoryApply = nil
@@ -1246,12 +1290,18 @@ final class MacWorkspaceSyncCoordinator: ObservableObject {
         let postExportSnapshot = try await meetingLibrary.store.localSyncSnapshot(exporterDeviceID: deviceID)
         refreshObsidianReceipts(from: postExportSnapshot)
 
-        let pending = replica.workspaceDoc.pendingLibraryRecords(acknowledgedDigests: replica.acknowledgedLibraryDigests)
-        if !pending.isEmpty {
-            let saved = try await libraryTransport.save(pending, session: zoneSession)
+        let libDoc = replica.workspaceDoc
+        let libAck = replica.acknowledgedLibraryDigests
+        let pendingResult = await Task.detached(priority: .utility) {
+            Self.filterPendingSyncRecords(libDoc.allLibraryRecords, acknowledged: libAck)
+        }.value
+        if !pendingResult.pending.isEmpty {
+            let saved = try await libraryTransport.save(pendingResult.pending, session: zoneSession)
             if !saved.isEmpty { lastCloudSaveCompletedAt = now() }
+            let missingDigests = await Self.computeMissingDigestsIfNeeded(saved, cached: pendingResult.digests)
             for record in saved {
-                replica.acknowledgedLibraryDigests[record.syncRecordID] = SyncRecordDigest.sha256(record)
+                let id = record.syncRecordID
+                replica.acknowledgedLibraryDigests[id] = pendingResult.digests[id] ?? missingDigests[id]
                 if case .note(let note) = record {
                     try? await meetingLibrary.store.saveNoteSyncBase(note.sessionID, markdown: note.markdown)
                 }
@@ -1299,18 +1349,22 @@ final class MacWorkspaceSyncCoordinator: ObservableObject {
             if retention != .off { try await mergeIncomingTranscripts(session: zoneSession, requeueObsidian: true) }
         }
 
-        let eligible = replica.workspaceDoc.transcriptRecordsForCloud(retention: retention)
-        let pending = eligible.filter {
-            replica.acknowledgedTranscriptDigests[$0.syncRecordID] != SyncRecordDigest.sha256($0)
-        }
-        if !pending.isEmpty {
-            let saved = try await transcriptTransport.save(pending, session: zoneSession)
+        let txDoc = replica.workspaceDoc
+        let txAck = replica.acknowledgedTranscriptDigests
+        let pendingResult = await Task.detached(priority: .utility) {
+            let eligible = txDoc.transcriptRecordsForCloud(retention: retention)
+            return Self.filterPendingSyncRecords(eligible, acknowledged: txAck)
+        }.value
+        if !pendingResult.pending.isEmpty {
+            let saved = try await transcriptTransport.save(pendingResult.pending, session: zoneSession)
             if !saved.isEmpty { lastCloudSaveCompletedAt = now() }
+            let missingDigests = await Self.computeMissingDigestsIfNeeded(saved, cached: pendingResult.digests)
             for record in saved {
-                replica.acknowledgedTranscriptDigests[record.syncRecordID] = SyncRecordDigest.sha256(record)
+                let id = record.syncRecordID
+                replica.acknowledgedTranscriptDigests[id] = pendingResult.digests[id] ?? missingDigests[id]
                 if case .chunk(let chunk) = record {
                     replica.workspaceDoc.markTranscriptUploaded(
-                        recordID: record.syncRecordID,
+                        recordID: id,
                         sessionStartedAt: chunk.sessionStartedAt
                     )
                 }
@@ -1349,14 +1403,18 @@ final class MacWorkspaceSyncCoordinator: ObservableObject {
             for id in expiredIDs { replica.acknowledgedScheduleDigests.removeValue(forKey: id) }
         }
 
-        let pending = replica.scheduleDoc.records.filter {
-            replica.acknowledgedScheduleDigests[$0.syncRecordID] != SyncRecordDigest.sha256($0)
-        }
-        if !pending.isEmpty {
-            let saved = try await scheduleTransport.save(pending, session: zoneSession)
+        let scheduleRecords = replica.scheduleDoc.records
+        let scheduleAck = replica.acknowledgedScheduleDigests
+        let pendingResult = await Task.detached(priority: .utility) {
+            Self.filterPendingSyncRecords(scheduleRecords, acknowledged: scheduleAck)
+        }.value
+        if !pendingResult.pending.isEmpty {
+            let saved = try await scheduleTransport.save(pendingResult.pending, session: zoneSession)
             if !saved.isEmpty { lastCloudSaveCompletedAt = now() }
+            let missingDigests = await Self.computeMissingDigestsIfNeeded(saved, cached: pendingResult.digests)
             for record in saved {
-                replica.acknowledgedScheduleDigests[record.syncRecordID] = SyncRecordDigest.sha256(record)
+                let id = record.syncRecordID
+                replica.acknowledgedScheduleDigests[id] = pendingResult.digests[id] ?? missingDigests[id]
             }
         }
 
@@ -1890,41 +1948,119 @@ final class MacWorkspaceSyncCoordinator: ObservableObject {
         }
     }
 
-    private func exportLocalTranscriptsAndArchive(snapshot: MeetingLibraryStore.LocalLibrarySyncSnapshot) {
+    nonisolated private static func filterPendingSyncRecords<Record: SyncZoneRecord>(
+        _ records: [Record],
+        acknowledged: [String: String]
+    ) -> (pending: [Record], digests: [String: String]) {
+        var pending: [Record] = []
+        var digests: [String: String] = [:]
+        digests.reserveCapacity(records.count)
+        for record in records {
+            let digest = SyncRecordDigest.sha256(record)
+            let id = record.syncRecordID
+            digests[id] = digest
+            if acknowledged[id] != digest {
+                pending.append(record)
+            }
+        }
+        return (pending, digests)
+    }
+
+    private static func computeMissingDigestsIfNeeded<Record: SyncZoneRecord & Sendable>(
+        _ saved: [Record],
+        cached: [String: String]
+    ) async -> [String: String] {
+        let missing = saved.filter { cached[$0.syncRecordID] == nil }
+        guard !missing.isEmpty else { return [:] }
+        return await Task.detached(priority: .utility) {
+            var result: [String: String] = [:]
+            result.reserveCapacity(missing.count)
+            for record in missing {
+                result[record.syncRecordID] = SyncRecordDigest.sha256(record)
+            }
+            return result
+        }.value
+    }
+
+    private struct TranscriptExportInput: Sendable {
+        let sid: UUID
+        let canonicalID: UUID
+        let startedAt: Date
+        let endedAt: Date?
+        let updatedAt: Date
+        let isEnded: Bool
+        let events: [MeetingWorkspaceEvent]
+        let remoteIDs: Set<String>
+        let micIntervals: [DateInterval]
+    }
+
+    private func exportLocalTranscriptsAndArchive(snapshot: MeetingLibraryStore.LocalLibrarySyncSnapshot) async {
+        var inputs: [TranscriptExportInput] = []
+        inputs.reserveCapacity(snapshot.sessions.count)
         for session in snapshot.sessions {
             let sid = session.id
-            let canonicalID = replica.workspaceDoc.resolveCanonicalSessionID(for: sid)
-            guard let journal = journalProvider(sid) else { continue }
-            let remoteIDs = remoteEventIDsBySession[sid] ?? []
-            let rawLocal = journal.exportSyncedEvents(sessionID: sid, deviceID: deviceID)
-                .filter { !remoteIDs.contains($0.id) }
-            guard !rawLocal.isEmpty else { continue }
-
+            guard let journal = journalProvider(sid),
+                  let rawEvents = journal.session(id: sid)?.events,
+                  !rawEvents.isEmpty else { continue }
+            inputs.append(TranscriptExportInput(
+                sid: sid,
+                canonicalID: replica.workspaceDoc.resolveCanonicalSessionID(for: sid),
+                startedAt: session.startedAt,
+                endedAt: session.endedAt,
+                updatedAt: session.updatedAt,
+                isEnded: session.state == .ended,
+                events: rawEvents,
+                remoteIDs: remoteEventIDsBySession[sid] ?? [],
+                micIntervals: micIntervalsBySession[sid] ?? []
+            ))
+        }
+        guard !inputs.isEmpty else { return }
+        let existingChunks = replica.workspaceDoc.transcriptChunks
+        let localDeviceID = deviceID
+        let exported = await Task.detached(priority: .utility) { () -> (changedChunks: [SyncedTranscriptChunk], endedCanonicalIDs: [UUID]) in
+            var changedChunks: [SyncedTranscriptChunk] = []
+            var endedCanonicalIDs: [UUID] = []
             let chunkSize = 200
-            let chunks = stride(from: 0, to: rawLocal.count, by: chunkSize).enumerated().map { idx, start -> SyncedTranscriptChunk in
-                let slice = Array(rawLocal[start..<min(start + chunkSize, rawLocal.count)])
-                return SyncedTranscriptChunk(
-                    sessionID: canonicalID,
-                    deviceID: deviceID,
-                    chunkIndex: idx,
-                    sessionStartedAt: session.startedAt,
-                    sessionEndedAt: session.endedAt,
-                    micActiveIntervals: micIntervalsBySession[sid] ?? [],
-                    events: slice,
-                    updatedAt: session.updatedAt
-                )
-            }
-            for chunk in chunks {
-                let existing = replica.workspaceDoc.transcriptChunks[chunk.id]
-                if existing?.events != chunk.events || existing?.sessionEndedAt != chunk.sessionEndedAt ||
-                    existing?.micActiveIntervals != chunk.micActiveIntervals {
-                    replica.workspaceDoc.upsertTranscriptChunk(chunk)
+            for item in inputs {
+                let rawLocal = MeetingWorkspaceJournal.syncedTranscriptEvents(from: item.events, deviceID: localDeviceID)
+                    .filter { !item.remoteIDs.contains($0.id) }
+                guard !rawLocal.isEmpty else { continue }
+                let chunks = stride(from: 0, to: rawLocal.count, by: chunkSize).enumerated().map { idx, start -> SyncedTranscriptChunk in
+                    let slice = Array(rawLocal[start..<min(start + chunkSize, rawLocal.count)])
+                    return SyncedTranscriptChunk(
+                        sessionID: item.canonicalID,
+                        deviceID: localDeviceID,
+                        chunkIndex: idx,
+                        sessionStartedAt: item.startedAt,
+                        sessionEndedAt: item.endedAt,
+                        micActiveIntervals: item.micIntervals,
+                        events: slice,
+                        updatedAt: item.updatedAt
+                    )
+                }
+                for chunk in chunks {
+                    let existing = existingChunks[chunk.id]
+                    if existing?.events != chunk.events || existing?.sessionEndedAt != chunk.sessionEndedAt ||
+                        existing?.micActiveIntervals != chunk.micActiveIntervals {
+                        changedChunks.append(chunk)
+                    }
+                }
+                if item.isEnded {
+                    endedCanonicalIDs.append(item.canonicalID)
                 }
             }
+            return (changedChunks, endedCanonicalIDs)
+        }.value
 
-            if session.state == .ended {
-                archiveUpdatedSessions([canonicalID])
+        for chunk in exported.changedChunks {
+            let existing = replica.workspaceDoc.transcriptChunks[chunk.id]
+            if existing?.events != chunk.events || existing?.sessionEndedAt != chunk.sessionEndedAt ||
+                existing?.micActiveIntervals != chunk.micActiveIntervals {
+                replica.workspaceDoc.upsertTranscriptChunk(chunk)
             }
+        }
+        if !exported.endedCanonicalIDs.isEmpty {
+            archiveUpdatedSessions(exported.endedCanonicalIDs)
         }
     }
 
@@ -2356,19 +2492,36 @@ final class MacWorkspaceSyncCoordinator: ObservableObject {
     }
 
     private func archiveUpdatedSessions(_ sessionIDs: [UUID]) {
-        for canonicalID in sessionIDs {
-            guard let session = replica.workspaceDoc.sessions[canonicalID], !session.isDeleted.value else { continue }
-            let merged = replica.workspaceDoc.mergedTranscript(for: canonicalID)
-            guard !merged.isEmpty else { continue }
-            var hasher = Hasher()
-            hasher.combine(merged.count)
-            hasher.combine(merged.last?.id)
-            hasher.combine(merged.last?.text)
-            let fingerprint = hasher.finalize()
-            guard archivedFingerprints[canonicalID] != fingerprint else { continue }
-            archivedFingerprints[canonicalID] = fingerprint
-            let store = archiveStore
-            Task { try? await store.archive(session: session, events: merged) }
+        let uniqueIDs = Array(Set(sessionIDs))
+        guard !uniqueIDs.isEmpty else { return }
+        let doc = replica.workspaceDoc
+        let baselineFingerprints = archivedFingerprints
+        let store = archiveStore
+        let previous = archiveTask
+        archiveTask = Task { @MainActor [weak self] in
+            _ = await previous?.value
+            let completed = await Task.detached(priority: .utility) { () -> [(canonicalID: UUID, fingerprint: Int)] in
+                var updated: [(canonicalID: UUID, fingerprint: Int)] = []
+                for canonicalID in uniqueIDs {
+                    guard let session = doc.sessions[canonicalID], !session.isDeleted.value else { continue }
+                    let merged = doc.mergedTranscript(for: canonicalID)
+                    guard !merged.isEmpty else { continue }
+                    var hasher = Hasher()
+                    hasher.combine(merged.count)
+                    hasher.combine(merged.last?.id)
+                    hasher.combine(merged.last?.text)
+                    let fingerprint = hasher.finalize()
+                    guard baselineFingerprints[canonicalID] != fingerprint else { continue }
+                    if (try? await store.archive(session: session, events: merged)) != nil {
+                        updated.append((canonicalID, fingerprint))
+                    }
+                }
+                return updated
+            }.value
+            guard let self else { return }
+            for entry in completed {
+                self.archivedFingerprints[entry.canonicalID] = entry.fingerprint
+            }
         }
     }
 
