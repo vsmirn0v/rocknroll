@@ -2,6 +2,16 @@
   "schemaVersion": 1,
   "mac": [
     {
+      "build": 180,
+      "version": "0.3.0",
+      "channel": "beta",
+      "date": "2026-12-02",
+      "commit": "7652edbe",
+      "items": [
+        "Speed up meeting detail opening and scrolling by skipping unused expert transcript merges, caching snapshot session lookups, and downsampling snapshot thumbnails."
+      ]
+    },
+    {
       "build": 179,
       "version": "0.3.0",
       "channel": "beta",
