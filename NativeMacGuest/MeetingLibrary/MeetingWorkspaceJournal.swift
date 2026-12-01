@@ -32,35 +32,91 @@ struct MeetingWorkspaceSession: Codable, Equatable, Identifiable {
     private var connection: MeetingSQLiteConnection?
     private var sessionsByID: [UUID: MeetingWorkspaceSession] = [:]
     private var eventsBySession: [UUID: [String: MeetingWorkspaceEvent]] = [:]
+    private var prepareTask: Task<Void, Never>?
+    private var closed = false
+
+    private struct LoadedJournal: @unchecked Sendable {
+        let connection: MeetingSQLiteConnection
+        var sessions: [MeetingWorkspaceSession]
+        var sessionsByID: [UUID: MeetingWorkspaceSession]
+        var eventsBySession: [UUID: [String: MeetingWorkspaceEvent]]
+    }
 
     init(root: URL) {
         directory = root.appendingPathComponent("MeetingWorkspace", isDirectory: true)
     }
 
     func prepare(at: Date = .now) {
-        guard connection == nil, write({ _ in }) else { return }
-        for entry in sessions {
-            var changes = entry.events.filter { $0.status?.needsRecovery == true }
-            for index in changes.indices {
-                let status: MeetingWorkspaceEvent.Status = changes[index].status == .sending ? .unknown : .interrupted
-                changes[index].changeStatus(status, at: at)
-            }
-            var session = entry
-            if session.endedAt == nil {
-                let lastEvent = entry.events.reduce(entry.startedAt) { max($0, $1.occurredAt, $1.statusHistory.last?.at ?? $1.occurredAt) }
-                session.endedAt = lastEvent
-                session.interrupted = true
-                changes += entry.events.filter { $0.kind == .captureGap && $0.endedAt == nil }.map { event in
-                    var event = event
-                    event.endedAt = max(event.occurredAt, lastEvent)
-                    return event
-                }
-            }
-            if session.endedAt != entry.endedAt || !changes.isEmpty { commit(session: session, events: changes) }
+        closed = false
+        guard connection == nil else { return }
+        do {
+            let loaded = try Self.recoverLoaded(directory: directory, at: at)
+            installLoaded(loaded)
+        } catch {
+            persistenceError = error.localizedDescription
         }
     }
 
-    func close() { connection?.close(); connection = nil }
+    func prepareAsync(at: Date = .now) async {
+        closed = false
+        if connection != nil { return }
+        if let existing = prepareTask {
+            await existing.value
+            return
+        }
+        let directory = self.directory
+        let startedAt = ProcessInfo.processInfo.systemUptime
+        let task = Task { @MainActor [weak self] in
+            do {
+                let loaded = try await Task.detached(priority: .userInitiated) {
+                    try Self.recoverLoaded(directory: directory, at: at)
+                }.value
+                let elapsedMs = Int(((ProcessInfo.processInfo.systemUptime - startedAt) * 1000).rounded())
+                guard let self, !Task.isCancelled, !self.closed, self.connection == nil else {
+                    loaded.connection.close()
+                    return
+                }
+                self.installLoaded(loaded)
+                probeLog("startup-timing", [
+                    "phase": "workspace-journal",
+                    "ms": elapsedMs,
+                    "sessions": loaded.sessions.count
+                ])
+            } catch {
+                guard let self, !Task.isCancelled, !self.closed else { return }
+                self.persistenceError = error.localizedDescription
+            }
+        }
+        prepareTask = task
+        await task.value
+        if prepareTask != nil { prepareTask = nil }
+    }
+
+    func close() {
+        closed = true
+        prepareTask?.cancel()
+        prepareTask = nil
+        connection?.close()
+        connection = nil
+    }
+
+    func closeAsync() async {
+        closed = true
+        let pending = prepareTask
+        pending?.cancel()
+        await pending?.value
+        prepareTask = nil
+        connection?.close()
+        connection = nil
+    }
+
+    private func installLoaded(_ loaded: LoadedJournal) {
+        eventsBySession = loaded.eventsBySession
+        sessionsByID = loaded.sessionsByID
+        connection = loaded.connection
+        sessions = loaded.sessions
+        if failedObservations.isEmpty { persistenceError = nil }
+    }
 
     func session(id: UUID) -> MeetingWorkspaceSession? { sessionsByID[id] }
 
@@ -275,44 +331,144 @@ struct MeetingWorkspaceSession: Codable, Equatable, Identifiable {
 
     private func database() throws -> MeetingSQLiteConnection {
         if let connection { return connection }
+        closed = false
+        let loaded = try Self.openDatabase(directory: directory)
+        installLoaded(loaded)
+        return loaded.connection
+    }
+
+    nonisolated private static func openDatabase(directory: URL) throws -> LoadedJournal {
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true,
             attributes: [.posixPermissions: 0o700])
         let db = try MeetingSQLiteConnection(path: directory.appendingPathComponent("journal.sqlite3"))
-        try db.execute("""
-        PRAGMA journal_mode=WAL;
-        PRAGMA synchronous=NORMAL;
-        PRAGMA secure_delete=ON;
-        CREATE TABLE IF NOT EXISTS workspace_sessions(id TEXT PRIMARY KEY NOT NULL, payload BLOB NOT NULL);
-        CREATE TABLE IF NOT EXISTS workspace_events(
-            session_id TEXT NOT NULL REFERENCES workspace_sessions(id) ON DELETE CASCADE,
-            id TEXT NOT NULL, payload BLOB NOT NULL, PRIMARY KEY(session_id,id)
-        );
-        """)
-        let decoder = JSONDecoder()
-        let captured = try db.rows("SELECT session_id,payload FROM workspace_events").map {
-            guard let key = $0.text(0), let id = UUID(uuidString: key),
-                  case .blob(let payload)? = $0[1] else { throw JournalError.invalidData }
-            return (id, try decoder.decode(MeetingWorkspaceEvent.self, from: payload))
+        do {
+            try db.execute("""
+            PRAGMA journal_mode=WAL;
+            PRAGMA synchronous=NORMAL;
+            PRAGMA secure_delete=ON;
+            CREATE TABLE IF NOT EXISTS workspace_sessions(id TEXT PRIMARY KEY NOT NULL, payload BLOB NOT NULL);
+            CREATE TABLE IF NOT EXISTS workspace_events(
+                session_id TEXT NOT NULL REFERENCES workspace_sessions(id) ON DELETE CASCADE,
+                id TEXT NOT NULL, payload BLOB NOT NULL, PRIMARY KEY(session_id,id)
+            );
+            """)
+            let decoder = JSONDecoder()
+            let captured = try db.rows("SELECT session_id,payload FROM workspace_events").map {
+                guard let key = $0.text(0), let id = UUID(uuidString: key),
+                      case .blob(let payload)? = $0[1] else { throw JournalError.invalidData }
+                return (id, try decoder.decode(MeetingWorkspaceEvent.self, from: payload))
+            }
+            let grouped = Dictionary(grouping: captured, by: { $0.0 })
+            let loaded = try db.rows("SELECT payload FROM workspace_sessions").map {
+                guard case .blob(let payload)? = $0[0] else { throw JournalError.invalidData }
+                var session = try decoder.decode(MeetingWorkspaceSession.self, from: payload)
+                session.events = (grouped[session.id] ?? []).map { $0.1 }.sorted(by: Self.eventOrder)
+                return session
+            }
+            let eventsBySession = Dictionary(uniqueKeysWithValues: loaded.map {
+                ($0.id, Dictionary(uniqueKeysWithValues: $0.events.map { ($0.id, $0) }))
+            })
+            let sessionsByID = Dictionary(uniqueKeysWithValues: loaded.map { ($0.id, $0) })
+            let sessions = loaded.sorted(by: Self.sessionOrder)
+            return LoadedJournal(
+                connection: db,
+                sessions: sessions,
+                sessionsByID: sessionsByID,
+                eventsBySession: eventsBySession
+            )
+        } catch {
+            db.close()
+            throw error
         }
-        let grouped = Dictionary(grouping: captured, by: { $0.0 })
-        let loaded = try db.rows("SELECT payload FROM workspace_sessions").map {
-            guard case .blob(let payload)? = $0[0] else { throw JournalError.invalidData }
-            var session = try decoder.decode(MeetingWorkspaceSession.self, from: payload)
-            session.events = (grouped[session.id] ?? []).map { $0.1 }.sorted(by: Self.eventOrder)
-            return session
-        }
-        eventsBySession = Dictionary(uniqueKeysWithValues: loaded.map { ($0.id, Dictionary(uniqueKeysWithValues: $0.events.map { ($0.id, $0) })) })
-        sessionsByID = Dictionary(uniqueKeysWithValues: loaded.map { ($0.id, $0) })
-        connection = db
-        sessions = loaded.sorted(by: Self.sessionOrder)
-        return db
     }
 
-    private static func eventOrder(_ lhs: MeetingWorkspaceEvent, _ rhs: MeetingWorkspaceEvent) -> Bool {
+    nonisolated private static func recoverLoaded(directory: URL, at: Date) throws -> LoadedJournal {
+        var loaded = try openDatabase(directory: directory)
+        do {
+            let encoder = JSONEncoder()
+            var updatedSessions: [MeetingWorkspaceSession] = []
+            for entry in loaded.sessions {
+                var changes = entry.events.filter { $0.status?.needsRecovery == true }
+                for index in changes.indices {
+                    let status: MeetingWorkspaceEvent.Status = changes[index].status == .sending ? .unknown : .interrupted
+                    changes[index].changeStatus(status, at: at)
+                }
+                var session = entry
+                if session.endedAt == nil {
+                    let lastEvent = entry.events.reduce(entry.startedAt) { max($0, $1.occurredAt, $1.statusHistory.last?.at ?? $1.occurredAt) }
+                    session.endedAt = lastEvent
+                    session.interrupted = true
+                    changes += entry.events.filter { $0.kind == .captureGap && $0.endedAt == nil }.map { event in
+                        var event = event
+                        event.endedAt = max(event.occurredAt, lastEvent)
+                        return event
+                    }
+                }
+                if session.endedAt != entry.endedAt || !changes.isEmpty {
+                    let updateSessionRow = session.endedAt != entry.endedAt
+                    try writeToConnection(
+                        loaded.connection,
+                        encoder: encoder,
+                        session: session,
+                        events: changes,
+                        updateSessionRow: updateSessionRow
+                    )
+                    if loaded.eventsBySession[session.id] == nil { loaded.eventsBySession[session.id] = [:] }
+                    for event in changes { loaded.eventsBySession[session.id]?[event.id] = event }
+                    for event in changes.sorted(by: Self.eventOrder) {
+                        var low = 0, high = session.events.count
+                        while low < high {
+                            let middle = low + (high - low) / 2
+                            if Self.eventOrder(session.events[middle], event) { low = middle + 1 }
+                            else { high = middle }
+                        }
+                        if low < session.events.count, session.events[low].id == event.id { session.events[low] = event }
+                        else { session.events.insert(event, at: low) }
+                    }
+                    loaded.sessionsByID[session.id] = session
+                }
+                updatedSessions.append(session)
+            }
+            loaded.sessions = updatedSessions.sorted(by: Self.sessionOrder)
+            return loaded
+        } catch {
+            loaded.connection.close()
+            throw error
+        }
+    }
+
+    nonisolated private static func writeToConnection(
+        _ db: MeetingSQLiteConnection,
+        encoder: JSONEncoder,
+        session: MeetingWorkspaceSession,
+        events: [MeetingWorkspaceEvent],
+        updateSessionRow: Bool
+    ) throws {
+        try db.transaction {
+            if updateSessionRow {
+                try db.run("INSERT INTO workspace_sessions(id,payload) VALUES(?,?) ON CONFLICT(id) DO UPDATE SET payload=excluded.payload") {
+                    try MeetingSQLiteConnection.bindText($0, session.id.uuidString, at: 1)
+                    try MeetingSQLiteConnection.bindBlob($0, encoder.encode(session), at: 2)
+                }
+            }
+            for event in events {
+                try db.run("""
+                INSERT INTO workspace_events(session_id,id,payload) VALUES(?,?,?)
+                ON CONFLICT(session_id,id) DO UPDATE SET payload=excluded.payload
+                """) {
+                    try MeetingSQLiteConnection.bindText($0, session.id.uuidString, at: 1)
+                    try MeetingSQLiteConnection.bindText($0, event.id, at: 2)
+                    try MeetingSQLiteConnection.bindBlob($0, encoder.encode(event), at: 3)
+                }
+            }
+        }
+    }
+
+    nonisolated private static func eventOrder(_ lhs: MeetingWorkspaceEvent, _ rhs: MeetingWorkspaceEvent) -> Bool {
         lhs.occurredAt == rhs.occurredAt ? lhs.id < rhs.id : lhs.occurredAt < rhs.occurredAt
     }
 
-    private static func sessionOrder(_ lhs: MeetingWorkspaceSession, _ rhs: MeetingWorkspaceSession) -> Bool {
+    nonisolated private static func sessionOrder(_ lhs: MeetingWorkspaceSession, _ rhs: MeetingWorkspaceSession) -> Bool {
         lhs.startedAt == rhs.startedAt ? lhs.id.uuidString < rhs.id.uuidString : lhs.startedAt > rhs.startedAt
     }
 
@@ -330,24 +486,7 @@ struct MeetingWorkspaceSession: Codable, Equatable, Identifiable {
     ) -> Bool {
         let encoder = jsonEncoder
         let saved = write { db in
-            try db.transaction {
-                if updateSessionRow {
-                    try db.run("INSERT INTO workspace_sessions(id,payload) VALUES(?,?) ON CONFLICT(id) DO UPDATE SET payload=excluded.payload") {
-                        try MeetingSQLiteConnection.bindText($0, session.id.uuidString, at: 1)
-                        try MeetingSQLiteConnection.bindBlob($0, encoder.encode(session), at: 2)
-                    }
-                }
-                for event in events {
-                    try db.run("""
-                    INSERT INTO workspace_events(session_id,id,payload) VALUES(?,?,?)
-                    ON CONFLICT(session_id,id) DO UPDATE SET payload=excluded.payload
-                    """) {
-                        try MeetingSQLiteConnection.bindText($0, session.id.uuidString, at: 1)
-                        try MeetingSQLiteConnection.bindText($0, event.id, at: 2)
-                        try MeetingSQLiteConnection.bindBlob($0, encoder.encode(event), at: 3)
-                    }
-                }
-            }
+            try Self.writeToConnection(db, encoder: encoder, session: session, events: events, updateSessionRow: updateSessionRow)
         }
         guard saved else { return false }
         if eventsBySession[session.id] == nil { eventsBySession[session.id] = [:] }

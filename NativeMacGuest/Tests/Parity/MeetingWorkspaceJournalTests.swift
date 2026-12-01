@@ -418,6 +418,47 @@ final class MeetingWorkspaceJournalTests: XCTestCase {
         XCTAssertEqual(reaction.sourceSnapshots.first?.text, commands[2].2)
     }
 
+    @MainActor func testPrepareAsyncLoadsAndRecoversSessionsOffMainActor() async throws {
+        let root = try temporaryRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let sessionID = UUID()
+        let startedAt = Date(timeIntervalSince1970: 1_760_000_000)
+        do {
+            let writer = MeetingWorkspaceJournal(root: root)
+            writer.begin(
+                sessionID: sessionID,
+                title: "Open On Launch",
+                calendarSeriesID: nil,
+                roomIdentity: "async-room",
+                at: startedAt
+            )
+            writer.observe(sessionID: sessionID, events: [
+                MeetingWorkspaceEvent(
+                    id: "t1",
+                    kind: .transcript,
+                    occurredAt: startedAt.addingTimeInterval(25),
+                    source: "local",
+                    author: "Anna",
+                    text: "Recovered asynchronously"
+                )
+            ])
+            writer.close()
+        }
+
+        let controller = MeetingLibraryController(root: root)
+        XCTAssertTrue(
+            controller.workspaceJournal.sessions.isEmpty,
+            "MeetingLibraryController.init must not synchronously open and decode journal.sqlite3 on @MainActor"
+        )
+        await controller.prepare()
+        let loaded = try XCTUnwrap(controller.workspaceJournal.session(id: sessionID))
+        XCTAssertTrue(loaded.interrupted)
+        XCTAssertEqual(loaded.endedAt, startedAt.addingTimeInterval(25))
+        XCTAssertEqual(loaded.events.map(\.text), ["Recovered asynchronously"])
+        await controller.close()
+    }
+
     private func restartRoot() throws -> URL {
         let environment = ProcessInfo.processInfo.environment
         guard let path = environment["ROCK_WORKSPACE_RESTART_ROOT"] ?? environment["TEST_RUNNER_ROCK_WORKSPACE_RESTART_ROOT"],

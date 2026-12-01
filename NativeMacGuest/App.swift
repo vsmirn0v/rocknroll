@@ -154,6 +154,7 @@ struct NativeGuestApplication {
     }
     init(mode: NativeGuestLaunchMode) { self.mode = mode }
     func applicationDidFinishLaunching(_ notification: Notification) {
+        let launchStartedAt = ProcessInfo.processInfo.systemUptime
         let appName = Bundle.main.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String ?? "Rock'N'Roll for Mac"
         NativeDiagnosticsLog.shared.start()
         setProbeLogSink { NativeDiagnosticsLog.shared.append($0) }
@@ -162,6 +163,7 @@ struct NativeGuestApplication {
         probeLog("app-launch", ["version": Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "?",
             "build": Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "?",
             "macOS": ProcessInfo.processInfo.operatingSystemVersionString])
+        let menuStartedAt = ProcessInfo.processInfo.systemUptime
         let menu = NSMenu(), appMenu = NSMenu(title: appName)
         let item = NSMenuItem(title: appName, action: nil, keyEquivalent: "")
         let about = NSMenuItem(title: L("About %@", appName), action: #selector(NSApplication.orderFrontStandardAboutPanel(_:)), keyEquivalent: "")
@@ -251,9 +253,11 @@ struct NativeGuestApplication {
         let export = NSMenuItem(title: L("Export Diagnostics…"), action: #selector(exportDiagnostics), keyEquivalent: "")
         export.target = self; helpMenu.addItem(export)
         helpItem.submenu = helpMenu; menu.addItem(helpItem); NSApp.helpMenu = helpMenu; NSApp.mainMenu = menu
+        let menuElapsedMs = Int(((ProcessInfo.processInfo.systemUptime - menuStartedAt) * 1000).rounded())
         #if DEBUG
         if ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil { return }
         #endif
+        let updatesStartedAt = ProcessInfo.processInfo.systemUptime
         #if NATIVE_DIRECT_UPDATES
         do {
             let directory = try FileManager.default.url(for: .applicationSupportDirectory, in: .userDomainMask,
@@ -263,7 +267,6 @@ struct NativeGuestApplication {
             let updates = NativeDesktopUpdates(safety: safety)
             updates.busy = { [weak self] in self?.busyForUpdate ?? true }
             self.updates = updates
-            updates.start()
         } catch NativeUpdateSafety.SafetyError.anotherInstanceRunning {
             NSRunningApplication.runningApplications(withBundleIdentifier: Bundle.main.bundleIdentifier!)
                 .first(where: { $0.processIdentifier != getpid() })?.activate(options: [.activateAllWindows, .activateIgnoringOtherApps])
@@ -275,6 +278,7 @@ struct NativeGuestApplication {
         // A newer signed speech-model catalog is used from the next launch.
         Task.detached(priority: .utility) { await ListenModelCatalog.refreshRemote() }
         #endif
+        let updatesInitElapsedMs = Int(((ProcessInfo.processInfo.systemUptime - updatesStartedAt) * 1000).rounded())
         launched = true
         // The speech model's first load after launch is slow (Neural Engine preparation);
         // doing it now, after the window is up, makes the first meeting's transcript start at once.
@@ -292,12 +296,34 @@ struct NativeGuestApplication {
             guard listen.ready, let model = listen.recognizerModel() else { return }
             LocalSpeechRecognizer.shared.warmUp(model)
         }
+        let mediaStartedAt = ProcessInfo.processInfo.systemUptime
         NativeDesktopForegroundMedia.shared.start()
+        let mediaElapsedMs = Int(((ProcessInfo.processInfo.systemUptime - mediaStartedAt) * 1000).rounded())
+        let acceptStartedAt = ProcessInfo.processInfo.systemUptime
         accept()
+        let acceptElapsedMs = Int(((ProcessInfo.processInfo.systemUptime - acceptStartedAt) * 1000).rounded())
+        #if NATIVE_DIRECT_UPDATES
+        Task { @MainActor [weak self] in
+            self?.updates?.start()
+        }
+        #endif
         if !launchURLs.isEmpty { let urls = launchURLs; launchURLs.removeAll(); application(NSApp, open: urls) }
         if let activity = launchActivity {
             launchActivity = nil
             _ = application(NSApp, continue: activity, restorationHandler: { _ in })
+        }
+        probeLog("startup-timing", [
+            "phase": "did-finish-launching",
+            "menuMs": menuElapsedMs,
+            "updatesInitMs": updatesInitElapsedMs,
+            "foregroundMediaMs": mediaElapsedMs,
+            "acceptMs": acceptElapsedMs,
+            "totalMs": Int(((ProcessInfo.processInfo.systemUptime - launchStartedAt) * 1000).rounded())
+        ])
+        DispatchQueue.main.async {
+            probeLog("startup-first-turn", [
+                "ms": Int(((ProcessInfo.processInfo.systemUptime - launchStartedAt) * 1000).rounded())
+            ])
         }
     }
     private func ensureWorkspace() {

@@ -96,8 +96,9 @@ final class RoomSyncCoordinator: ObservableObject {
          transport: (any RoomCloudTransport)? = nil) {
         self.history = history; self.storage = storage; self.transport = transport ?? CloudRoomTransport()
         self.preferences = preferences; nameDraft = name
+        let loadedRawData = storage.read()
         let loadedFromStorage: Bool
-        if let data = storage.read(), let restored = try? JSONDecoder().decode(State.self, from: data) {
+        if let data = loadedRawData, let restored = try? JSONDecoder().decode(State.self, from: data) {
             state = restored
             loadedFromStorage = true
         } else {
@@ -106,12 +107,10 @@ final class RoomSyncCoordinator: ObservableObject {
             if !name.isEmpty { state.document.setName(name) }
             loadedFromStorage = false
         }
-        let preMigrateData = loadedFromStorage ? (try? Self.canonicalEncoder().encode(state)) : nil
+        let beforeCounter = state.document.counter
         state.document.migrateFavoriteOrderIfNeeded()
-        if loadedFromStorage, let preMigrateData,
-           let postMigrateData = try? Self.canonicalEncoder().encode(state),
-           preMigrateData == postMigrateData {
-            lastPersistedData = postMigrateData
+        if loadedFromStorage, let loadedRawData, state.document.counter == beforeCounter {
+            lastPersistedData = loadedRawData
         }
         enabled = state.enabled; includeRecent = state.includeRecent
         syncWorkspace = preferences.object(forKey: "iCloudSync.workspace") as? Bool ?? true

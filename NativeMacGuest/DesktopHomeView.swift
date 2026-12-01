@@ -161,11 +161,95 @@ private struct NativeDesktopSidebarView: View {
     }
 }
 
+private enum NativeDesktopToolbarAction: Equatable {
+    case createRoom(origin: URL?)
+    case signIn(origin: URL)
+    case manageWebsites
+    case roomPool
+    case multiJoin
+}
+
+private struct NativeDesktopToolbarActionTrigger: Equatable {
+    let id = UUID()
+    let action: NativeDesktopToolbarAction
+}
+
+private struct NativeDesktopMainToolbar: ToolbarContent {
+    @ObservedObject var workspace: NativeDesktopWorkspace
+    let onAction: (NativeDesktopToolbarAction) -> Void
+
+    private var embeddedMeeting: NativeDesktopMeetingModel? {
+        workspace.selectedMeeting.flatMap { workspace.isDetached($0) ? nil : $0 }
+    }
+
+    var body: some ToolbarContent {
+        if let meeting = embeddedMeeting, meeting.transcriptionIndicator != nil {
+            // Its own glass group. Sharing the button group's capsule clips this pill.
+            ToolbarItem(placement: .primaryAction) {
+                NativeDesktopTranscriptionPill(model: meeting, compact: true)
+            }
+        }
+        if let meeting = embeddedMeeting {
+            // Own ToolbarItem so ToolbarItemGroup refreshes during live speaking/transcript
+            // updates do not dismiss the open facilitator role chooser popover.
+            ToolbarItem(placement: .primaryAction) {
+                NativeMeetingAssistantMenu(meeting: meeting, attention: workspace.attention)
+            }
+        }
+        if workspace.selectedMeeting == nil {
+            ToolbarItem(placement: .primaryAction) {
+                NativeDesktopInstantToolbarControl(
+                    workspace: workspace,
+                    onOpenOptions: { origin in
+                        onAction(.createRoom(origin: origin))
+                    },
+                    onSignIn: { origin in
+                        onAction(.signIn(origin: origin))
+                    },
+                    onManageWebsites: {
+                        onAction(.manageWebsites)
+                    },
+                    onOpenRoomPool: {
+                        onAction(.roomPool)
+                    }
+                )
+            }
+        }
+        ToolbarItemGroup(placement: .primaryAction) {
+            if let meeting = embeddedMeeting {
+                NativeDesktopMeetingsButton(workspace: workspace, current: meeting)
+                Button { meeting.panel = meeting.panel == .participants ? nil : .participants } label: { Label(L("Participants"), systemImage: "person.2") }
+                    .help(L("Participants"))
+                Button { meeting.panel = meeting.panel == .conversation ? nil : .conversation } label: { Label(L("Conversation"), systemImage: "bubble.left") }
+                    .help(L("Conversation"))
+                if let notes = meeting.notes {
+                    MeetingNotesEntryButton(notes: notes, sessionID: meeting.activeNoteSessionID) {
+                        meeting.panel = meeting.panel == .notes ? nil : .notes
+                    }
+                    .accessibilityIdentifier("meeting.notes")
+                } else {
+                    Button { meeting.panel = meeting.panel == .notes ? nil : .notes } label: { Label(L("Notes"), systemImage: "note.text") }
+                        .help(L("Notes"))
+                        .accessibilityIdentifier("meeting.notes")
+                }
+                Button { workspace.showMini(meeting) } label: { Label(L("Mini meeting"), systemImage: "pip.enter") }
+                    .help(L("Mini meeting"))
+                Button { workspace.toggleWindow(meeting) } label: { Label(L("Open in New Window"), systemImage: "macwindow.on.rectangle") }
+                    .help(L("Open in New Window"))
+            } else if workspace.selectedMeeting == nil {
+                Button { onAction(.multiJoin) } label: { Label(L("Join with Rock…"), systemImage: "sparkles") }
+                    .help(L("Join one or more meetings with an Obsidian skill"))
+            }
+        }
+    }
+}
+
 struct NativeDesktopHomeView: View {
     let workspace: NativeDesktopWorkspace
     let library: NativeDesktopLibrary
     @StateObject private var calendarCache = CalendarTimelineViewCache()
     @State private var requestedEditRoom: RecentRoom?
+    @State private var requestedToolbarAction: NativeDesktopToolbarActionTrigger?
 
     var body: some View {
         NavigationSplitView {
@@ -180,8 +264,14 @@ struct NativeDesktopHomeView: View {
                 workspace: workspace,
                 library: library,
                 calendarCache: calendarCache,
-                requestedEditRoom: $requestedEditRoom
+                requestedEditRoom: $requestedEditRoom,
+                requestedToolbarAction: $requestedToolbarAction
             )
+        }
+        .toolbar {
+            NativeDesktopMainToolbar(workspace: workspace) { action in
+                requestedToolbarAction = NativeDesktopToolbarActionTrigger(action: action)
+            }
         }
         .tint(.orange)
         .accentColor(.orange)
@@ -193,6 +283,7 @@ private struct NativeDesktopDetailView: View {
     @ObservedObject var library: NativeDesktopLibrary
     @ObservedObject var calendarCache: CalendarTimelineViewCache
     @Binding var requestedEditRoom: RecentRoom?
+    @Binding var requestedToolbarAction: NativeDesktopToolbarActionTrigger?
     @State private var favoritesSearch = ""
     @State private var recentSearch = ""
     @State private var favoriteURL = ""
@@ -328,6 +419,25 @@ private struct NativeDesktopDetailView: View {
             renamed = room.displayTitle
             editRoom = room
         }
+        .onChange(of: requestedToolbarAction) { trigger in
+            guard let trigger else { return }
+            requestedToolbarAction = nil
+            switch trigger.action {
+            case .createRoom(let origin):
+                createRoomOrigin = origin
+                showingCreateRoom = true
+            case .signIn(let origin):
+                retryInstantOriginAfterSignIn = nil
+                signInSheetOrigin = IdentifiableSiteOrigin(origin)
+            case .manageWebsites:
+                showingManageWebsites = true
+            case .roomPool:
+                retryInstantAfterPool = false
+                showingRoomPool = true
+            case .multiJoin:
+                showMultiJoinSheet = true
+            }
+        }
         .onChange(of: blocksScheduledJoining) { library.calendar.setScheduledUIBlocked($0); refreshHome() }
         .onChange(of: workspace.visibleMeetings.isEmpty) { empty in
             if !empty && showingSpeechModelUpgradePrompt {
@@ -392,7 +502,6 @@ private struct NativeDesktopDetailView: View {
             }.padding(24).frame(width: 460)
         }
         .onChange(of: workspace.selection) { value in library.calendar.showingMacSettings = value == .settings }
-        .toolbar { mainToolbar }
         .sheet(isPresented: $addingFavorite) {
             VStack(alignment: .leading, spacing: 16) {
                 Text(L("Add favorite")).font(.title2.bold())
@@ -538,70 +647,6 @@ private struct NativeDesktopDetailView: View {
                 Button(L("OK")) { dismissAlert() }
             }
         } message: { Text(alertMessage) }
-    }
-    /// A meeting shown here puts its status and tools in the window toolbar, beside its title.
-    @ToolbarContentBuilder private var mainToolbar: some ToolbarContent {
-        if let meeting = embeddedMeeting, meeting.transcriptionIndicator != nil {
-            // Its own glass group. Sharing the button group's capsule clips this pill.
-            ToolbarItem(placement: .primaryAction) {
-                NativeDesktopTranscriptionPill(model: meeting, compact: true)
-            }
-        }
-        if let meeting = embeddedMeeting {
-            // Own ToolbarItem so ToolbarItemGroup refreshes during live speaking/transcript
-            // updates do not dismiss the open facilitator role chooser popover.
-            ToolbarItem(placement: .primaryAction) {
-                NativeMeetingAssistantMenu(meeting: meeting, attention: workspace.attention)
-            }
-        }
-        if workspace.selectedMeeting == nil {
-            ToolbarItem(placement: .primaryAction) {
-                NativeDesktopInstantToolbarControl(
-                    workspace: workspace,
-                    onOpenOptions: { origin in
-                        createRoomOrigin = origin
-                        showingCreateRoom = true
-                    },
-                    onSignIn: { origin in
-                        retryInstantOriginAfterSignIn = nil
-                        signInSheetOrigin = IdentifiableSiteOrigin(origin)
-                    },
-                    onManageWebsites: {
-                        showingManageWebsites = true
-                    },
-                    onOpenRoomPool: {
-                        retryInstantAfterPool = false
-                        showingRoomPool = true
-                    }
-                )
-            }
-        }
-        ToolbarItemGroup(placement: .primaryAction) {
-            if let meeting = embeddedMeeting {
-                NativeDesktopMeetingsButton(workspace: workspace, current: meeting)
-                Button { meeting.panel = meeting.panel == .participants ? nil : .participants } label: { Label(L("Participants"), systemImage: "person.2") }
-                    .help(L("Participants"))
-                Button { meeting.panel = meeting.panel == .conversation ? nil : .conversation } label: { Label(L("Conversation"), systemImage: "bubble.left") }
-                    .help(L("Conversation"))
-                if let notes = meeting.notes {
-                    MeetingNotesEntryButton(notes: notes, sessionID: meeting.activeNoteSessionID) {
-                        meeting.panel = meeting.panel == .notes ? nil : .notes
-                    }
-                    .accessibilityIdentifier("meeting.notes")
-                } else {
-                    Button { meeting.panel = meeting.panel == .notes ? nil : .notes } label: { Label(L("Notes"), systemImage: "note.text") }
-                        .help(L("Notes"))
-                        .accessibilityIdentifier("meeting.notes")
-                }
-                Button { workspace.showMini(meeting) } label: { Label(L("Mini meeting"), systemImage: "pip.enter") }
-                    .help(L("Mini meeting"))
-                Button { workspace.toggleWindow(meeting) } label: { Label(L("Open in New Window"), systemImage: "macwindow.on.rectangle") }
-                    .help(L("Open in New Window"))
-            } else if workspace.selectedMeeting == nil {
-                Button { showMultiJoinSheet = true } label: { Label(L("Join with Rock…"), systemImage: "sparkles") }
-                    .help(L("Join one or more meetings with an Obsidian skill"))
-            }
-        }
     }
     private func meetingSubtitle(_ model: NativeDesktopMeetingModel) -> String {
         guard model.connected else { return L(model.snapshot.phase.rawValue.capitalized) }

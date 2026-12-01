@@ -314,9 +314,6 @@ final class AttentionMemoryPressure: @unchecked Sendable {
             guard let store, store.lastBoardURL != urlString else { return }
             store.lastBoardURL = urlString
         }
-        Task { @MainActor [weak self] in
-            await self?.refreshCachedPrompts()
-        }
     }
 
     /// Feed a deterministic mention event to the rule evaluator. Mentioning never
@@ -373,7 +370,9 @@ final class AttentionMemoryPressure: @unchecked Sendable {
         guard loop == nil else { return }
         beginOutcomeRecovery()
         Task { @MainActor [weak self] in
-            await self?.startSkillFolderWatcher()
+            guard let self else { return }
+            await self.store.waitForMeetingLibrary()
+            await self.startSkillFolderWatcher()
         }
         loop = Task { @MainActor [weak self] in
             while !Task.isCancelled {

@@ -11,57 +11,70 @@ extension AttentionCoordinator {
 
     private func resolveSkillRepositoryContext() async -> ResolvedSkillRepoContext {
         let destinations = (try? await store.meetingLibrary.store.destinations()) ?? []
-        let primaryDest = destinations.first(where: \.isPrimary) ?? destinations.first
+        let localRoot = store.localAssistantSkillsRootURL()
 
-        var primaryRepo = store.localSkillRepository()
-        var primaryVaultURL: URL?
-        var scopedURLs: [URL] = []
+        let resolved = await Task.detached(priority: .utility) { () -> (context: ResolvedSkillRepoContext, refreshed: [ObsidianDestinationRecord]) in
+            let localRepo = AssistantSkillRepository(rootURL: localRoot)
+            try? localRepo.ensureDefaultsInstalled()
 
-        if let primaryDest, let bookmark = primaryDest.vaultBookmark {
-            let resolved = ObsidianVaultAccess.resolveWithRefresh(bookmark)
-            if let refreshed = resolved.refreshedBookmark, case .granted = resolved.resolution {
-                var updated = primaryDest
-                updated.vaultBookmark = refreshed
-                try? await store.meetingLibrary.store.saveDestination(updated)
+            let primaryDest = destinations.first(where: \.isPrimary) ?? destinations.first
+            var primaryRepo = localRepo
+            var primaryVaultURL: URL?
+            var scopedURLs: [URL] = []
+            var refreshedRecords: [ObsidianDestinationRecord] = []
+
+            if let primaryDest, let bookmark = primaryDest.vaultBookmark {
+                let result = ObsidianVaultAccess.resolveWithRefresh(bookmark)
+                if let refreshed = result.refreshedBookmark, case .granted = result.resolution {
+                    var updated = primaryDest
+                    updated.vaultBookmark = refreshed
+                    refreshedRecords.append(updated)
+                }
+                if case .granted(let vaultURL) = result.resolution {
+                    scopedURLs.append(vaultURL)
+                    primaryVaultURL = vaultURL
+                    let repo = AssistantSkillRepository(
+                        rootURL: vaultURL.appendingPathComponent("Rock Assistant", isDirectory: true),
+                        owningDestinationID: primaryDest.id
+                    )
+                    try? repo.ensureDefaultsInstalled()
+                    primaryRepo = repo
+                }
             }
-            if case .granted(let vaultURL) = resolved.resolution {
-                scopedURLs.append(vaultURL)
-                primaryVaultURL = vaultURL
-                let repo = AssistantSkillRepository(
-                    rootURL: vaultURL.appendingPathComponent("Rock Assistant", isDirectory: true),
-                    owningDestinationID: primaryDest.id
-                )
-                try? repo.ensureDefaultsInstalled()
-                primaryRepo = repo
+
+            var secondaryRepos: [AssistantSkillRepository] = []
+            for dest in destinations where !dest.isPrimary && dest.loadsSkills {
+                guard let bookmark = dest.vaultBookmark else { continue }
+                let result = ObsidianVaultAccess.resolveWithRefresh(bookmark)
+                if let refreshed = result.refreshedBookmark, case .granted = result.resolution {
+                    var updated = dest
+                    updated.vaultBookmark = refreshed
+                    refreshedRecords.append(updated)
+                }
+                if case .granted(let vaultURL) = result.resolution {
+                    scopedURLs.append(vaultURL)
+                    let repo = AssistantSkillRepository(
+                        rootURL: vaultURL.appendingPathComponent("Rock Assistant", isDirectory: true),
+                        owningDestinationID: dest.id
+                    )
+                    secondaryRepos.append(repo)
+                }
             }
+
+            let composite = CompositeAssistantSkillRepository(primary: primaryRepo, secondary: secondaryRepos)
+            let context = ResolvedSkillRepoContext(
+                primary: primaryRepo,
+                composite: composite,
+                primaryVaultURL: primaryVaultURL,
+                securityScopedURLs: scopedURLs
+            )
+            return (context, refreshedRecords)
+        }.value
+
+        for updated in resolved.refreshed {
+            try? await store.meetingLibrary.store.saveDestination(updated)
         }
-
-        var secondaryRepos: [AssistantSkillRepository] = []
-        for dest in destinations where !dest.isPrimary && dest.loadsSkills {
-            guard let bookmark = dest.vaultBookmark else { continue }
-            let resolved = ObsidianVaultAccess.resolveWithRefresh(bookmark)
-            if let refreshed = resolved.refreshedBookmark, case .granted = resolved.resolution {
-                var updated = dest
-                updated.vaultBookmark = refreshed
-                try? await store.meetingLibrary.store.saveDestination(updated)
-            }
-            if case .granted(let vaultURL) = resolved.resolution {
-                scopedURLs.append(vaultURL)
-                let repo = AssistantSkillRepository(
-                    rootURL: vaultURL.appendingPathComponent("Rock Assistant", isDirectory: true),
-                    owningDestinationID: dest.id
-                )
-                secondaryRepos.append(repo)
-            }
-        }
-
-        let composite = CompositeAssistantSkillRepository(primary: primaryRepo, secondary: secondaryRepos)
-        return ResolvedSkillRepoContext(
-            primary: primaryRepo,
-            composite: composite,
-            primaryVaultURL: primaryVaultURL,
-            securityScopedURLs: scopedURLs
-        )
+        return resolved.context
     }
 
     /// Resolves `<ObsidianVault>/Rock Assistant` when an Obsidian destination bookmark is configured,
@@ -84,6 +97,12 @@ extension AttentionCoordinator {
         let context = await resolveSkillRepositoryContext()
         defer { context.securityScopedURLs.forEach { $0.stopAccessingSecurityScopedResource() } }
         return try await operation(context.primary, context.primaryVaultURL)
+    }
+
+    func withCompositeSkillRepositoryAsync<T>(_ operation: (CompositeAssistantSkillRepository, URL?) async throws -> T) async rethrows -> T {
+        let context = await resolveSkillRepositoryContext()
+        defer { context.securityScopedURLs.forEach { $0.stopAccessingSecurityScopedResource() } }
+        return try await operation(context.composite, context.primaryVaultURL)
     }
 
     func skillStorageSummary() async -> (isObsidianBacked: Bool, folderPath: String) {
@@ -251,8 +270,10 @@ extension AttentionCoordinator {
     }
 
     func refreshCachedPrompts() async {
-        let docs = await withSkillRepository { repo, _ in
-            repo.listPrompts()
+        let docs = await withSkillRepositoryAsync { repo, _ in
+            await Task.detached(priority: .utility) {
+                repo.listPrompts()
+            }.value
         }
         for doc in docs {
             cachedPromptTexts[doc.kind] = doc.content
@@ -269,14 +290,16 @@ extension AttentionCoordinator {
                 isPrimary: dest.isPrimary
             )
         }
-        let repoSnapshot = await withCompositeSkillRepository { composite, _ in
-            (
-                people: composite.primary.loadPeople(),
-                teamContext: composite.primary.loadTeamContext(),
-                skills: composite.listSkills(),
-                presets: composite.listPresets(),
-                prompts: composite.primary.listPrompts()
-            )
+        let repoSnapshot = await withCompositeSkillRepositoryAsync { composite, _ in
+            await Task.detached(priority: .utility) {
+                (
+                    people: composite.primary.loadPeople(),
+                    teamContext: composite.primary.loadTeamContext(),
+                    skills: composite.listSkills(),
+                    presets: composite.listPresets(),
+                    prompts: composite.primary.listPrompts()
+                )
+            }.value
         }
         return AssistantCloudSync.LocalSnapshotInput(
             people: repoSnapshot.people,
@@ -355,27 +378,43 @@ extension AttentionCoordinator {
 
     func startSkillFolderWatcher() async {
         stopSkillFolderWatcher()
-        var watchRoot = store.localAssistantSkillsRootURL()
-        _ = store.localSkillRepository()
+        let localRoot = store.localAssistantSkillsRootURL()
+        let destination = try? await store.meetingLibrary.store.destination()
+        let setupResult = await Task.detached(priority: .utility) { () -> (watchRoot: URL, vaultURL: URL?, updatedDest: ObsidianDestinationRecord?) in
+            let localRepo = AssistantSkillRepository(rootURL: localRoot)
+            try? localRepo.ensureDefaultsInstalled()
+            var watchRoot = localRoot
+            var watchedVaultURL: URL?
+            var updatedDest: ObsidianDestinationRecord?
 
-        if let destination = try? await store.meetingLibrary.store.destination(),
-           let bookmark = destination.vaultBookmark {
-            let resolved = ObsidianVaultAccess.resolveWithRefresh(bookmark)
-            if let refreshed = resolved.refreshedBookmark, case .granted = resolved.resolution {
-                var updated = destination
-                updated.vaultBookmark = refreshed
-                try? await store.meetingLibrary.store.saveDestination(updated)
+            if let destination, let bookmark = destination.vaultBookmark {
+                let resolved = ObsidianVaultAccess.resolveWithRefresh(bookmark)
+                if let refreshed = resolved.refreshedBookmark, case .granted = resolved.resolution {
+                    var updated = destination
+                    updated.vaultBookmark = refreshed
+                    updatedDest = updated
+                }
+                if case .granted(let vaultURL) = resolved.resolution {
+                    watchedVaultURL = vaultURL
+                    let candidate = vaultURL.appendingPathComponent("Rock Assistant", isDirectory: true)
+                    let repo = AssistantSkillRepository(rootURL: candidate)
+                    try? repo.ensureDefaultsInstalled()
+                    watchRoot = candidate
+                }
             }
-            if case .granted(let vaultURL) = resolved.resolution {
-                watchedSkillVaultURL = vaultURL
-                let candidate = vaultURL.appendingPathComponent("Rock Assistant", isDirectory: true)
-                let repo = AssistantSkillRepository(rootURL: candidate)
-                try? repo.ensureDefaultsInstalled()
-                watchRoot = candidate
-            }
+            return (watchRoot, watchedVaultURL, updatedDest)
+        }.value
+
+        if let updated = setupResult.updatedDest {
+            try? await store.meetingLibrary.store.saveDestination(updated)
         }
+        if Task.isCancelled {
+            setupResult.vaultURL?.stopAccessingSecurityScopedResource()
+            return
+        }
+        watchedSkillVaultURL = setupResult.vaultURL
 
-        let watcher = AssistantSkillFolderWatcher(rootURL: watchRoot) { [weak self] in
+        let watcher = AssistantSkillFolderWatcher(rootURL: setupResult.watchRoot) { [weak self] in
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 await self.refreshCachedPrompts()

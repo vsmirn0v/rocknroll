@@ -21,6 +21,9 @@ public final class SiteAccountStore: ObservableObject {
     public var secretStore: any SiteSecretStoring { registry.secretStore }
     private let preferences: UserDefaults
     private let onClearWebSession: (@MainActor (String) -> Void)?
+    #if os(macOS)
+    private var systemIdentitiesTask: Task<Void, Never>?
+    #endif
 
     public init(
         preferences: UserDefaults = .standard,
@@ -53,10 +56,31 @@ public final class SiteAccountStore: ObservableObject {
         loadFromStorage()
         #if os(macOS)
         if loadSystemIdentities {
-            refreshSystemIdentities()
+            let targetRegistry = self.registry
+            systemIdentitiesTask = Task { @MainActor [weak self] in
+                let records = await Task.detached(priority: .utility) {
+                    let identities = ClientCertificateLoader.availableSystemIdentities()
+                    var map: [String: UnlockedClientIdentity] = [:]
+                    for entry in identities {
+                        map[entry.record.sha256Fingerprint] = entry
+                    }
+                    targetRegistry.replaceSystemIdentities(map)
+                    return identities.map(\.record)
+                }.value
+                guard !Task.isCancelled, let self else { return }
+                if self.systemCertificates != records {
+                    self.systemCertificates = records
+                }
+            }
         }
         #endif
     }
+
+    #if os(macOS)
+    public func waitForSystemIdentitiesLoad() async {
+        await systemIdentitiesTask?.value
+    }
+    #endif
 
     public func account(for url: URL) -> SiteAccountRecord? {
         guard let key = SiteOrigin.canonicalKey(for: url) else { return nil }

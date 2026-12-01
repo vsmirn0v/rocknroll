@@ -2464,4 +2464,13 @@ private final class DesktopActivitySpy: NSUserActivity {
         library.calendar.objectWillChange.send()
         XCTAssertEqual(workspaceEmissions, 0, "Workspace must not blindly forward attention or library invalidations")
     }
+
+    func testSiteAccountStoreLoadsSystemIdentitiesAsynchronouslyOnMacOS() async {
+        let suite = "site-account-async-\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        addTeardownBlock { defaults.removePersistentDomain(forName: suite) }
+        let store = SiteAccountStore(preferences: defaults, loadSystemIdentities: true)
+        await store.waitForSystemIdentitiesLoad()
+        XCTAssertNotNil(store.systemCertificates)
+    }
 }

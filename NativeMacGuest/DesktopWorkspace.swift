@@ -177,6 +177,8 @@ import UserNotifications
     private var queuedJoin: (@MainActor () -> Void)?
     /// An interactive user join asked for while a meeting leave is draining in the background.
     private var pendingJoinAfterLeave: (@MainActor () -> Void)?
+    /// Session IDs whose join failed/timed out and are currently running leave cleanup.
+    private var joinFailureCleanupIDs: Set<UUID> = []
     private var scheduledJoinID: UUID?
     private var statusItem: NSStatusItem?
     private var statusIconLive: Bool?
@@ -207,8 +209,11 @@ import UserNotifications
          makeMeeting: (@MainActor (JoinDestination, String, String?, Bool) -> NativeDesktopMeetingModel)? = nil,
          makeHandoffActivity: @escaping @MainActor (ActiveJam) -> NSUserActivity = { NativeDesktopHandoff.activity(for: $0) },
          attention: AttentionCoordinator? = nil) {
+        let initStart = ProcessInfo.processInfo.systemUptime
         let library = library ?? NativeDesktopLibrary()
+        let libraryEnd = ProcessInfo.processInfo.systemUptime
         self.attention = attention ?? AttentionCoordinator()
+        let attentionEnd = ProcessInfo.processInfo.systemUptime
         // The agent's read-only calendar tools see ongoing and future occurrences; they never join or edit.
         self.attention.calendarOccurrences = { [weak library] in
             let cutoff = Date().addingTimeInterval(-900)
@@ -486,10 +491,17 @@ import UserNotifications
         self.workspaceSync.start()
         Task { @MainActor [weak self] in
             guard let self else { return }
+            await self.attention.store.waitForMeetingLibrary()
+            await Task.yield()
             _ = await self.workspaceSync.ingestLocalAssistantStateIntoDocument()
             await self.workspaceSync.applySyncedAssistantSettingsIfAvailable()
             await self.attention.handleRemoteJiraHandovers()
         }
+        probeLog("workspace-init-timing", [
+            "libraryMs": Int(((libraryEnd - initStart) * 1000).rounded()),
+            "attentionMs": Int(((attentionEnd - libraryEnd) * 1000).rounded()),
+            "totalMs": Int(((ProcessInfo.processInfo.systemUptime - initStart) * 1000).rounded())
+        ])
         SiteAccountStore.shared.objectWillChange
             .sink { [weak self] _ in
                 guard let self else { return }
@@ -581,14 +593,20 @@ import UserNotifications
     }
     /// The one main window holds the library and every embedded meeting.
     private func presentMainWindow() {
+        let startedAt = ProcessInfo.processInfo.systemUptime
+        var hostCreated = false
+        var hostElapsedMs = 0
         if window == nil {
+            hostCreated = true
             let value = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1240, height: 800),
                 styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView], backing: .buffered, defer: false)
             value.delegate = self; value.title = "Rock'N'Roll for Mac"
             value.isReleasedWhenClosed = false; value.titlebarAppearsTransparent = true
+            let hostStart = ProcessInfo.processInfo.systemUptime
             let host = NSHostingView(rootView: NativeDesktopHomeView(workspace: self, library: library))
             host.sizingOptions = []
             value.contentView = host
+            hostElapsedMs = Int(((ProcessInfo.processInfo.systemUptime - hostStart) * 1000).rounded())
             value.center()
             value.setFrameAutosaveName("nativeDesktop.library")
             window = value
@@ -596,10 +614,22 @@ import UserNotifications
                 .sink { [weak self] _ in self?.fitMainWindowToScreen() }.store(in: &subscriptions)
             NativeDesktopForegroundMedia.shared.setHomeWindow(value)
         }
+        let orderStart = ProcessInfo.processInfo.systemUptime
         if window?.isMiniaturized == true { window?.deminiaturize(nil) }
         if window?.isVisible != true { fitMainWindowToScreen() }
         window?.makeKeyAndOrderFront(nil); NSApp.activate(ignoringOtherApps: true)
+        let orderElapsedMs = Int(((ProcessInfo.processInfo.systemUptime - orderStart) * 1000).rounded())
+        let menuStart = ProcessInfo.processInfo.systemUptime
         installMenuBar(); installKeyboard(); synchronizeMeetingPresentation()
+        if hostCreated {
+            let menuElapsedMs = Int(((ProcessInfo.processInfo.systemUptime - menuStart) * 1000).rounded())
+            probeLog("window-present-timing", [
+                "hostMs": hostElapsedMs,
+                "orderFrontMs": orderElapsedMs,
+                "menuMs": menuElapsedMs,
+                "totalMs": Int(((ProcessInfo.processInfo.systemUptime - startedAt) * 1000).rounded())
+            ])
+        }
     }
 
     private func fitMainWindowToScreen() {
@@ -717,7 +747,7 @@ import UserNotifications
         guard leaveTask == nil, !shutdownBlocked else { scheduled?.finish(); return }
         if !meetingLeaves.isEmpty {
             // Preserve timed-out join cleanup & scheduled-join barriers; queue interactive user joins after instant leave.
-            guard joinTasks.isEmpty, scheduled == nil else { scheduled?.finish(); return }
+            guard joinFailureCleanupIDs.isEmpty, scheduled == nil else { scheduled?.finish(); return }
             pendingJoinAfterLeave = { [weak self] in
                 self?.join(url, engine: known, title: title, eventID: eventID, quiet: quiet, nameOverride: nameOverride,
                            workspaceID: workspaceID, historyRejoinID: historyRejoinID, startNewHistory: startNewHistory,
@@ -938,7 +968,10 @@ import UserNotifications
                 }
                 if token == joinGeneration, requestedSession == sessionID { library.continuation.targetDidFail() }
                 if let ownedModel, meetings.contains(where: { $0 === ownedModel }) {
+                    let isJoinFailureCleanup = !(error is CancellationError) && meetingLeaves[ownedModel.sessionID] == nil
+                    if isJoinFailureCleanup { joinFailureCleanupIDs.insert(ownedModel.sessionID) }
                     _ = await leave(ownedModel)
+                    if isJoinFailureCleanup { joinFailureCleanupIDs.remove(ownedModel.sessionID) }
                     if let earlierRecord, let end = earlierRecord.endedAt {
                         ownedModel.workspaceJournal?.end(sessionID: earlierRecord.id, at: end)
                         await attention.store.meetingLibrary.endSession(earlierRecord.id, endedAt: end, awaitingOutcome: false)

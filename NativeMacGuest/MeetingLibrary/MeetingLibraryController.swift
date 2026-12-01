@@ -25,7 +25,6 @@ enum MeetingNoteSaveStatus: Equatable {
     init(root: URL) {
         store = MeetingLibraryStore(root: root)
         workspaceJournal = MeetingWorkspaceJournal(root: root)
-        workspaceJournal.prepare()
     }
 
     /// Opens (and creates if needed) the database, then loads the first snapshot.
@@ -35,6 +34,7 @@ enum MeetingNoteSaveStatus: Equatable {
         while let existing = prepareTask {
             await existing.value
             if persistenceError == nil, await store.isOpen {
+                await workspaceJournal.prepareAsync()
                 return
             }
             if prepareTask == existing {
@@ -44,11 +44,13 @@ enum MeetingNoteSaveStatus: Equatable {
         let task = Task { @MainActor [weak self] in
             guard let self else { return }
             do {
+                async let journalReady: Void = self.workspaceJournal.prepareAsync()
                 let opened = try await self.store.prepare()
                 if opened {
                     let interrupted = try await self.store.failInterruptedGenerations()
                     if interrupted > 0 { probeLog("meeting-library-interrupted-generations", ["count": interrupted]) }
                 }
+                await journalReady
                 self.persistenceError = nil
                 await self.refresh()
             } catch is CancellationError {
@@ -74,7 +76,7 @@ enum MeetingNoteSaveStatus: Equatable {
         await refreshTask?.value
         refreshTask = nil
         await store.close()
-        workspaceJournal.close()
+        await workspaceJournal.closeAsync()
     }
 
     /// Sessions visible to Assistant/history. Failed joins with no content are excluded
