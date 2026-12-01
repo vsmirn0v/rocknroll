@@ -149,6 +149,7 @@ public final class NativeGuestEngine {
         camera != nil && cameraStop == nil && localMuteIntent[true] == false && !outputSuppressed ? publisher?.localVideoTrack : nil
     }
     public private(set) var sessionID: String?
+    public private(set) var discoveredServerURL: URL?
     public private(set) var connectedRemoteParticipants: Set<String> = []
     private(set) var remoteMediaGeneration: UInt64 = 0
     private var remoteTrackIDs: [String: Set<String>] = [:]
@@ -250,6 +251,7 @@ public final class NativeGuestEngine {
     /// and the full Presenter lifecycle are deliberately outside this hook.
     var diagnosticScreenShareProfileForTesting: GuestVideoProfile?
     var mediaNotifyForTesting: (([String: Any]) async throws -> Void)?
+    var pingGraceSecondsForTesting: TimeInterval = 3
     var muteNotifyFinishedForTesting: (() -> Void)?
     var featureRequestForTesting: ((String, [String: Any], String?) async throws -> [String: Any])?
     var featureNotifyForTesting: ((String, [String: Any]) async throws -> Void)?
@@ -270,10 +272,14 @@ public final class NativeGuestEngine {
     }
 
     func join(_ invitation: GuestInvitation, sessionID: String?) async throws {
-        try await join(invitation, sessionID: sessionID, isRecovery: false)
+        try await join(invitation, sessionID: sessionID, isRecovery: false, cachedServerURL: nil)
     }
 
-    func join(_ invitation: GuestInvitation, sessionID: String? = nil, isRecovery: Bool = false) async throws {
+    func join(_ invitation: GuestInvitation, sessionID: String?, isRecovery: Bool) async throws {
+        try await join(invitation, sessionID: sessionID, isRecovery: isRecovery, cachedServerURL: nil)
+    }
+
+    func join(_ invitation: GuestInvitation, sessionID: String? = nil, isRecovery: Bool = false, cachedServerURL: URL? = nil) async throws {
 #if DEBUG
         if let joinForTesting {
             try await joinForTesting(invitation, sessionID)
@@ -281,8 +287,8 @@ public final class NativeGuestEngine {
         }
 #endif
         LKRTCInitializeSSL()
-        let connectBudget: TimeInterval = isRecovery ? 6 : 15
-        let joinBudget: TimeInterval = isRecovery ? 6 : 10
+        let connectBudget: TimeInterval = isRecovery ? 12 : 15
+        let joinBudget: TimeInterval = 10
         let tlsDelegate = SiteTLSDelegate(preferredOrigin: invitation.origin, lookup: SiteClientIdentityRegistry.shared)
         let httpSession = SiteTLSDelegate.makeEphemeralSession(
             preferredOrigin: invitation.origin,
@@ -292,6 +298,8 @@ public final class NativeGuestEngine {
         defer { httpSession.finishTasksAndInvalidate() }
         let bootstrap = GuestBootstrap(session: httpSession, useBoundedHTTP: true)
         var creds = await SiteAuthCoordinator.shared.validCredentials(for: invitation.origin, engine: .guest)
+        try checkActive()
+        let cachedURL = isRecovery ? cachedServerURL : nil
         let prepared: GuestPreparedRoom
         do {
             prepared = try await bootstrap.prepare(
@@ -300,10 +308,12 @@ public final class NativeGuestEngine {
                 supportedFeatures: Self.supportedFeatures,
                 sessionID: sessionID,
                 jazzToken: creds?.accessToken,
-                authHeaders: creds?.httpHeaders(for: invitation.origin, engine: .guest) ?? [:]
+                authHeaders: creds?.httpHeaders(for: invitation.origin, engine: .guest) ?? [:],
+                cachedServerURL: cachedURL
             )
         } catch GuestBootstrapError.httpStatus(let code) where (code == 401 || code == 403) && creds != nil {
             let refreshed = await SiteAuthCoordinator.shared.validCredentials(for: invitation.origin, engine: .guest, forceRefresh: true)
+            try checkActive()
             if let refreshed, refreshed != creds {
                 creds = refreshed
                 do {
@@ -313,7 +323,8 @@ public final class NativeGuestEngine {
                         supportedFeatures: Self.supportedFeatures,
                         sessionID: sessionID,
                         jazzToken: refreshed.accessToken,
-                        authHeaders: refreshed.httpHeaders(for: invitation.origin, engine: .guest)
+                        authHeaders: refreshed.httpHeaders(for: invitation.origin, engine: .guest),
+                        cachedServerURL: cachedURL
                     )
                 } catch GuestBootstrapError.httpStatus(let innerCode) where innerCode == 401 || innerCode == 403 {
                     // Graceful fallback: stale corporate token must not block public guest links.
@@ -322,7 +333,8 @@ public final class NativeGuestEngine {
                         invitation,
                         participantName: label,
                         supportedFeatures: Self.supportedFeatures,
-                        sessionID: sessionID
+                        sessionID: sessionID,
+                        cachedServerURL: cachedURL
                     )
                 }
             } else {
@@ -331,10 +343,12 @@ public final class NativeGuestEngine {
                     invitation,
                     participantName: label,
                     supportedFeatures: Self.supportedFeatures,
-                    sessionID: sessionID
+                    sessionID: sessionID,
+                    cachedServerURL: cachedURL
                 )
             }
         }
+        discoveredServerURL = prepared.serverURL
         try checkActive()
         let wsHeaders = creds?.httpHeaders(for: prepared.connectorURL, engine: .guest) ?? [:]
         let transport = GuestTransport(
@@ -1868,7 +1882,7 @@ public final class NativeGuestEngine {
         guard interval > 0 || timeout > 0 else { return }
         let sleepSeconds = interval > 0 ? interval : min(timeout, 1)
         ping = Task { [weak self] in
-            var awaitingPostWakePong = false
+            var awaitingGracePong = false
             while !Task.isCancelled {
                 do {
                     let sleepStart = ProcessInfo.processInfo.systemUptime
@@ -1877,23 +1891,35 @@ public final class NativeGuestEngine {
                     let now = ProcessInfo.processInfo.systemUptime
                     let overshoot = max(0, (now - sleepStart) - sleepSeconds)
                     if timeout > 0 && now - lastMediaEvent > timeout + 2 {
-                        // iOS background timer coalescing can delay wakeup past `timeout` before
-                        // a fresh ping is sent. Send one probe and allow a bounded reply window.
-                        if overshoot > 1.5, !awaitingPostWakePong, interval > 0 {
-                            awaitingPostWakePong = true
-                            try await media(["method": "rtc:ping", "ping_req": ["timestamp": Int64(Date().timeIntervalSince1970 * 1000), "rtt": 0]])
+                        // Send one final rtc:ping probe and allow a bounded reply window before
+                        // tearing down live media, covering both background timer coalescing and
+                        // transient foreground cellular TCP stalls.
+                        if !awaitingGracePong, interval > 0 {
+                            awaitingGracePong = true
                             let graceStart = lastMediaEvent
-                            try await Task.sleep(for: .seconds(3))
+                            try await media(["method": "rtc:ping", "ping_req": ["timestamp": Int64(Date().timeIntervalSince1970 * 1000), "rtt": 0]])
+#if DEBUG
+                            let graceSeconds = max(0.01, pingGraceSecondsForTesting)
+#else
+                            let graceSeconds: TimeInterval = 3
+#endif
+                            try await Task.sleep(nanoseconds: UInt64(graceSeconds * 1_000_000_000))
                             guard !closing else { return }
-                            if lastMediaEvent <= graceStart && ProcessInfo.processInfo.systemUptime - lastMediaEvent > timeout + 2 {
-                                throw GuestTransportError.timedOut
+                            if lastMediaEvent > graceStart || ProcessInfo.processInfo.systemUptime - lastMediaEvent <= timeout + 2 {
+                                awaitingGracePong = false
+                                continue
                             }
-                            awaitingPostWakePong = false
-                            continue
                         }
+                        probeLog("guest-transport-failure", [
+                            "source": "ping-timeout",
+                            "kind": "timedOut",
+                            "silentSeconds": Int(max(0, ProcessInfo.processInfo.systemUptime - lastMediaEvent).rounded()),
+                            "overshootMs": Int((overshoot * 1000).rounded()),
+                            "subscriberConnected": subscriber?.transportConnected ?? false
+                        ])
                         throw GuestTransportError.timedOut
                     }
-                    awaitingPostWakePong = false
+                    awaitingGracePong = false
                     if interval > 0 { try await media(["method": "rtc:ping", "ping_req": ["timestamp": Int64(Date().timeIntervalSince1970 * 1000), "rtt": 0]]) }
                 } catch { if !Task.isCancelled { self?.recordFailure(error) }; return }
             }
@@ -2005,15 +2031,22 @@ public final class NativeGuestEngine {
     func interruptTransportForTesting() async { await transport?.close() }
 
     private func cleanup(sendLeave: Bool) async -> Bool {
+        let wasInLobby = lobbyState.inLobby
         lobbyState = GuestLobbyState()
         for waiter in muteWaiters.values { waiter.1.finish(.failure(CancellationError())) }
         muteWaiters.removeAll()
         ping?.cancel(); ping = nil
         for waiter in pendingPublications.values { waiter.finish(.failure(CancellationError())) }
         pendingPublications.removeAll()
-        if sendLeave, joinAttempted, let transport {
-            do { _ = try await transport.request(event: "leave", timeout: 3); probeLog("leave-ack", ["client": probeClient]) }
-            catch { probeLog("leave-unacknowledged", ["client": probeClient]) }
+        var leaveAcknowledged = false
+        if sendLeave, (joined || wasInLobby), failure == nil, let transport {
+            do {
+                _ = try await transport.request(event: "leave", timeout: 1)
+                leaveAcknowledged = true
+                probeLog("leave-ack", ["client": probeClient])
+            } catch {
+                probeLog("leave-unacknowledged", ["client": probeClient])
+            }
         }
         var cameraStopped = true
         suppressCamera()
@@ -2053,7 +2086,7 @@ public final class NativeGuestEngine {
         await publisher?.closeAndDrain(timeout: 1)
         subscriber = nil; publisher = nil
         if handoffAudio, let systemAudio { _ = await systemAudio.completeAttemptHandoff() }
-        await transport?.close(graceTimeout: sendLeave ? 2 : 0.15); transport = nil
+        await transport?.close(graceTimeout: leaveAcknowledged ? 0.5 : 0.15); transport = nil
         reader?.cancel(); reader = nil
         let audioStopped: Bool
         if let releaseSystemAudio {
@@ -2468,6 +2501,18 @@ extension NativeGuestEngine {
     }
     func simulateFailureForTesting(_ error: Error) {
         recordFailure(error)
+    }
+    func attachTransportForTesting(_ transport: GuestTransport, joinAttempted: Bool = true, joined: Bool = false, inLobby: Bool = false) {
+        self.transport = transport
+        self.joinAttempted = joinAttempted
+        self.joined = joined
+        self.lobbyState = GuestLobbyState(inLobby: inLobby)
+    }
+    func startPingForTesting(interval: Double, timeout: Double, lastMediaEventOffset: TimeInterval = 0) {
+        startPing(interval: interval, timeout: timeout)
+        if lastMediaEventOffset != 0 {
+            lastMediaEvent = ProcessInfo.processInfo.systemUptime + lastMediaEventOffset
+        }
     }
 }
 #endif

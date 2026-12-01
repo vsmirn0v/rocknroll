@@ -2545,9 +2545,6 @@ final class IOSMeetingSessionController: ObservableObject, CallEngine, Identifia
         chat.clear()
 
         workspaceAudio?.unregisterSession(id: id)
-        _ = await session.leave()
-        _ = await catchUp.finishMeeting().value
-
         if let view = callView, view.presentingViewController != nil {
             await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
                 view.dismiss(animated: false) {
@@ -2556,6 +2553,9 @@ final class IOSMeetingSessionController: ObservableObject, CallEngine, Identifia
             }
         }
         callView = nil
+
+        _ = await session.leave()
+        _ = await catchUp.finishMeeting().value
         onEvent?(event)
     }
 

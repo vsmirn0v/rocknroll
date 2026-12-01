@@ -176,45 +176,121 @@ public struct GuestBootstrap {
         }
     }
 
+    private static func isValidServerURL(_ url: URL) -> Bool {
+        guard let parts = URLComponents(url: url, resolvingAgainstBaseURL: false),
+              parts.scheme?.lowercased() == "https", parts.host?.isEmpty == false,
+              parts.user == nil, parts.password == nil, parts.query == nil, parts.fragment == nil else {
+            return false
+        }
+        return true
+    }
+
+    private static func shouldRediscoverAfterPreconnectFailure(_ error: Error) -> Bool {
+        if error is CancellationError { return false }
+        if let bootstrapError = error as? GuestBootstrapError {
+            switch bootstrapError {
+            case .httpStatus(let code):
+                return code != 401 && code != 403
+            case .invalidPreconnect, .unsupportedLegacyRoom:
+                return true
+            case .invalidInvitation, .invalidServiceDiscovery:
+                return false
+            }
+        }
+        if let urlError = error as? URLError {
+            switch urlError.code {
+            case .cannotFindHost, .dnsLookupFailed, .cannotConnectToHost:
+                return true
+            default:
+                return false
+            }
+        }
+        return false
+    }
+
     /// Advertise only features the native implementation actually implements.
     /// No join is performed; the returned payload is sent by the caller.
     public func prepare(_ invitation: GuestInvitation, participantName: String,
                         supportedFeatures: [String: Any] = [:],
                         sessionID: String? = nil, jazzToken: String? = nil,
-                        authHeaders: [String: String] = [:]) async throws -> GuestPreparedRoom {
+                        authHeaders: [String: String] = [:],
+                        cachedServerURL: URL? = nil) async throws -> GuestPreparedRoom {
         try await withSession { session in
-            let serverURL = try await discoverServer(origin: invitation.origin, session: session)
-            let endpoint = serverURL.appendingPathComponent("room")
-                .appendingPathComponent(invitation.roomID).appendingPathComponent("preconnect")
-            // Observed SDK defaults; these select the signaling protocol, not user permissions.
-            let migration: [String: Any] = [
-                "b2bBaseRoomSupport": true, "demoRoomBaseSupport": true,
-                "demoRoomVersionSupport": 2, "mediaWithoutAutoSubscribeSupport": true,
-                "webinarSpeakerSupport": false, "webinarViewerSupport": false,
-                "sdkRoomSupport": true, "sberclassRoomSupport": false
-            ]
-            let response = try await json(url: endpoint, body: [
-                "password": invitation.password, "jazzNextMigration": migration
-            ], headers: authHeaders, session: session)
-            guard let rawConnector = response["connectorUrl"] as? String, !rawConnector.isEmpty else {
-                throw GuestBootstrapError.unsupportedLegacyRoom
+            if let cached = cachedServerURL, Self.isValidServerURL(cached) {
+                do {
+                    return try await preconnect(
+                        serverURL: cached,
+                        invitation: invitation,
+                        participantName: participantName,
+                        supportedFeatures: supportedFeatures,
+                        sessionID: sessionID,
+                        jazzToken: jazzToken,
+                        authHeaders: authHeaders,
+                        session: session
+                    )
+                } catch {
+                    guard Self.shouldRediscoverAfterPreconnectFailure(error) else { throw error }
+                    let discovered = try await discoverServer(origin: invitation.origin, session: session)
+                    guard discovered != cached else { throw error }
+                    return try await preconnect(
+                        serverURL: discovered,
+                        invitation: invitation,
+                        participantName: participantName,
+                        supportedFeatures: supportedFeatures,
+                        sessionID: sessionID,
+                        jazzToken: jazzToken,
+                        authHeaders: authHeaders,
+                        session: session
+                    )
+                }
             }
-            guard let connector = URLComponents(string: rawConnector),
-                  connector.scheme?.lowercased() == "wss", connector.host?.isEmpty == false,
-                  connector.user == nil, connector.password == nil, connector.fragment == nil,
-                  let connectorURL = connector.url else { throw GuestBootstrapError.invalidPreconnect }
-            var join: [String: Any] = [
-                "password": invitation.password, "participantName": participantName,
-                "supportedFeatures": supportedFeatures, "isSilent": false
-            ]
-            if let sessionID { join["sessionId"] = sessionID }
-            if let jazzToken { join["jazzToken"] = jazzToken }
-            return GuestPreparedRoom(invitation: invitation, serverURL: serverURL,
-                                     connectorURL: connectorURL, roomID: invitation.roomID,
-                                     password: invitation.password, joinPayload: join,
-                                     roomTitle: response["roomTitle"] as? String,
-                                     roomType: response["roomType"] as? String)
+            let serverURL = try await discoverServer(origin: invitation.origin, session: session)
+            return try await preconnect(
+                serverURL: serverURL,
+                invitation: invitation,
+                participantName: participantName,
+                supportedFeatures: supportedFeatures,
+                sessionID: sessionID,
+                jazzToken: jazzToken,
+                authHeaders: authHeaders,
+                session: session
+            )
         }
+    }
+
+    private func preconnect(serverURL: URL, invitation: GuestInvitation, participantName: String,
+                            supportedFeatures: [String: Any], sessionID: String?, jazzToken: String?,
+                            authHeaders: [String: String], session: URLSession) async throws -> GuestPreparedRoom {
+        let endpoint = serverURL.appendingPathComponent("room")
+            .appendingPathComponent(invitation.roomID).appendingPathComponent("preconnect")
+        // Observed SDK defaults; these select the signaling protocol, not user permissions.
+        let migration: [String: Any] = [
+            "b2bBaseRoomSupport": true, "demoRoomBaseSupport": true,
+            "demoRoomVersionSupport": 2, "mediaWithoutAutoSubscribeSupport": true,
+            "webinarSpeakerSupport": false, "webinarViewerSupport": false,
+            "sdkRoomSupport": true, "sberclassRoomSupport": false
+        ]
+        let response = try await json(url: endpoint, body: [
+            "password": invitation.password, "jazzNextMigration": migration
+        ], headers: authHeaders, session: session)
+        guard let rawConnector = response["connectorUrl"] as? String, !rawConnector.isEmpty else {
+            throw GuestBootstrapError.unsupportedLegacyRoom
+        }
+        guard let connector = URLComponents(string: rawConnector),
+              connector.scheme?.lowercased() == "wss", connector.host?.isEmpty == false,
+              connector.user == nil, connector.password == nil, connector.fragment == nil,
+              let connectorURL = connector.url else { throw GuestBootstrapError.invalidPreconnect }
+        var join: [String: Any] = [
+            "password": invitation.password, "participantName": participantName,
+            "supportedFeatures": supportedFeatures, "isSilent": false
+        ]
+        if let sessionID { join["sessionId"] = sessionID }
+        if let jazzToken { join["jazzToken"] = jazzToken }
+        return GuestPreparedRoom(invitation: invitation, serverURL: serverURL,
+                                 connectorURL: connectorURL, roomID: invitation.roomID,
+                                 password: invitation.password, joinPayload: join,
+                                 roomTitle: response["roomTitle"] as? String,
+                                 roomType: response["roomType"] as? String)
     }
 
     public func discoverServer(origin: URL) async throws -> URL {

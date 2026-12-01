@@ -635,8 +635,12 @@ public final class SiteAuthCoordinator: ObservableObject {
             return cached
         }
 
+        guard !Task.isCancelled else { return nil }
+
         if let running = refreshTasks[originKey] {
-            return await running.value ?? (canFallbackToUnexpired ? fallbackUnexpiredCredentials() : nil)
+            let renewed = await awaitCancellable(running)
+            guard !Task.isCancelled else { return nil }
+            return renewed ?? (canFallbackToUnexpired ? fallbackUnexpiredCredentials() : nil)
         }
 
         let task = Task<ResolvedSiteCredentials?, Never> { @MainActor [weak self] in
@@ -652,7 +656,57 @@ public final class SiteAuthCoordinator: ObservableObject {
             )
         }
         refreshTasks[originKey] = task
-        return await task.value ?? (canFallbackToUnexpired ? fallbackUnexpiredCredentials() : nil)
+        let renewed = await awaitCancellable(task)
+        guard !Task.isCancelled else { return nil }
+        return renewed ?? (canFallbackToUnexpired ? fallbackUnexpiredCredentials() : nil)
+    }
+
+    @MainActor
+    private final class CancellableWaiter {
+        private var continuation: CheckedContinuation<ResolvedSiteCredentials?, Never>?
+        private var observer: Task<Void, Never>?
+        private var finished = false
+
+        func start(_ task: Task<ResolvedSiteCredentials?, Never>, continuation: CheckedContinuation<ResolvedSiteCredentials?, Never>) {
+            guard !finished, !Task.isCancelled else {
+                finished = true
+                continuation.resume(returning: nil)
+                return
+            }
+            self.continuation = continuation
+            self.observer = Task { @MainActor [weak self] in
+                let value = await task.value
+                self?.complete(with: value)
+            }
+        }
+
+        func cancel() {
+            complete(with: nil)
+        }
+
+        private func complete(with value: ResolvedSiteCredentials?) {
+            guard !finished else { return }
+            finished = true
+            observer?.cancel()
+            observer = nil
+            let cont = continuation
+            continuation = nil
+            cont?.resume(returning: value)
+        }
+    }
+
+    private func awaitCancellable(_ task: Task<ResolvedSiteCredentials?, Never>) async -> ResolvedSiteCredentials? {
+        guard !Task.isCancelled else { return nil }
+        let waiter = CancellableWaiter()
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                waiter.start(task, continuation: continuation)
+            }
+        } onCancel: {
+            Task { @MainActor in
+                waiter.cancel()
+            }
+        }
     }
 
     private func performSilentRenewal(

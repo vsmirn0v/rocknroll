@@ -1,3 +1,4 @@
+import ConferenceCore
 import Foundation
 import LiveKitWebRTC
 import XCTest
@@ -695,5 +696,281 @@ final class GuestPermissionsAndSignalingTests: XCTestCase {
 
         features.updateSpeakers([])
         XCTAssertTrue(features.snapshot.participants.allSatisfy { !$0.isSpeaking && $0.audioLevel == 0 })
+    }
+
+    func testForegroundPingGraceProbeRecoversOnPongAndLogsPingTimeoutOnSilence() async throws {
+        // 1. Foreground timeout sends a grace rtc:ping; receiving rtc:pong keeps the engine alive.
+        let recovering = NativeGuestEngine(label: "PingGraceRecover", verifyReceivedPixels: false)
+        recovering.pingGraceSecondsForTesting = 0.25
+        var recoveringFailure: Error?
+        recovering.onFailure = { recoveringFailure = $0 }
+        var sentPings = 0
+        recovering.mediaNotifyForTesting = { [weak recovering] payload in
+            if payload["method"] as? String == "rtc:ping" {
+                sentPings += 1
+                if sentPings == 1, let recovering {
+                    Task { @MainActor in
+                        try? await recovering.processEventForTesting([
+                            "event": "media-out",
+                            "payload": ["method": "rtc:pong"]
+                        ])
+                    }
+                }
+            }
+        }
+        recovering.startPingForTesting(interval: 0.05, timeout: 0.05, lastMediaEventOffset: -2.2)
+        try await Task.sleep(nanoseconds: 250_000_000)
+        XCTAssertGreaterThanOrEqual(sentPings, 1)
+        XCTAssertNil(recoveringFailure)
+        XCTAssertNil(recovering.failure)
+        _ = await recovering.leave(sendLeave: false)
+
+        // 2. When no pong arrives during the grace window, engine logs ping-timeout and fails with .timedOut.
+        var events: [[String: Any]] = []
+        setProbeLogSink { line in
+            if let data = line.data(using: .utf8),
+               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+                events.append(obj)
+            }
+        }
+        defer { setProbeLogSink(nil) }
+
+        let failing = NativeGuestEngine(label: "PingGraceTimeout", verifyReceivedPixels: false)
+        failing.pingGraceSecondsForTesting = 0.1
+        var failureError: Error?
+        failing.onFailure = { failureError = $0 }
+        var timeoutPings = 0
+        failing.mediaNotifyForTesting = { payload in
+            if payload["method"] as? String == "rtc:ping" { timeoutPings += 1 }
+        }
+        failing.startPingForTesting(interval: 0.05, timeout: 0.05, lastMediaEventOffset: -2.2)
+        let deadline = ProcessInfo.processInfo.systemUptime + 2.0
+        while failureError == nil && ProcessInfo.processInfo.systemUptime < deadline {
+            try await Task.sleep(nanoseconds: 20_000_000)
+        }
+        XCTAssertEqual(timeoutPings, 1)
+        if case .timedOut? = failureError as? GuestTransportError {} else {
+            XCTFail("Expected GuestTransportError.timedOut, got \(String(describing: failureError))")
+        }
+        let pingTimeoutEvent = events.first {
+            $0["event"] as? String == "guest-transport-failure" && $0["source"] as? String == "ping-timeout"
+        }
+        XCTAssertEqual(pingTimeoutEvent?["kind"] as? String, "timedOut")
+        _ = await failing.leave(sendLeave: false)
+    }
+
+    func testGuestBootstrapUsesCachedServerURLAndFallsBackOnServerError() async throws {
+        final class BootstrapMockProtocol: URLProtocol {
+            enum Action { case json(Int, [String: Any]), error(Error) }
+            private static let lock = NSLock()
+            private static var handler: ((URLRequest) -> Action)?
+            private static var captured: [URLRequest] = []
+
+            static func configure(_ handler: @escaping (URLRequest) -> Action) {
+                lock.lock(); defer { lock.unlock() }
+                Self.handler = handler; captured = []
+            }
+            static var requests: [URLRequest] {
+                lock.lock(); defer { lock.unlock() }
+                return captured
+            }
+            override class func canInit(with request: URLRequest) -> Bool { true }
+            override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+            override func startLoading() {
+                Self.lock.lock()
+                Self.captured.append(request)
+                let handler = Self.handler
+                Self.lock.unlock()
+                guard let handler else {
+                    client?.urlProtocol(self, didFailWithError: URLError(.badURL))
+                    return
+                }
+                switch handler(request) {
+                case .error(let err):
+                    client?.urlProtocol(self, didFailWithError: err)
+                case .json(let status, let obj):
+                    let data = try! JSONSerialization.data(withJSONObject: obj)
+                    let response = HTTPURLResponse(url: request.url!, statusCode: status, httpVersion: nil,
+                                                   headerFields: ["Content-Type": "application/json"])!
+                    client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+                    client?.urlProtocol(self, didLoad: data)
+                    client?.urlProtocolDidFinishLoading(self)
+                }
+            }
+            override func stopLoading() {}
+        }
+
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [BootstrapMockProtocol.self]
+        let session = URLSession(configuration: config)
+        defer { session.invalidateAndCancel() }
+
+        let invitation = try GuestInvitation.parse("https://meet.example.test/calls/room-1")
+        let cachedServer = URL(string: "https://cached.example.test/api")!
+        let freshServer = URL(string: "https://fresh.example.test/api")!
+
+        // 1. Happy path skips .well-known discovery and uses cachedServerURL directly.
+        BootstrapMockProtocol.configure { req in
+            if req.url?.host == "cached.example.test" {
+                return .json(200, ["connectorUrl": "wss://cached.example.test/ws"])
+            }
+            return .json(500, [:])
+        }
+        let direct = try await GuestBootstrap(session: session).prepare(
+            invitation, participantName: "Guest", cachedServerURL: cachedServer
+        )
+        XCTAssertEqual(direct.serverURL, cachedServer)
+        XCTAssertEqual(BootstrapMockProtocol.requests.count, 1)
+        XCTAssertEqual(BootstrapMockProtocol.requests.first?.url?.path, "/api/room/room-1/preconnect")
+
+        // 2. Non-auth server error on cached server falls back to .well-known discovery and retries preconnect.
+        BootstrapMockProtocol.configure { req in
+            if req.url?.host == "cached.example.test" {
+                return .json(404, [:])
+            }
+            if req.url?.path == "/.well-known/jazz-services.json" {
+                return .json(200, ["jazz": ["serverUrl": freshServer.absoluteString]])
+            }
+            if req.url?.host == "fresh.example.test" {
+                return .json(200, ["connectorUrl": "wss://fresh.example.test/ws"])
+            }
+            return .json(500, [:])
+        }
+        let fallback = try await GuestBootstrap(session: session).prepare(
+            invitation, participantName: "Guest", cachedServerURL: cachedServer
+        )
+        XCTAssertEqual(fallback.serverURL, freshServer)
+        XCTAssertEqual(BootstrapMockProtocol.requests.compactMap { $0.url?.host }, [
+            "cached.example.test", "meet.example.test", "fresh.example.test"
+        ])
+
+        // 3. Transient timeout fails fast without running a second .well-known round-trip.
+        BootstrapMockProtocol.configure { _ in .error(URLError(.timedOut)) }
+        do {
+            _ = try await GuestBootstrap(session: session).prepare(
+                invitation, participantName: "Guest", cachedServerURL: cachedServer
+            )
+            XCTFail("Expected URLError.timedOut")
+        } catch let error as URLError {
+            XCTAssertEqual(error.code, .timedOut)
+        }
+        XCTAssertEqual(BootstrapMockProtocol.requests.count, 1)
+    }
+
+    func testGuestSessionCachesDiscoveredServerURLAcrossRecoveryAndClearsAfterRepeatedFailures() async throws {
+        @MainActor final class MockDiscoveryEngine: GuestSessionEngine {
+            var sessionID: String?
+            var discoveredServerURL: URL?
+            var onFailure: ((Error) -> Void)?
+            var onForcedMute: ((Bool) -> Void)?
+            var joinError: Error?
+            var assignedServerURL: URL?
+            let recordJoin: (Bool, URL?) -> Void
+
+            init(assignedServerURL: URL? = nil, joinError: Error? = nil, recordJoin: @escaping (Bool, URL?) -> Void) {
+                self.assignedServerURL = assignedServerURL
+                self.joinError = joinError
+                self.recordJoin = recordJoin
+            }
+            func join(_ invitation: GuestInvitation, sessionID: String?) async throws {}
+            func join(_ invitation: GuestInvitation, sessionID: String?, isRecovery: Bool, cachedServerURL: URL?) async throws {
+                recordJoin(isRecovery, cachedServerURL)
+                self.sessionID = "sess-1"
+                self.discoveredServerURL = assignedServerURL
+                if let joinError { throw joinError }
+            }
+            func publishPattern(codec: String, camera: Bool, audioMuted: Bool, videoMuted: Bool) async throws {}
+            func mute(_ muted: Bool, video: Bool) async throws {}
+            func setLocalMuteIntent(_ muted: Bool, video: Bool) {}
+            func suppressOutgoingMedia() {}
+            func leave(sendLeave: Bool) async -> Bool { true }
+            func interruptTransportForTesting() async {}
+        }
+
+        var recordedJoins: [(isRecovery: Bool, cachedURL: URL?)] = []
+        let cachedURL = URL(string: "https://s1.example.test/api")!
+        let e0 = MockDiscoveryEngine(assignedServerURL: cachedURL) { recordedJoins.append(($0, $1)) }
+        let e1 = MockDiscoveryEngine(assignedServerURL: cachedURL, joinError: GuestTransportError.timedOut) { recordedJoins.append(($0, $1)) }
+        let e2 = MockDiscoveryEngine(assignedServerURL: URL(string: "https://s2.example.test/api")!) { recordedJoins.append(($0, $1)) }
+        var queue = [e0, e1, e2]
+
+        let session = GuestSession(
+            makeAttempt: { queue.removeFirst() },
+            sleep: { _ in }
+        )
+        let invitation = try GuestInvitation.parse("https://meet.example.test/calls/room-cache")
+        try await session.connect(invitation, publish: false, codec: "h264", camera: false)
+        XCTAssertEqual(session.state, .connected)
+        XCTAssertEqual(recordedJoins.count, 1)
+        XCTAssertFalse(recordedJoins[0].isRecovery)
+        XCTAssertNil(recordedJoins[0].cachedURL)
+
+        e0.onFailure?(GuestTransportError.networkFailure)
+        let deadline = ProcessInfo.processInfo.systemUptime + 2.0
+        while recordedJoins.count < 3 || session.state != .connected {
+            if ProcessInfo.processInfo.systemUptime >= deadline { break }
+            try await Task.sleep(nanoseconds: 20_000_000)
+        }
+        XCTAssertEqual(session.state, .connected)
+        XCTAssertEqual(recordedJoins.count, 3)
+        XCTAssertEqual(recordedJoins[1].isRecovery, true)
+        XCTAssertEqual(recordedJoins[1].cachedURL, cachedURL, "First recovery attempt should reuse cached server URL")
+        XCTAssertEqual(recordedJoins[2].isRecovery, true)
+        XCTAssertNil(recordedJoins[2].cachedURL, "Repeated failure must clear cached server URL so subsequent recovery re-runs discovery")
+        _ = await session.leave()
+    }
+
+    func testTerminalLeaveSkipsLeaveRequestWhenUnjoinedOrFailed() async throws {
+        var events: [[String: Any]] = []
+        setProbeLogSink { line in
+            if let data = line.data(using: .utf8),
+               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+                events.append(obj)
+            }
+        }
+        defer { setProbeLogSink(nil) }
+
+        // 1. Unjoined attempt (e.g. leaving during reconnect handshake) skips the 1s+ leave request.
+        let unjoinedEngine = NativeGuestEngine(label: "UnjoinedLeave", verifyReceivedPixels: false)
+        let transport1 = GuestTransport(url: URL(string: "wss://example.test/ws")!, roomID: "room-unjoined")
+        await transport1.openWithoutSocketForTesting()
+        unjoinedEngine.attachTransportForTesting(transport1, joinAttempted: true, joined: false)
+        let start1 = ProcessInfo.processInfo.systemUptime
+        let clean1 = await unjoinedEngine.leave(sendLeave: true)
+        let elapsed1 = ProcessInfo.processInfo.systemUptime - start1
+        XCTAssertTrue(clean1)
+        XCTAssertLessThan(elapsed1, 0.5)
+
+        // 2. Already-failed attempt also skips the server leave request.
+        let failedEngine = NativeGuestEngine(label: "FailedLeave", verifyReceivedPixels: false)
+        let transport2 = GuestTransport(url: URL(string: "wss://example.test/ws")!, roomID: "room-failed")
+        await transport2.openWithoutSocketForTesting()
+        failedEngine.attachTransportForTesting(transport2, joinAttempted: true, joined: true)
+        failedEngine.simulateFailureForTesting(GuestTransportError.networkFailure)
+        let start2 = ProcessInfo.processInfo.systemUptime
+        let clean2 = await failedEngine.leave(sendLeave: true)
+        let elapsed2 = ProcessInfo.processInfo.systemUptime - start2
+        XCTAssertTrue(clean2)
+        XCTAssertLessThan(elapsed2, 0.5)
+
+        let leaveEvents = events.filter {
+            let name = $0["event"] as? String
+            return name == "leave-ack" || name == "leave-unacknowledged"
+        }
+        XCTAssertTrue(leaveEvents.isEmpty, "Skips sending leave request when unjoined or already failed")
+
+        // 3. Leaving while in the lobby still attempts the bounded 1s server leave request.
+        let lobbyEngine = NativeGuestEngine(label: "LobbyLeave", verifyReceivedPixels: false)
+        let transport3 = GuestTransport(url: URL(string: "wss://example.test/ws")!, roomID: "room-lobby")
+        await transport3.openWithoutSocketForTesting()
+        lobbyEngine.attachTransportForTesting(transport3, joinAttempted: true, joined: false, inLobby: true)
+        let start3 = ProcessInfo.processInfo.systemUptime
+        let clean3 = await lobbyEngine.leave(sendLeave: true)
+        let elapsed3 = ProcessInfo.processInfo.systemUptime - start3
+        XCTAssertTrue(clean3)
+        XCTAssertLessThan(elapsed3, 2.0)
+
+        let lobbyLeaveEvents = events.filter { $0["event"] as? String == "leave-unacknowledged" }
+        XCTAssertEqual(lobbyLeaveEvents.count, 1, "Lobby leave must still attempt the server leave request")
     }
 }

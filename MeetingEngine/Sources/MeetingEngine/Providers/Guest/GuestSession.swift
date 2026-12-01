@@ -106,6 +106,7 @@ struct GuestRecoveryPolicy {
 @MainActor
 protocol GuestSessionEngine: AnyObject {
     var sessionID: String? { get }
+    var discoveredServerURL: URL? { get }
     var onFailure: ((Error) -> Void)? { get set }
     var onForcedMute: ((Bool) -> Void)? { get set }
     var mediaPermissions: GuestMediaPermissions { get }
@@ -119,6 +120,7 @@ protocol GuestSessionEngine: AnyObject {
     func releaseStartupAudio() -> Bool
     func join(_ invitation: GuestInvitation, sessionID: String?) async throws
     func join(_ invitation: GuestInvitation, sessionID: String?, isRecovery: Bool) async throws
+    func join(_ invitation: GuestInvitation, sessionID: String?, isRecovery: Bool, cachedServerURL: URL?) async throws
     func publishPattern(codec: String, camera: Bool, audioMuted: Bool, videoMuted: Bool) async throws
     func mute(_ muted: Bool, video: Bool) async throws
     func setLocalMuteIntent(_ muted: Bool, video: Bool)
@@ -128,6 +130,7 @@ protocol GuestSessionEngine: AnyObject {
 }
 
 extension GuestSessionEngine {
+    var discoveredServerURL: URL? { nil }
     var mediaPermissions: GuestMediaPermissions { .init() }
     var onPermissionsChange: ((GuestMediaPermissions) -> Void)? { get { nil } set {} }
     var lobbyState: GuestLobbyState { .init() }
@@ -139,6 +142,9 @@ extension GuestSessionEngine {
     func releaseStartupAudio() -> Bool { true }
     func join(_ invitation: GuestInvitation, sessionID: String?, isRecovery: Bool) async throws {
         try await join(invitation, sessionID: sessionID)
+    }
+    func join(_ invitation: GuestInvitation, sessionID: String?, isRecovery: Bool, cachedServerURL: URL?) async throws {
+        try await join(invitation, sessionID: sessionID, isRecovery: isRecovery)
     }
 }
 
@@ -157,6 +163,7 @@ public final class GuestSession {
     public private(set) var state: State = .idle { didSet { notifyStateChange() } }
     public private(set) var failure: Error? { didSet { notifyStateChange() } }
     public private(set) var sessionID: String?
+    private var discoveredServerURL: URL?
     public private(set) var recoveryAttempts = 0 { didSet { notifyStateChange() } }
     public private(set) var connectionCount: UInt64 = 0
     public private(set) var desiredIntent: GuestMediaIntent? { didSet { notifyStateChange() } }
@@ -254,7 +261,7 @@ public final class GuestSession {
         guard generation == expected else { throw CancellationError() }
         if Task.isCancelled { _ = await leave(); throw CancellationError() }
         guard drained else { state = .failed; failure = GuestSessionError.cleanupFailed; throw GuestSessionError.cleanupFailed }
-        shutdown = nil; failure = nil; pendingFailure = nil; domainFailures.removeAll(); sessionID = nil
+        shutdown = nil; failure = nil; pendingFailure = nil; domainFailures.removeAll(); sessionID = nil; discoveredServerURL = nil
         cleanupSucceeded = true; policy = GuestRecoveryPolicy(); recoveryAttempts = 0
         microphoneActivationRequested = false; microphonePreparationRequested = initialMicrophonePreparation
         attemptMicrophonePreparation = false; appliedMicrophoneActivation = false
@@ -423,7 +430,7 @@ public final class GuestSession {
         desiredIntent = intent
         policy = GuestRecoveryPolicy(); recoveryAttempts = 0
         // Exhaustion sends a server leave; a user retry must join afresh.
-        sessionID = nil; self.failure = nil; pendingFailure = nil
+        sessionID = nil; discoveredServerURL = nil; self.failure = nil; pendingFailure = nil
         let expected = generation
         startControl()
         let job = control
@@ -450,7 +457,7 @@ public final class GuestSession {
         onEngineChange?(nil)
 #endif
         current?.suppressOutgoingMedia()
-        invitation = nil; desiredIntent = nil; pendingFailure = nil
+        invitation = nil; desiredIntent = nil; pendingFailure = nil; discoveredServerURL = nil
         lobbyTitle = nil; lobbyModeratorPresent = nil
         current?.onFailure = nil; current?.onForcedMute = nil; current?.onPermissionsChange = nil; current?.onLobbyChange = nil
         let job = control, previous = shutdown
@@ -516,10 +523,12 @@ public final class GuestSession {
                     next.onLobbyChange = { [weak self] lobby in
                         self?.lobbyChanged(lobby, generation: expected, attempt: attempt)
                     }
-                    try await next.join(invitation, sessionID: sessionID, isRecovery: recoveryAttempts > 0)
+                    try await next.join(invitation, sessionID: sessionID, isRecovery: recoveryAttempts > 0,
+                                        cachedServerURL: recoveryAttempts > 0 ? discoveredServerURL : nil)
                     relayTrialAwaitingJoin = false
                     try check(expected, attempt: attempt)
                     sessionID = next.sessionID ?? sessionID
+                    discoveredServerURL = next.discoveredServerURL ?? discoveredServerURL
                     // Speculative activation runs once per joined attempt while playout is still closed,
                     // avoiding lobby/failed-join mic activation and multi-second peerless Bluetooth HFP churn.
                     attemptMicrophonePreparation = microphonePreparationRequested
@@ -629,6 +638,9 @@ public final class GuestSession {
                     recoveryAttempts = policy.retries; state = .recovering
                 }
                 let stopped = await retireCurrent(sendLeave: delay == nil)
+                if cause is GuestBootstrapError || policy.retries > 1 {
+                    discoveredServerURL = nil
+                }
                 guard generation == expected, !Task.isCancelled else { resolveControlWaiters(); return }
                 guard stopped else { finish(GuestSessionError.cleanupFailed); return }
                 guard let delay else { finish(cause); return }
@@ -703,6 +715,7 @@ public final class GuestSession {
         guard let retired = current else { return cleanupSucceeded }
         retired.suppressOutgoingMedia()
         sessionID = retired.sessionID ?? sessionID
+        discoveredServerURL = retired.discoveredServerURL ?? discoveredServerURL
         current = nil; attemptID = nil; connectedAttemptID = nil; appliedIntent = nil
         attemptMicrophonePreparation = false; appliedMicrophoneActivation = false; appliedPlayoutEnabled = nil
         lobbyTitle = nil; lobbyModeratorPresent = nil

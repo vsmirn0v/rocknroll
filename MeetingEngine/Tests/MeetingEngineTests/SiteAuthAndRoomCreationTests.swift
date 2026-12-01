@@ -1207,4 +1207,118 @@ final class SiteAuthAndRoomCreationTests: XCTestCase {
             "https://jazz.corp.ru"
         ])
     }
+
+    @MainActor
+    func testValidCredentialsCancellationUnblocksCallerWithoutCancellingSharedRefresh() async throws {
+        final class GatedTokenURLProtocol: URLProtocol {
+            private static let lock = NSLock()
+            private static var pending: [(protocolInstance: GatedTokenURLProtocol, request: URLRequest)] = []
+            private static var startedCount = 0
+
+            static var requestCount: Int {
+                lock.lock(); defer { lock.unlock() }
+                return startedCount
+            }
+
+            static func reset() {
+                lock.lock()
+                pending.removeAll()
+                startedCount = 0
+                lock.unlock()
+            }
+
+            static func completeAll(status: Int = 200, body: Data) {
+                lock.lock()
+                let items = pending
+                pending.removeAll()
+                lock.unlock()
+                for item in items {
+                    let response = HTTPURLResponse(
+                        url: item.request.url!,
+                        statusCode: status,
+                        httpVersion: "HTTP/1.1",
+                        headerFields: ["Content-Type": "application/json"]
+                    )!
+                    item.protocolInstance.client?.urlProtocol(item.protocolInstance, didReceive: response, cacheStoragePolicy: .notAllowed)
+                    item.protocolInstance.client?.urlProtocol(item.protocolInstance, didLoad: body)
+                    item.protocolInstance.client?.urlProtocolDidFinishLoading(item.protocolInstance)
+                }
+            }
+
+            override class func canInit(with request: URLRequest) -> Bool { true }
+            override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+            override func startLoading() {
+                Self.lock.lock()
+                Self.startedCount += 1
+                Self.pending.append((self, request))
+                Self.lock.unlock()
+            }
+            override func stopLoading() {}
+        }
+
+        let (store, prefs, suite) = makeIsolatedStore()
+        defer {
+            GatedTokenURLProtocol.reset()
+            prefs.removePersistentDomain(forName: suite)
+        }
+
+        let origin = URL(string: "https://tc.example.test")!
+        let oldJWT = makeJWT(exp: Date().addingTimeInterval(-60).timeIntervalSince1970, name: "Ada")
+        let freshJWT = makeJWT(exp: Date().addingTimeInterval(3600).timeIntervalSince1970, name: "Ada")
+        store.upsertAccount(
+            SiteAccountRecord(
+                originKey: origin.absoluteString,
+                engine: .trueconf,
+                authMethod: .credentials,
+                username: "ada",
+                tokenEndpoint: "https://tc.example.test/oauth2/v1/token",
+                tokenExpiresAt: Date().addingTimeInterval(-60)
+            ),
+            secret: SiteSecretPayload(
+                accessToken: oldJWT,
+                refreshToken: "ref-1",
+                oauthClientID: "cid",
+                oauthClientSecret: "csec"
+            )
+        )
+
+        GatedTokenURLProtocol.reset()
+        let gatedSessionConfig = URLSessionConfiguration.ephemeral
+        gatedSessionConfig.protocolClasses = [GatedTokenURLProtocol.self]
+        let gatedSession = URLSession(configuration: gatedSessionConfig)
+        defer { gatedSession.invalidateAndCancel() }
+
+        let coordinator = SiteAuthCoordinator(store: store, makeSession: { _ in gatedSession })
+
+        let task1 = Task { @MainActor in
+            await coordinator.validCredentials(for: origin, engine: .trueconf, forceRefresh: true)
+        }
+        let waitDeadline = ProcessInfo.processInfo.systemUptime + 2.0
+        while GatedTokenURLProtocol.requestCount == 0 && ProcessInfo.processInfo.systemUptime < waitDeadline {
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        XCTAssertEqual(GatedTokenURLProtocol.requestCount, 1)
+
+        let task2 = Task { @MainActor in
+            await coordinator.validCredentials(for: origin, engine: .trueconf, forceRefresh: true)
+        }
+        try await Task.sleep(nanoseconds: 20_000_000)
+
+        let cancelStart = ProcessInfo.processInfo.systemUptime
+        task1.cancel()
+        let result1 = await task1.value
+        let cancelElapsed = ProcessInfo.processInfo.systemUptime - cancelStart
+        XCTAssertNil(result1)
+        XCTAssertLessThan(cancelElapsed, 0.5)
+
+        let body = try JSONSerialization.data(withJSONObject: [
+            "access_token": freshJWT,
+            "refresh_token": "ref-2",
+            "expires_in": 3600
+        ])
+        GatedTokenURLProtocol.completeAll(body: body)
+        let result2 = await task2.value
+        XCTAssertEqual(result2?.accessToken, freshJWT)
+        XCTAssertEqual(GatedTokenURLProtocol.requestCount, 1)
+    }
 }
