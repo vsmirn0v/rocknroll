@@ -163,6 +163,7 @@ import UserNotifications
     private var meetingSubscriptions: [UUID: AnyCancellable] = [:]
     private var renderedMeetingStates: [UUID: String] = [:]
     private var renderedMenuState: String?
+    private var menuRefreshScheduled = false
     private var renderedSpeechState: String?
     private var lastPublishedHandoffKey: String?
     private var continuationSessions: [UUID: UUID] = [:]
@@ -238,7 +239,6 @@ import UserNotifications
             self.obsidian.load()
             await self.attention.store.seedTaskProfileWithMeetingName(self.library.displayName)
         }
-        library.objectWillChange.sink { [weak self] in self?.objectWillChange.send() }.store(in: &subscriptions)
         library.onOpenMeeting = { [weak self] url, engine, title, event in self?.join(url, engine: engine, title: title, eventID: event) }
         library.onScheduledMeeting = { [weak self] request in
             guard let self, let url = request.meeting.invitation else { request.finish(); return }
@@ -389,7 +389,6 @@ import UserNotifications
         // The publisher emits in willSet, so the controller must use the emitted value.
         self.attention.talk.installHotKey(enabled: self.attention.store.pushToTalk)
         self.attention.talk.observePushToTalk()
-        self.attention.objectWillChange.sink { [weak self] in self?.objectWillChange.send() }.store(in: &subscriptions)
         self.attention.$outcomeStatus.combineLatest(self.attention.$isRecoveringOutcomes)
             .map { $0.isEmpty && !$1 }.removeDuplicates().dropFirst().sink { [weak self] _ in
                 // Published emits before the status changes. Recheck admission on the
@@ -2035,18 +2034,46 @@ import UserNotifications
         guard !menuSubscriptionInstalled else { return }
         menuSubscriptionInstalled = true
         library.objectWillChange.sink { [weak self] in
-            Task { @MainActor in self?.refreshMenu() }
+            self?.scheduleMenuRefresh()
         }.store(in: &subscriptions)
         SiteAccountStore.shared.objectWillChange.sink { [weak self] _ in
-            Task { @MainActor in self?.refreshMenu() }
+            self?.scheduleMenuRefresh()
         }.store(in: &subscriptions)
+    }
+    private func scheduleMenuRefresh() {
+        guard !menuRefreshScheduled else { return }
+        menuRefreshScheduled = true
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            self.menuRefreshScheduled = false
+            self.refreshMenu()
+        }
     }
     private func refreshMenu() {
         let shownMeetings = visibleMeetings
         guard library.calendar.keepInMenuBar || !shownMeetings.isEmpty || preparing else {
             if let statusItem { NSStatusBar.system.removeStatusItem(statusItem) }
-            statusItem = nil; statusIconLive = nil; return
+            statusItem = nil; statusIconLive = nil; renderedMenuState = nil; return
         }
+        let suggested = shownMeetings.isEmpty ? library.calendar.suggestedMenuMeeting : nil
+        let paused = suggested != nil && library.calendar.automaticJoinPausedUntil.map { $0 > Date() } == true
+        let instantOriginKey = preferredInstantOrigin?.absoluteString ?? ""
+        let meetingSummary = shownMeetings.map {
+            "\($0.sessionID.uuidString)|\($0.title)|\(Self.statusText($0))|\($0.snapshot.microphoneOn)|\($0.snapshot.playoutOn)"
+        }.joined(separator: ";")
+        let menuState = [
+            meetingSummary,
+            talkID?.uuidString ?? "",
+            String(isCreatingInstantRoom),
+            instantOriginKey,
+            suggested?.id ?? "",
+            suggested?.title ?? "",
+            String(paused)
+        ].joined(separator: "#")
+        if statusItem != nil, renderedMenuState == menuState {
+            return
+        }
+        renderedMenuState = menuState
         if statusItem == nil {
             statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         }
@@ -2078,11 +2105,11 @@ import UserNotifications
             item(L("Show meeting"), #selector(openMeeting))
             item(sole.snapshot.microphoneOn ? L("Mute") : L("Unmute"), #selector(toggleMic))
             item(L("Leave"), #selector(leaveFromMenu))
-        } else if let next = library.calendar.suggestedMenuMeeting {
+        } else if let next = suggested {
             menu.addItem(withTitle: next.title, action: nil, keyEquivalent: "")
             item(L("Join meeting"), #selector(joinSuggested))
             item(L("Skip automatic join for this meeting"), #selector(skipSuggested))
-            if library.calendar.automaticJoinPausedUntil.map({ $0 > Date() }) == true {
+            if paused {
                 item(L("Resume automatic joining"), #selector(resumeSchedule))
             } else { item(L("Pause automatic joining today"), #selector(pauseSchedule)) }
         }

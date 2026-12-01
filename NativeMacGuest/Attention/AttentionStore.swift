@@ -128,7 +128,8 @@ struct AttentionKeychain: Sendable {
         var values: [CacheKey: String?] = [:]
     }
 
-    var service = "dev.vsmirn0v.conferenceguest.attention"
+    static let defaultService = "dev.vsmirn0v.conferenceguest.attention"
+    var service = defaultService
     /// Before beta 71 a single key served every provider.
     var account = "judge-api-key"
     func kind(_ kind: AttentionProvider.Kind) -> Self { var copy = self; copy.account = "judge-api-key." + kind.rawValue; return copy }
@@ -520,6 +521,9 @@ struct AttentionDecisionRecord: Codable, Equatable, Sendable {
     private var loadingMoments = false
     private var momentBuffer: [AttentionDecisionRecord] = []
     private var momentLoadTask: Task<Void, Never>?
+    private var keychainLoadTask: Task<Void, Never>?
+    private var mutatedKeyedKinds: Set<AttentionProvider.Kind> = []
+    private var mutatedRealtimeProviders: Set<RealtimeProviderKind> = []
     /// Eager meeting-library preparation (open + legacy migration). Held so teardown
     /// can cancel it: without this, the pending task's strong capture keeps the store
     /// alive past a fixture's teardown block, and the library connection outlives the
@@ -541,7 +545,12 @@ struct AttentionDecisionRecord: Codable, Equatable, Sendable {
     /// Every journal append, from the main thread and from seen-marks, runs here in order.
     private let journalQueue = DispatchQueue(label: "attention.journal.append")
 
-    init(root: URL? = nil, defaults: UserDefaults = .standard, keychain: AttentionKeychain = .init()) {
+    init(
+        root: URL? = nil,
+        defaults: UserDefaults = .standard,
+        keychain: AttentionKeychain = .init(),
+        preloadKeychainSynchronously: Bool? = nil
+    ) {
         let root = root ?? (FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first ??
             FileManager.default.temporaryDirectory).appendingPathComponent("Attention", isDirectory: true)
         self.root = root; assistant = AssistantDataStore(root: root)
@@ -595,15 +604,36 @@ struct AttentionDecisionRecord: Codable, Equatable, Sendable {
         provider = defaults.data(forKey: Self.providerKey).flatMap { try? JSONDecoder().decode(AttentionProvider.self, from: $0) }
             ?? AttentionProvider.defaults[.openAI]!
         profile = AttentionProfile()
-        // The single pre-beta-71 key belonged to the judge's provider at the time.
-        if let legacy = keychain.read(), !legacy.trimmed.isEmpty {
-            if keychain.kind(provider.kind).read() == nil { keychain.kind(provider.kind).write(legacy) }
-            keychain.delete()
+        let syncKeychain = preloadKeychainSynchronously ?? (keychain.service != AttentionKeychain.defaultService)
+        let defaultKind = provider.kind
+        if syncKeychain {
+            let loaded = Self.loadKeychainState(keychain: keychain, defaultProviderKind: defaultKind)
+            keyedKinds = loaded.kinds
+            keyedRealtimeProviders = loaded.realtimeKinds
+        } else {
+            keychainLoadTask = Task { @MainActor [weak self] in
+                let loaded = await Task.detached(priority: .userInitiated) {
+                    Self.loadKeychainState(keychain: keychain, defaultProviderKind: defaultKind)
+                }.value
+                guard !Task.isCancelled, let self else { return }
+                var nextKinds = loaded.kinds
+                for kind in self.mutatedKeyedKinds {
+                    if self.keyedKinds.contains(kind) { nextKinds.insert(kind) }
+                    else { nextKinds.remove(kind) }
+                }
+                if self.keyedKinds != nextKinds {
+                    self.keyedKinds = nextKinds
+                }
+                var nextRealtime = loaded.realtimeKinds
+                for kind in self.mutatedRealtimeProviders {
+                    if self.keyedRealtimeProviders.contains(kind) { nextRealtime.insert(kind) }
+                    else { nextRealtime.remove(kind) }
+                }
+                if self.keyedRealtimeProviders != nextRealtime {
+                    self.keyedRealtimeProviders = nextRealtime
+                }
+            }
         }
-        keyedKinds = Set(AttentionProvider.Kind.allCases.filter { keychain.kind($0).read()?.trimmed.isEmpty == false })
-        keyedRealtimeProviders = Set(RealtimeProviderKind.allCases.filter {
-            $0 != .disabled && realtimeKeychain($0).read()?.trimmed.isEmpty == false
-        })
         load()
         momentLoadTask = Task { @MainActor [weak self] in await self?.loadMoments() }
         installMeetingLibrary()
@@ -740,6 +770,7 @@ struct AttentionDecisionRecord: Codable, Equatable, Sendable {
         // capture into a strong one after the store's owner has released it.
         libraryTask?.cancel()
         momentLoadTask?.cancel()
+        keychainLoadTask?.cancel()
         for task in persistTasks.values { task.cancel() }
     }
 
@@ -853,13 +884,41 @@ struct AttentionDecisionRecord: Codable, Equatable, Sendable {
     @discardableResult func setAPIKey(_ value: String, for provider: AttentionProvider) -> Bool {
         let clean = value.trimmed, account = keychain.kind(provider.kind)
         let saved = clean.isEmpty ? account.delete() : account.write(clean)
+        mutatedKeyedKinds.insert(provider.kind)
         if apiKey(for: provider) != nil { keyedKinds.insert(provider.kind) } else { keyedKinds.remove(provider.kind) }
         return saved
     }
-    func realtimeKeychain(_ kind: RealtimeProviderKind) -> AttentionKeychain {
+    nonisolated private static func realtimeKeychain(from keychain: AttentionKeychain, kind: RealtimeProviderKind) -> AttentionKeychain {
         var copy = keychain
         copy.account = "realtime-api-key." + kind.rawValue
         return copy
+    }
+    nonisolated private static func loadKeychainState(
+        keychain: AttentionKeychain,
+        defaultProviderKind: AttentionProvider.Kind
+    ) -> (kinds: Set<AttentionProvider.Kind>, realtimeKinds: Set<RealtimeProviderKind>) {
+        // The single pre-beta-71 key belonged to the judge's provider at the time.
+        if let legacy = keychain.read(), !legacy.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            if keychain.kind(defaultProviderKind).read() == nil {
+                keychain.kind(defaultProviderKind).write(legacy)
+            }
+            keychain.delete()
+        }
+        let kinds = Set(AttentionProvider.Kind.allCases.filter {
+            keychain.kind($0).read()?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
+        })
+        let realtimeKinds = Set(RealtimeProviderKind.allCases.filter {
+            $0 != .disabled &&
+                realtimeKeychain(from: keychain, kind: $0)
+                    .read()?
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                    .isEmpty == false
+        })
+        return (kinds, realtimeKinds)
+    }
+    func waitForKeychainLoad() async { await keychainLoadTask?.value }
+    func realtimeKeychain(_ kind: RealtimeProviderKind) -> AttentionKeychain {
+        Self.realtimeKeychain(from: keychain, kind: kind)
     }
     func realtimeAPIKey(for kind: RealtimeProviderKind? = nil) -> String? {
         let target = kind ?? realtimeProvider
@@ -878,6 +937,7 @@ struct AttentionDecisionRecord: Codable, Equatable, Sendable {
         guard target != .disabled else { return false }
         let clean = value.trimmed, account = realtimeKeychain(target)
         let saved = clean.isEmpty ? account.delete() : account.write(clean)
+        mutatedRealtimeProviders.insert(target)
         if realtimeKeychain(target).read()?.trimmed.isEmpty == false {
             keyedRealtimeProviders.insert(target)
         } else {

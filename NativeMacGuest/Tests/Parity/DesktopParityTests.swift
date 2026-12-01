@@ -2437,4 +2437,31 @@ private final class DesktopActivitySpy: NSUserActivity {
         XCTAssertEqual(workspace.selectedMeeting?.invitation, replacement)
         _ = await workspace.leave()
     }
+
+    func testWorkspaceDoesNotForwardBlanketAttentionOrLibraryChanges() {
+        let suite = "workspace-isolation-\(UUID().uuidString)"
+        let preferences = UserDefaults(suiteName: suite)!
+        addTeardownBlock { preferences.removePersistentDomain(forName: suite) }
+        let history = RoomHistoryStore(storage: DesktopMemoryStorage())
+        let library = NativeDesktopLibrary(preferences: preferences, history: history, syncStorage: DesktopMemoryStorage())
+        let attention = desktopTestAttention()
+        let workspace = NativeDesktopWorkspace(
+            library: library,
+            detect: { _ in .verified(.guest(endpoint: self.url)) },
+            makeMeeting: { destination, name, title, quiet in
+                try! self.model(DesktopTestEngine())
+            },
+            attention: attention
+        )
+
+        var workspaceEmissions = 0
+        let cancellable = workspace.objectWillChange.sink {
+            workspaceEmissions += 1
+        }
+        defer { cancellable.cancel() }
+
+        attention.objectWillChange.send()
+        library.calendar.objectWillChange.send()
+        XCTAssertEqual(workspaceEmissions, 0, "Workspace must not blindly forward attention or library invalidations")
+    }
 }

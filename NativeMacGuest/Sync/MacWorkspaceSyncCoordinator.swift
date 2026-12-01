@@ -43,6 +43,14 @@ final class MacWorkspaceSyncCoordinator: ObservableObject {
     private let scheduleTransport: AnyCloudZoneTransport<MeetingScheduleSyncRecord>
     let archiveStore: TranscriptArchiveStore
 
+    private let replicaURL: URL
+    private let cursorsURL: URL
+    private let transcriptSidecarURL: URL
+    private let replicaDiskState: OSAllocatedUnfairLock<ReplicaDiskState>
+    private var replicaLoaded = false
+    private var replicaDiskLoadCompleted = false
+    private var replicaLoadTask: Task<Void, Never>?
+    private var needsPersistAfterReplicaLoad = false
     private let replicaWriter: MacWorkspaceReplicaWriter<ReplicaWriteSnapshot>
     private var replica: ReplicaState {
         didSet { replicaRevision &+= 1 }
@@ -313,66 +321,19 @@ final class MacWorkspaceSyncCoordinator: ObservableObject {
         let replicaURL = storageRoot.appendingPathComponent("workspace-sync-replica.json")
         let cursorsURL = storageRoot.appendingPathComponent("workspace-sync-cursors.json")
         let transcriptSidecarURL = storageRoot.appendingPathComponent("workspace-sync-transcripts")
-        let stored = (try? Data(contentsOf: replicaURL)).flatMap { try? JSONDecoder().decode(ReplicaState.self, from: $0) }
-        let cursorSidecar = WorkspaceSyncCursorSidecar.loadWithDigest(from: cursorsURL)
-        let sidecar = WorkspaceTranscriptChunkSidecar.loadChunksWithDigests(from: transcriptSidecarURL)
-        var initialState = stored ?? ReplicaState(
+        self.replicaURL = replicaURL
+        self.cursorsURL = cursorsURL
+        self.transcriptSidecarURL = transcriptSidecarURL
+        self.replica = ReplicaState(
             workspaceDoc: MeetingWorkspaceSyncDocument(device: syncPreferences.deviceID),
             scheduleDoc: CalendarScheduleSyncDocument(device: syncPreferences.deviceID)
         )
-        let hasInlineCursors = stored.map {
-            $0.libraryToken != nil ||
-                $0.transcriptToken != nil ||
-                $0.scheduleToken != nil ||
-                !$0.zoneGenerations.isEmpty ||
-                !$0.acknowledgedLibraryDigests.isEmpty ||
-                !$0.acknowledgedTranscriptDigests.isEmpty ||
-                !$0.acknowledgedScheduleDigests.isEmpty ||
-                !$0.workspaceDoc.cloudTranscriptIndex.isEmpty
-        } ?? false
-        if let cs = cursorSidecar.state {
-            if stored?.migratedFromLegacyFormat == true {
-                for (k, v) in cs.acknowledgedLibraryDigests where initialState.acknowledgedLibraryDigests[k] == nil {
-                    initialState.acknowledgedLibraryDigests[k] = v
-                }
-                for (k, v) in cs.acknowledgedTranscriptDigests where initialState.acknowledgedTranscriptDigests[k] == nil {
-                    initialState.acknowledgedTranscriptDigests[k] = v
-                }
-                for (k, v) in cs.acknowledgedScheduleDigests where initialState.acknowledgedScheduleDigests[k] == nil {
-                    initialState.acknowledgedScheduleDigests[k] = v
-                }
-                if initialState.libraryToken == nil { initialState.libraryToken = cs.libraryToken }
-                if initialState.transcriptToken == nil { initialState.transcriptToken = cs.transcriptToken }
-                if initialState.scheduleToken == nil { initialState.scheduleToken = cs.scheduleToken }
-                for (k, v) in cs.zoneGenerations where initialState.zoneGenerations[k] == nil {
-                    initialState.zoneGenerations[k] = v
-                }
-            } else {
-                initialState.libraryToken = cs.libraryToken ?? initialState.libraryToken
-                initialState.transcriptToken = cs.transcriptToken ?? initialState.transcriptToken
-                initialState.scheduleToken = cs.scheduleToken ?? initialState.scheduleToken
-                if !cs.zoneGenerations.isEmpty { initialState.zoneGenerations = cs.zoneGenerations }
-                if !cs.acknowledgedLibraryDigests.isEmpty { initialState.acknowledgedLibraryDigests = cs.acknowledgedLibraryDigests }
-                if !cs.acknowledgedTranscriptDigests.isEmpty { initialState.acknowledgedTranscriptDigests = cs.acknowledgedTranscriptDigests }
-                if !cs.acknowledgedScheduleDigests.isEmpty { initialState.acknowledgedScheduleDigests = cs.acknowledgedScheduleDigests }
-            }
-            initialState.workspaceDoc.restoreCloudTranscriptIndex(cs.cloudTranscriptIndex)
-        }
-        let initialMetaDigest: String?
-        if let stored, !stored.migratedFromLegacyFormat, stored.workspaceDoc.transcriptChunks.isEmpty, !hasInlineCursors {
-            initialMetaDigest = SyncRecordDigest.sha256(stored)
-        } else {
-            initialMetaDigest = nil
-        }
-        if !sidecar.chunks.isEmpty {
-            initialState.workspaceDoc.restoreTranscriptChunks(sidecar.chunks)
-        }
-        self.replica = initialState
         let diskState = OSAllocatedUnfairLock(initialState: ReplicaDiskState(
-            metaDigest: initialMetaDigest,
-            cursorsDigest: cursorSidecar.digest,
-            chunkDigests: sidecar.digests
+            metaDigest: nil,
+            cursorsDigest: nil,
+            chunkDigests: [:]
         ))
+        self.replicaDiskState = diskState
         self.replicaWriter = MacWorkspaceReplicaWriter(persisted: nil, debounce: .seconds(2)) { snapshot in
             let cursors = WorkspaceSyncCursorState(
                 libraryToken: snapshot.state.libraryToken,
@@ -437,21 +398,25 @@ final class MacWorkspaceSyncCoordinator: ObservableObject {
         monitor.start(queue: DispatchQueue(label: "dev.vsmirn0v.mac.workspace.reachability"))
         pathMonitor = monitor
         installObservers()
-        if !syncPreferences.enabled || !syncPreferences.shareCalendar {
-            calendar?.applyRemoteSchedule([], deletedOccurrences: [], localDeviceID: deviceID)
-        } else {
-            if lastLocalSchedule != nil {
-                let beforeDoc = replica.scheduleDoc
-                updateScheduleFromLocalCalendar()
-                if replica.scheduleDoc != beforeDoc {
-                    persistReplica()
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            await self.loadReplicaFromDiskIfNeeded()
+            if !self.syncPreferences.enabled || !self.syncPreferences.shareCalendar {
+                self.calendar?.applyRemoteSchedule([], deletedOccurrences: [], localDeviceID: self.deviceID)
+            } else {
+                if self.lastLocalSchedule != nil {
+                    let beforeDoc = self.replica.scheduleDoc
+                    self.updateScheduleFromLocalCalendar()
+                    if self.replica.scheduleDoc != beforeDoc {
+                        self.persistReplica()
+                    }
+                }
+                if !self.replica.scheduleDoc.occurrences.isEmpty {
+                    self.applyProjectedScheduleToCalendar()
                 }
             }
-            if !replica.scheduleDoc.occurrences.isEmpty {
-                applyProjectedScheduleToCalendar()
-            }
+            self.scheduleSync(delayMilliseconds: 2_000)
         }
-        scheduleSync(delayMilliseconds: 300)
     }
 
     /// Local edits are batched, while cloud-only requests respect the retry deadline.
@@ -807,6 +772,7 @@ final class MacWorkspaceSyncCoordinator: ObservableObject {
     /// Pulls any transcript/chat chunks recorded on iPhone into the local journal so Mac outcome
     /// generation incorporates every participant across devices.
     func pullAndMergeTranscripts(for sessionID: UUID, timeoutSeconds: TimeInterval = 15) async {
+        await loadReplicaFromDiskIfNeeded()
         guard syncPreferences.enabled, syncPreferences.syncWorkspace, syncPreferences.transcriptRetention != .off else { return }
         let effectiveBackoff = max(cloudBackoffUntil, backoffGate.backoffUntil(now: now()) ?? .distantPast)
         guard now() >= effectiveBackoff else { return }
@@ -844,6 +810,7 @@ final class MacWorkspaceSyncCoordinator: ObservableObject {
     }
 
     func clearCloudData() async throws {
+        await loadReplicaFromDiskIfNeeded()
         pendingSyncTask?.cancel()
         pendingSyncTask = nil
         pendingSyncAt = nil
@@ -959,18 +926,22 @@ final class MacWorkspaceSyncCoordinator: ObservableObject {
                    previous.suppressed == suppressed, previous.activeCalendarIDs == activeCalendarIDs { return }
                 self.lastLocalSchedule = (meetings, bindings, suppressed, activeCalendarIDs)
                 if self.syncPreferences.enabled && self.syncPreferences.shareCalendar {
-                    let beforeDoc = self.replica.scheduleDoc
-                    self.updateScheduleFromLocalCalendar()
-                    self.applyProjectedScheduleToCalendar()
-                    if self.replica.scheduleDoc != beforeDoc {
-                        self.persistReplica()
+                    if self.replicaDiskLoadCompleted {
+                        let beforeDoc = self.replica.scheduleDoc
+                        self.updateScheduleFromLocalCalendar()
+                        self.applyProjectedScheduleToCalendar()
+                        if self.replica.scheduleDoc != beforeDoc {
+                            self.persistReplica()
+                        }
                     }
                     self.scheduleSync(delayMilliseconds: 400, localChanges: false, zones: [.schedule])
                 }
             }
             calendar.onLocalOccurrenceStateChanged = { [weak self] occurrenceKey in
                 guard let self else { return }
-                self.updateSingleLocalOccurrenceState(occurrenceKey: occurrenceKey)
+                if self.replicaDiskLoadCompleted {
+                    self.updateSingleLocalOccurrenceState(occurrenceKey: occurrenceKey)
+                }
                 if self.syncPreferences.enabled && self.syncPreferences.shareCalendar {
                     self.scheduleSync(delayMilliseconds: 300, localChanges: false, zones: [.schedule])
                 }
@@ -986,6 +957,7 @@ final class MacWorkspaceSyncCoordinator: ObservableObject {
             isSyncing = false
             isManualSyncing = false
         }
+        await loadReplicaFromDiskIfNeeded()
 
         repeat {
             needsAnotherPass = false
@@ -2067,6 +2039,7 @@ final class MacWorkspaceSyncCoordinator: ObservableObject {
 
     @discardableResult
     func ingestLocalAssistantStateIntoDocument() async -> Bool {
+        await loadReplicaFromDiskIfNeeded()
         guard let assistantSyncInputProvider else { return false }
         let input = await assistantSyncInputProvider()
         var workspaceDoc = replica.workspaceDoc
@@ -2085,6 +2058,7 @@ final class MacWorkspaceSyncCoordinator: ObservableObject {
     }
 
     func applySyncedAssistantSettingsIfAvailable() async {
+        await loadReplicaFromDiskIfNeeded()
         guard let onAssistantSettingsSynced else { return }
         let assistantSettings = replica.workspaceDoc.contextSettings.filter {
             AssistantCloudSync.isAssistantScopeKey($0.key)
@@ -2473,11 +2447,196 @@ final class MacWorkspaceSyncCoordinator: ObservableObject {
         return SyncValue(value, version: replica.workspaceDoc.nextVersion())
     }
 
+    func loadReplicaFromDiskIfNeeded() async {
+        if replicaDiskLoadCompleted { return }
+        if let existing = replicaLoadTask {
+            await existing.value
+            return
+        }
+        replicaLoaded = true
+        let replicaURL = self.replicaURL
+        let cursorsURL = self.cursorsURL
+        let sidecarURL = self.transcriptSidecarURL
+        let task = Task { @MainActor [weak self] in
+            let result = await Task.detached(priority: .userInitiated) {
+                () -> (
+                    stored: ReplicaState?,
+                    cursorState: WorkspaceSyncCursorState?,
+                    cursorDigest: String?,
+                    sidecarChunks: [String: SyncedTranscriptChunk],
+                    sidecarDigests: [String: String],
+                    initialMetaDigest: String?
+                ) in
+                let stored = (try? Data(contentsOf: replicaURL)).flatMap {
+                    try? JSONDecoder().decode(ReplicaState.self, from: $0)
+                }
+                let cursors = WorkspaceSyncCursorSidecar.loadWithDigest(from: cursorsURL)
+                let sidecar = WorkspaceTranscriptChunkSidecar.loadChunksWithDigests(from: sidecarURL)
+                let hasInlineCursors = stored.map {
+                    $0.libraryToken != nil ||
+                        $0.transcriptToken != nil ||
+                        $0.scheduleToken != nil ||
+                        !$0.zoneGenerations.isEmpty ||
+                        !$0.acknowledgedLibraryDigests.isEmpty ||
+                        !$0.acknowledgedTranscriptDigests.isEmpty ||
+                        !$0.acknowledgedScheduleDigests.isEmpty ||
+                        !$0.workspaceDoc.cloudTranscriptIndex.isEmpty
+                } ?? false
+                let initialMetaDigest: String?
+                if let stored, !stored.migratedFromLegacyFormat, stored.workspaceDoc.transcriptChunks.isEmpty, !hasInlineCursors {
+                    initialMetaDigest = SyncRecordDigest.sha256(stored)
+                } else {
+                    initialMetaDigest = nil
+                }
+                return (stored, cursors.state, cursors.digest, sidecar.chunks, sidecar.digests, initialMetaDigest)
+            }.value
+            guard let self else { return }
+
+            self.replicaDiskState.withLock { state in
+                if state.metaDigest == nil { state.metaDigest = result.initialMetaDigest }
+                if state.cursorsDigest == nil { state.cursorsDigest = result.cursorDigest }
+                for (id, digest) in result.sidecarDigests where state.chunkDigests[id] == nil {
+                    state.chunkDigests[id] = digest
+                }
+            }
+
+            if let stored = result.stored {
+                if self.replica.workspaceDoc.sessions.isEmpty &&
+                    self.replica.workspaceDoc.notes.isEmpty &&
+                    self.replica.workspaceDoc.outcomes.isEmpty &&
+                    self.replica.workspaceDoc.tasks.isEmpty &&
+                    self.replica.workspaceDoc.taskLinks.isEmpty &&
+                    self.replica.workspaceDoc.taskProfiles.isEmpty &&
+                    self.replica.workspaceDoc.contextSettings.isEmpty &&
+                    self.replica.workspaceDoc.transcriptChunks.isEmpty {
+                    self.replica.workspaceDoc = stored.workspaceDoc
+                } else {
+                    _ = self.replica.workspaceDoc.mergeLibraryRecords(stored.workspaceDoc.allLibraryRecords)
+                    _ = self.replica.workspaceDoc.mergeTranscriptRecords(stored.workspaceDoc.transcriptChunks.values.map { .chunk($0) })
+                }
+                if self.replica.scheduleDoc.occurrences.isEmpty {
+                    self.replica.scheduleDoc = stored.scheduleDoc
+                } else {
+                    _ = self.replica.scheduleDoc.merge(stored.scheduleDoc.records)
+                }
+                if self.replica.libraryToken == nil { self.replica.libraryToken = stored.libraryToken }
+                if self.replica.transcriptToken == nil { self.replica.transcriptToken = stored.transcriptToken }
+                if self.replica.scheduleToken == nil { self.replica.scheduleToken = stored.scheduleToken }
+                for (k, v) in stored.zoneGenerations where self.replica.zoneGenerations[k] == nil {
+                    self.replica.zoneGenerations[k] = v
+                }
+                for (k, v) in stored.acknowledgedLibraryDigests where self.replica.acknowledgedLibraryDigests[k] == nil {
+                    self.replica.acknowledgedLibraryDigests[k] = v
+                }
+                for (k, v) in stored.acknowledgedTranscriptDigests where self.replica.acknowledgedTranscriptDigests[k] == nil {
+                    self.replica.acknowledgedTranscriptDigests[k] = v
+                }
+                for (k, v) in stored.acknowledgedScheduleDigests where self.replica.acknowledgedScheduleDigests[k] == nil {
+                    self.replica.acknowledgedScheduleDigests[k] = v
+                }
+                self.replica.knownLocalSessions.formUnion(stored.knownLocalSessions)
+                if let storedAttendance = stored.localAttendance {
+                    var merged = storedAttendance
+                    for (k, v) in self.replica.localAttendance ?? [:] { merged[k] = v }
+                    self.replica.localAttendance = merged
+                }
+                if let storedLinks = stored.calendarLinks {
+                    var merged = self.replica.calendarLinks ?? [:]
+                    for (k, v) in storedLinks {
+                        merged[k] = merged[k]?.merging(v) ?? v
+                    }
+                    self.replica.calendarLinks = merged
+                }
+                if let storedGroups = stored.historyGroups {
+                    var merged = self.replica.historyGroups ?? [:]
+                    for (k, v) in storedGroups {
+                        merged[k] = merged[k]?.merging(v) ?? v
+                    }
+                    self.replica.historyGroups = merged
+                }
+                if let storedPendingApply = stored.pendingHistoryApply {
+                    self.replica.pendingHistoryApply = (self.replica.pendingHistoryApply ?? []).union(storedPendingApply)
+                }
+                if let storedPendingSessions = stored.pendingCloudSessions {
+                    self.replica.pendingCloudSessions = (self.replica.pendingCloudSessions ?? []).union(storedPendingSessions)
+                }
+                if let storedPendingSettings = stored.pendingCloudSettings {
+                    self.replica.pendingCloudSettings = (self.replica.pendingCloudSettings ?? []).union(storedPendingSettings)
+                }
+                for (k, v) in stored.lastExportedNoteMarkdown where self.replica.lastExportedNoteMarkdown[k] == nil {
+                    self.replica.lastExportedNoteMarkdown[k] = v
+                }
+                for (k, v) in stored.lastExportedOutcomes where self.replica.lastExportedOutcomes[k] == nil {
+                    self.replica.lastExportedOutcomes[k] = v
+                }
+                for (k, v) in stored.lastExportedTaskIDs where self.replica.lastExportedTaskIDs[k] == nil {
+                    self.replica.lastExportedTaskIDs[k] = v
+                }
+                if self.replica.lastExportedProfile == nil {
+                    self.replica.lastExportedProfile = stored.lastExportedProfile
+                }
+                for (k, v) in stored.lastExportedSettingsRaw where self.replica.lastExportedSettingsRaw[k] == nil {
+                    self.replica.lastExportedSettingsRaw[k] = v
+                }
+                for (k, v) in stored.lastRemoteSettingsRaw where self.replica.lastRemoteSettingsRaw[k] == nil {
+                    self.replica.lastRemoteSettingsRaw[k] = v
+                }
+                if self.replica.lastExportedAssistantBaseline == nil {
+                    self.replica.lastExportedAssistantBaseline = stored.lastExportedAssistantBaseline
+                }
+                self.replica.migratedFromLegacyFormat = self.replica.migratedFromLegacyFormat || stored.migratedFromLegacyFormat
+            }
+            if let cs = result.cursorState {
+                if result.stored?.migratedFromLegacyFormat == true {
+                    for (k, v) in cs.acknowledgedLibraryDigests where self.replica.acknowledgedLibraryDigests[k] == nil {
+                        self.replica.acknowledgedLibraryDigests[k] = v
+                    }
+                    for (k, v) in cs.acknowledgedTranscriptDigests where self.replica.acknowledgedTranscriptDigests[k] == nil {
+                        self.replica.acknowledgedTranscriptDigests[k] = v
+                    }
+                    for (k, v) in cs.acknowledgedScheduleDigests where self.replica.acknowledgedScheduleDigests[k] == nil {
+                        self.replica.acknowledgedScheduleDigests[k] = v
+                    }
+                } else {
+                    for (k, v) in cs.acknowledgedLibraryDigests { self.replica.acknowledgedLibraryDigests[k] = v }
+                    for (k, v) in cs.acknowledgedTranscriptDigests { self.replica.acknowledgedTranscriptDigests[k] = v }
+                    for (k, v) in cs.acknowledgedScheduleDigests { self.replica.acknowledgedScheduleDigests[k] = v }
+                }
+                if let token = cs.libraryToken { self.replica.libraryToken = token }
+                if let token = cs.transcriptToken { self.replica.transcriptToken = token }
+                if let token = cs.scheduleToken { self.replica.scheduleToken = token }
+                for (k, v) in cs.zoneGenerations { self.replica.zoneGenerations[k] = v }
+                self.replica.workspaceDoc.restoreCloudTranscriptIndex(cs.cloudTranscriptIndex)
+            }
+            if !result.sidecarChunks.isEmpty {
+                self.replica.workspaceDoc.restoreTranscriptChunks(result.sidecarChunks)
+            }
+
+            self.replicaDiskLoadCompleted = true
+            if result.stored != nil || !result.sidecarChunks.isEmpty {
+                self.historyTopologyRevision &+= 1
+                self.objectWillChange.send()
+            }
+            if self.needsPersistAfterReplicaLoad {
+                self.needsPersistAfterReplicaLoad = false
+                self.persistReplica()
+            }
+        }
+        replicaLoadTask = task
+        await task.value
+        replicaLoadTask = nil
+    }
+
     private func persistReplica() {
+        guard replicaDiskLoadCompleted else {
+            needsPersistAfterReplicaLoad = true
+            return
+        }
         replicaWriter.schedule(ReplicaWriteSnapshot(revision: replicaRevision, state: replica))
     }
 
     func persistReplicaCheckpoint() async throws {
+        await loadReplicaFromDiskIfNeeded()
         try await replicaWriter.checkpoint(ReplicaWriteSnapshot(revision: replicaRevision, state: replica))
     }
 }

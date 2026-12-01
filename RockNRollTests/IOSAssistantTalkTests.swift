@@ -2607,4 +2607,39 @@ final class IOSAssistantTalkTests: XCTestCase {
         let events = mock.snapshot()
         XCTAssertEqual(events, ["start:begin:false", "start:end", "stop:true:false"])
     }
+
+    func testSkillsControllerAsyncInitialLoadPreservesConcurrentKeyWrite() async throws {
+        let suite = SuiteBox()
+        let service = "ios-skills-async-keychain-\(UUID().uuidString)"
+        let keychain = WorkspaceAPIKeychain(service: service)
+        addTeardownBlock {
+            for kind in RealtimeProviderKind.allCases where kind != .disabled {
+                _ = keychain.deleteRealtime(provider: kind)
+            }
+        }
+        _ = keychain.writeRealtime("yr-preexisting", provider: .yandexRealtime)
+
+        let tempRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("IOSAssistantSkillsAsyncTests-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempRoot, withIntermediateDirectories: true)
+        addTeardownBlock { try? FileManager.default.removeItem(at: tempRoot) }
+
+        let controller = IOSAssistantSkillsController(
+            workspace: nil,
+            preferences: suite.defaults,
+            keychain: keychain,
+            customRootURL: tempRoot,
+            preloadSynchronously: false
+        )
+
+        XCTAssertTrue(controller.keyedRealtimeProviders.isEmpty, "Async init must not block @MainActor reading keychain")
+        XCTAssertTrue(controller.setRealtimeAPIKey("oa-concurrent", for: .openAIRealtime))
+
+        await controller.waitForInitialLoad()
+
+        XCTAssertTrue(controller.keyedRealtimeProviders.contains(.yandexRealtime))
+        XCTAssertTrue(controller.keyedRealtimeProviders.contains(.openAIRealtime))
+        XCTAssertFalse(controller.skills.isEmpty)
+        controller.stopWatcher()
+    }
 }

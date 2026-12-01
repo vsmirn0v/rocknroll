@@ -432,6 +432,16 @@ private final class HistoryViewCache: ObservableObject {
     }
 }
 
+private struct HistorySyncNowButton: View {
+    @ObservedObject var preferences: RoomSyncCoordinator
+    @ObservedObject var workspaceSync: MacWorkspaceSyncCoordinator
+
+    var body: some View {
+        Button(L("Sync now")) { workspaceSync.requestManualSync() }
+            .disabled(!preferences.enabled || !preferences.syncWorkspace || workspaceSync.isManualSyncing)
+    }
+}
+
 struct MeetingHistoryView: View {
     @ObservedObject var attention: AttentionCoordinator
     @ObservedObject private var data: AssistantDataStore
@@ -983,8 +993,10 @@ struct MeetingHistoryView: View {
                         Text(L("No saved transcript or assistant reply text is available for this meeting."))
                             .multilineTextAlignment(.center).foregroundStyle(.secondary)
                         if let workspace {
-                            Button(L("Sync now")) { workspace.workspaceSync.requestManualSync() }
-                                .disabled(!workspace.library.sync.enabled || !workspace.library.sync.syncWorkspace || workspace.workspaceSync.isManualSyncing)
+                            HistorySyncNowButton(
+                                preferences: workspace.library.sync,
+                                workspaceSync: workspace.workspaceSync
+                            )
                             Button(L("Settings")) { workspace.settingsTab = 0; workspace.show(section: .settings) }
                         }
                     }.padding().frame(maxWidth: .infinity, maxHeight: .infinity)

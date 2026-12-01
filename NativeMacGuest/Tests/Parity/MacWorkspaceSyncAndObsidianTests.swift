@@ -1291,4 +1291,26 @@ final class MacWorkspaceSyncAndObsidianTests: XCTestCase {
         XCTAssertLessThan(started.duration(to: .now), .seconds(2), "Stalled CloudKit fetch must time out promptly")
         XCTAssertNotNil(f.sync.syncError)
     }
+
+    func testAsyncReplicaLoadRestoresStateBeforeCheckpointing() async throws {
+        var f = try await makeFixture()
+        let parentID = UUID()
+        let childID = UUID()
+        let parent = MeetingSessionRecord(id: parentID, title: "Parent Meeting", startedAt: Date() - 600, endedAt: Date() - 300, state: .ended)
+        let child = MeetingSessionRecord(id: childID, title: "Child Meeting", startedAt: Date() - 200, endedAt: Date() - 100, state: .ended)
+        try await f.library.store.upsertSession(parent)
+        try await f.library.store.upsertSession(child)
+        await f.library.refresh()
+        await f.sync.synchronizeNow()
+        f.sync.setHistoryGroup(sessionID: childID, parent: parentID)
+        try await f.sync.persistReplicaCheckpoint()
+
+        coordinators.removeAll()
+        f.sync = f.reopenSync()
+        coordinators.append(f.sync)
+
+        // Checkpointing right after init must await the async replica load rather than overwriting persisted state.
+        try await f.sync.persistReplicaCheckpoint()
+        XCTAssertEqual(f.sync.historySessionID(childID), parentID)
+    }
 }

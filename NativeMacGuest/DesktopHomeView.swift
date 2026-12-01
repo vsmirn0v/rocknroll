@@ -35,10 +35,164 @@ enum NativeDesktopSettingsSearch {
     }
 }
 
+private struct AttentionSheetsHost: View {
+    @ObservedObject var attention: AttentionCoordinator
+
+    var body: some View {
+        Color.clear
+            .allowsHitTesting(false)
+            .sheet(item: Binding(get: { attention.inspecting }, set: { attention.inspecting = $0 })) { card in
+                AttentionInspector(attention: attention, card: card)
+            }
+            .sheet(item: Binding(get: { attention.editingPreset }, set: { attention.editingPreset = $0 })) { target in
+                MeetingPresetEditor(store: attention.store, target: target)
+            }
+    }
+}
+
+private struct NativeDesktopRoomMenuContent: View {
+    let room: RecentRoom
+    let library: NativeDesktopLibrary
+    let attention: AttentionCoordinator
+    let onRename: (RecentRoom) -> Void
+
+    var body: some View {
+        Button(L("Join")) { library.open(room) }
+        Button(L("Rename")) { onRename(room) }
+        Button(L("Copy invitation")) {
+            NSPasteboard.general.clearContents()
+            NSPasteboard.general.setString(room.joinURL.absoluteString, forType: .string)
+        }
+        Button(room.isStarred ? L("Remove favorite") : L("Add favorite")) { library.toggleFavorite(room) }
+        Button(L("Attention instructions…")) {
+            attention.editingPreset = .init(invitation: room.invitationURL, latest: room.latestInvitationURL, title: room.displayTitle)
+        }
+        Divider()
+        Button(L("Remove"), role: .destructive) { library.delete(room) }
+    }
+}
+
+/// Isolated sidebar view so calendar/sync/attention updates do not rebuild List(selection:) mid-click.
+private struct NativeDesktopSidebarView: View {
+    @ObservedObject var workspace: NativeDesktopWorkspace
+    @ObservedObject var history: RoomHistoryStore
+    let library: NativeDesktopLibrary
+    let onRenameFavorite: (RecentRoom) -> Void
+
+    private var favorites: [RecentRoom] { history.rooms.filter(\.isStarred) }
+
+    private func favoriteSidebarRow(_ room: RecentRoom) -> some View {
+        Button { library.open(room) } label: {
+            Label(room.displayTitle, systemImage: "star.fill")
+                .lineLimit(1)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .contextMenu {
+            NativeDesktopRoomMenuContent(
+                room: room,
+                library: library,
+                attention: workspace.attention,
+                onRename: onRenameFavorite
+            )
+        }
+    }
+
+    private func sectionRow(_ item: NativeDesktopWorkspace.Section) -> some View {
+        HStack {
+            if item == .workspace {
+                Label(L("Live"), systemImage: item.symbol)
+                if !workspace.visibleMeetings.isEmpty {
+                    Text(workspace.visibleMeetings.count.formatted()).font(.caption).foregroundStyle(.secondary)
+                }
+            } else {
+                Label(item == .recent ? L("Recent rooms") : L(item.rawValue), systemImage: item.symbol)
+            }
+            if item == .assistant { AssistantUnreadBadge(store: workspace.attention.store) }
+        }
+        .tag(NativeDesktopSidebarItem.section(item))
+        .accessibilityIdentifier("sidebar.section.\(item.id)")
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            List(selection: Binding(get: { workspace.sidebarSelection }, set: { workspace.sidebarSelection = $0 })) {
+                if !workspace.visibleMeetings.isEmpty {
+                    Section(workspace.visibleMeetings.count == 1 ? L("In meeting") : L("Meetings")) {
+                        ForEach(workspace.visibleMeetings, id: \.sessionID) { model in
+                            NativeDesktopLiveMeetingControls(workspace: workspace, model: model, inSidebar: true)
+                                .tag(NativeDesktopSidebarItem.meeting(model.sessionID))
+                        }
+                    }
+                }
+                Section {
+                    ForEach(NativeDesktopWorkspace.Section.allCases) { item in
+                        sectionRow(item)
+                    }
+                }
+                if !favorites.isEmpty {
+                    Section(L("Favorites")) {
+                        ForEach(favorites) { room in
+                            favoriteSidebarRow(room)
+                        }.onMove { library.moveFavorites(from: $0, to: $1) }
+                    }
+                }
+            }
+            .listStyle(.sidebar)
+            Divider().opacity(0.35)
+            VStack(alignment: .leading, spacing: 8) {
+                LocalModelStatusIndicator(
+                    models: workspace.attention.localModels,
+                    onOpenTranscription: { workspace.settingsTab = 5; workspace.selection = .settings },
+                    onOpenVoice: { workspace.assistantSettingsArea = .voice; workspace.settingsTab = 6; workspace.selection = .settings },
+                    style: .sidebarFooter
+                )
+                MacSyncStatusIndicator(
+                    sync: library.sync,
+                    continuation: library.continuation,
+                    workspaceSync: workspace.workspaceSync,
+                    onOpenSettings: { workspace.openSyncSettings() }
+                )
+            }
+            .padding(10)
+        }
+        .navigationSplitViewColumnWidth(min: 190, ideal: 230, max: 320)
+    }
+}
+
 struct NativeDesktopHomeView: View {
+    let workspace: NativeDesktopWorkspace
+    let library: NativeDesktopLibrary
+    @StateObject private var calendarCache = CalendarTimelineViewCache()
+    @State private var requestedEditRoom: RecentRoom?
+
+    var body: some View {
+        NavigationSplitView {
+            NativeDesktopSidebarView(
+                workspace: workspace,
+                history: library.history,
+                library: library,
+                onRenameFavorite: { requestedEditRoom = $0 }
+            )
+        } detail: {
+            NativeDesktopDetailView(
+                workspace: workspace,
+                library: library,
+                calendarCache: calendarCache,
+                requestedEditRoom: $requestedEditRoom
+            )
+        }
+        .tint(.orange)
+        .accentColor(.orange)
+    }
+}
+
+private struct NativeDesktopDetailView: View {
     @ObservedObject var workspace: NativeDesktopWorkspace
     @ObservedObject var library: NativeDesktopLibrary
-    @StateObject private var calendarCache = CalendarTimelineViewCache()
+    @ObservedObject var calendarCache: CalendarTimelineViewCache
+    @Binding var requestedEditRoom: RecentRoom?
     @State private var favoritesSearch = ""
     @State private var recentSearch = ""
     @State private var favoriteURL = ""
@@ -47,6 +201,7 @@ struct NativeDesktopHomeView: View {
     @State private var editRoom: RecentRoom?
     @State private var renamed = ""
     @State private var homeSnapshot = HomeMeetingSnapshot()
+    @State private var homeRefreshScheduled = false
     @State private var hoveringHomeMeetings = false
     private var embeddedMeeting: NativeDesktopMeetingModel? {
         workspace.selectedMeeting.flatMap { workspace.isDetached($0) ? nil : $0 }
@@ -102,150 +257,76 @@ struct NativeDesktopHomeView: View {
         NativeDesktopSettingsView(library: library, meeting: workspace.meeting, tab: $workspace.settingsTab, assistantArea: $workspace.assistantSettingsArea, attention: workspace.attention, mcpService: workspace.mcpService, obsidian: workspace.obsidian, suggestedOrigins: suggestedSiteOrigins, onCreateRoom: onCreateRoom, externalRevealID: $workspace.settingsRevealID)
         #endif
     }
-    private func favoriteSidebarRow(_ room: RecentRoom) -> some View {
-        Button { library.open(room) } label: {
-            Label(room.displayTitle, systemImage: "star.fill")
-                .lineLimit(1)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .contentShape(Rectangle())
-        }.buttonStyle(.plain).contextMenu { roomMenu(room) }
-    }
-    private func sectionRow(_ item: NativeDesktopWorkspace.Section) -> some View {
-        HStack {
-            if item == .workspace {
-                Label(L("Live"), systemImage: item.symbol)
-                if !workspace.visibleMeetings.isEmpty {
-                    Text(workspace.visibleMeetings.count.formatted()).font(.caption).foregroundStyle(.secondary)
-                }
-            } else {
-                Label(item == .recent ? L("Recent rooms") : L(item.rawValue), systemImage: item.symbol)
-            }
-            if item == .assistant { AssistantUnreadBadge(store: workspace.attention.store) }
-        }.tag(NativeDesktopSidebarItem.section(item))
-            .accessibilityIdentifier("sidebar.section.\(item.id)")
-    }
-    private var sidebar: some View {
-        VStack(spacing: 0) {
-            List(selection: Binding(get: { workspace.sidebarSelection }, set: { workspace.sidebarSelection = $0 })) {
-                if !workspace.visibleMeetings.isEmpty {
-                    Section(workspace.visibleMeetings.count == 1 ? L("In meeting") : L("Meetings")) {
-                        ForEach(workspace.visibleMeetings, id: \.sessionID) { model in
-                            NativeDesktopLiveMeetingControls(workspace: workspace, model: model, inSidebar: true)
-                                .tag(NativeDesktopSidebarItem.meeting(model.sessionID))
-                        }
-                    }
-                }
-                Section {
-                    ForEach(NativeDesktopWorkspace.Section.allCases) { item in
-                        sectionRow(item)
-                    }
-                }
-                if !library.favorites.isEmpty {
-                    Section(L("Favorites")) {
-                        ForEach(library.favorites) { room in
-                            favoriteSidebarRow(room)
-                        }.onMove { library.moveFavorites(from: $0, to: $1) }
-                    }
-                }
-            }
-            .listStyle(.sidebar)
-            Divider().opacity(0.35)
-            VStack(alignment: .leading, spacing: 8) {
-                LocalModelStatusIndicator(
-                    models: workspace.attention.localModels,
-                    onOpenTranscription: { workspace.settingsTab = 5; workspace.selection = .settings },
-                    onOpenVoice: { workspace.assistantSettingsArea = .voice; workspace.settingsTab = 6; workspace.selection = .settings },
-                    style: .sidebarFooter
-                )
-                MacSyncStatusIndicator(
-                    sync: library.sync,
-                    continuation: library.continuation,
-                    workspaceSync: workspace.workspaceSync,
-                    onOpenSettings: { workspace.openSyncSettings() }
-                )
-            }
-            .padding(10)
-        }
-        .navigationSplitViewColumnWidth(min: 190, ideal: 230, max: 320)
-    }
     var body: some View {
-        navigation
-            .tint(.orange)
-            .accentColor(.orange)
-    }
-    private var navigation: some View {
-        NavigationSplitView {
-            sidebar
-        } detail: {
-            GeometryReader { geometry in
-                ZStack {
-                    if workspace.selectedMeeting == nil {
-                        VStack(spacing: 0) {
-                            #if NATIVE_DIRECT_UPDATES
-                            if let updates = workspace.updates { NativeDesktopUpdateBanner(updates: updates) }
-                            #endif
-                            Group {
-                                switch workspace.selection {
-                                case .settings: settingsView
-                                case .favorites: roomList(library.favorites, title: L("Favorites"), search: $favoritesSearch, reorder: true)
-                                case .recent: roomList(library.recent, title: L("Recent rooms"), search: $recentSearch)
-                                case .calendar: NativeDesktopCalendarView(workspace: workspace, library: library, cache: calendarCache)
-                                case .workspace: NativeDesktopMeetingWorkspaceView(workspace: workspace)
-                                case .history: MeetingHistoryView(attention: workspace.attention, workspace: workspace)
-                                    .onAppear {
-                                        let stale = workspace.workspaceSync.lastLibrarySyncAt.map { Date().timeIntervalSince($0) >= 60 } ?? true
-                                        if stale { workspace.workspaceSync.scheduleSync(delayMilliseconds: 100, localChanges: false) }
-                                    }
-                                case .assistant: AttentionMomentsView(attention: workspace.attention, store: workspace.attention.store)
-                                case .tasks:
-                                    PersonalTasksView(attention: workspace.attention) { sessionID, taskID in
-                                        workspace.openMeetingHistory(sessionID, tab: .tasks, taskID: taskID, source: .tasks)
-                                    }.navigationTitle(L("Tasks"))
-                                case .home: home
+        GeometryReader { geometry in
+            ZStack {
+                if workspace.selectedMeeting == nil {
+                    VStack(spacing: 0) {
+                        #if NATIVE_DIRECT_UPDATES
+                        if let updates = workspace.updates { NativeDesktopUpdateBanner(updates: updates) }
+                        #endif
+                        Group {
+                            switch workspace.selection {
+                            case .settings: settingsView
+                            case .favorites: roomList(library.favorites, title: L("Favorites"), search: $favoritesSearch, reorder: true)
+                            case .recent: roomList(library.recent, title: L("Recent rooms"), search: $recentSearch)
+                            case .calendar: NativeDesktopCalendarView(workspace: workspace, library: library, cache: calendarCache)
+                            case .workspace: NativeDesktopMeetingWorkspaceView(workspace: workspace)
+                            case .history: MeetingHistoryView(attention: workspace.attention, workspace: workspace)
+                                .onAppear {
+                                    let stale = workspace.workspaceSync.lastLibrarySyncAt.map { Date().timeIntervalSince($0) >= 60 } ?? true
+                                    if stale { workspace.workspaceSync.scheduleSync(delayMilliseconds: 100, localChanges: false) }
                                 }
-                            }.frame(maxWidth: .infinity, maxHeight: .infinity)
-                        }
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                            case .assistant: AttentionMomentsView(attention: workspace.attention, store: workspace.attention.store)
+                            case .tasks:
+                                PersonalTasksView(attention: workspace.attention) { sessionID, taskID in
+                                    workspace.openMeetingHistory(sessionID, tab: .tasks, taskID: taskID, source: .tasks)
+                                }.navigationTitle(L("Tasks"))
+                            case .home: home
+                            }
+                        }.frame(maxWidth: .infinity, maxHeight: .infinity)
                     }
-                    // Every embedded meeting stays mounted so switching keeps its panels,
-                    // zoom and Presenter draft; only the selected one renders media.
-                    ForEach(workspace.embeddedMeetings, id: \.sessionID) { model in
-                        let shown = workspace.selectedMeetingID == model.sessionID
-                        NativeDesktopMeetingView(model: model, onMini: { workspace.showMini(model) }, continuation: library.continuation,
-                                                 workspace: workspace, onWindowToggle: { workspace.toggleWindow(model) }, embedded: true,
-                                                 presentsErrors: shown && workspace.error == nil && workspace.notice == nil)
-                            .opacity(shown ? 1 : 0).allowsHitTesting(shown).disabled(!shown).accessibilityHidden(!shown)
-                    }
-                    if let selected = workspace.selectedMeeting {
-                        if workspace.isDetached(selected) { detachedMeeting(selected) }
-                        Color.clear.allowsHitTesting(false)
-                            .navigationTitle(selected.title)
-                            .navigationSubtitle(meetingSubtitle(selected))
-                    }
-                    AttentionCardStack(attention: workspace.attention, openAssistant: { workspace.openAssistantMoments() })
-                    if !(workspace.selectedMeeting == nil && workspace.selection == .assistant) {
-                        VStack {
-                            Spacer()
-                            AssistantVoiceHUDView(attention: workspace.attention, openAssistant: { workspace.show(section: .assistant) })
-                                .padding(.bottom, workspace.selectedMeeting != nil && !workspace.isDetached(workspace.selectedMeeting!) ? 72 : 0)
-                        }
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
-                .frame(width: geometry.size.width, height: geometry.size.height)
+                // Every embedded meeting stays mounted so switching keeps its panels,
+                // zoom and Presenter draft; only the selected one renders media.
+                ForEach(workspace.embeddedMeetings, id: \.sessionID) { model in
+                    let shown = workspace.selectedMeetingID == model.sessionID
+                    NativeDesktopMeetingView(model: model, onMini: { workspace.showMini(model) }, continuation: library.continuation,
+                                             workspace: workspace, onWindowToggle: { workspace.toggleWindow(model) }, embedded: true,
+                                             presentsErrors: shown && workspace.error == nil && workspace.notice == nil)
+                        .opacity(shown ? 1 : 0).allowsHitTesting(shown).disabled(!shown).accessibilityHidden(!shown)
+                }
+                if let selected = workspace.selectedMeeting {
+                    if workspace.isDetached(selected) { detachedMeeting(selected) }
+                    Color.clear.allowsHitTesting(false)
+                        .navigationTitle(selected.title)
+                        .navigationSubtitle(meetingSubtitle(selected))
+                }
+                AttentionCardStack(attention: workspace.attention, openAssistant: { workspace.openAssistantMoments() })
+                if !(workspace.selectedMeeting == nil && workspace.selection == .assistant) {
+                    VStack {
+                        Spacer()
+                        AssistantVoiceHUDView(attention: workspace.attention, openAssistant: { workspace.show(section: .assistant) })
+                            .padding(.bottom, workspace.selectedMeeting != nil && !workspace.isDetached(workspace.selectedMeeting!) ? 72 : 0)
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                }
+                AttentionSheetsHost(attention: workspace.attention)
             }
-            .sheet(item: Binding(get: { workspace.attention.inspecting }, set: { workspace.attention.inspecting = $0 })) { card in
-                AttentionInspector(attention: workspace.attention, card: card)
-            }
-            .sheet(item: Binding(get: { workspace.attention.editingPreset }, set: { workspace.attention.editingPreset = $0 })) { target in
-                MeetingPresetEditor(store: workspace.attention.store, target: target)
-            }
+            .frame(width: geometry.size.width, height: geometry.size.height)
         }
         .tint(.orange)
         .onAppear {
             refreshHome()
             library.calendar.setScheduledUIBlocked(blocksScheduledJoining)
             scheduleSpeechModelUpgradePromptIfNeeded()
+        }
+        .onChange(of: requestedEditRoom?.id) { _ in
+            guard let room = requestedEditRoom else { return }
+            requestedEditRoom = nil
+            renamed = room.displayTitle
+            editRoom = room
         }
         .onChange(of: blocksScheduledJoining) { library.calendar.setScheduledUIBlocked($0); refreshHome() }
         .onChange(of: workspace.visibleMeetings.isEmpty) { empty in
@@ -275,7 +356,14 @@ struct NativeDesktopHomeView: View {
             refreshHome()
         }
         .onDisappear { library.calendar.setScheduledUIBlocked(false); if editingName { library.sync.endNameEditing() } }
-        .onReceive(library.objectWillChange) { _ in Task { @MainActor in refreshHome() } }
+        .onReceive(library.objectWillChange) { _ in
+            guard !homeRefreshScheduled else { return }
+            homeRefreshScheduled = true
+            Task { @MainActor in
+                homeRefreshScheduled = false
+                refreshHome()
+            }
+        }
         .onChange(of: editingName) { value in
             if value { library.sync.beginNameEditing() } else { library.sync.endNameEditing() }
         }
@@ -627,7 +715,11 @@ struct NativeDesktopHomeView: View {
         return todayMeetings.filter { !highlighted.contains($0.id) }
     }
     private func refreshHome() {
-        homeSnapshot.update(library.homeMeetings(), calendarMeetings: library.calendarMeetings, allowChanges: acceptsHomeChanges)
+        var next = homeSnapshot
+        next.update(library.homeMeetings(), calendarMeetings: library.calendarMeetings, allowChanges: acceptsHomeChanges)
+        if next != homeSnapshot {
+            homeSnapshot = next
+        }
     }
     private var firstLibraryGuidance: some View {
         HStack(alignment: .top, spacing: 14) {
@@ -707,7 +799,7 @@ struct NativeDesktopHomeView: View {
             }
             Label(L("Microphone and camera start off"), systemImage: "mic.slash").font(.caption).foregroundStyle(.secondary)
             if let destination = try? library.normalizedDestination(workspace.invitation) {
-                AssistantLastOutcome(assistant: workspace.attention.store.assistant, invitation: destination.invitationURL, before: Date())
+                AssistantLastOutcome(assistant: workspace.attention.store.assistant, invitation: destination.invitationURL, before: library.calendar.now)
             }
         }.padding(16).frame(maxWidth: .infinity, alignment: .topLeading).background(.quaternary.opacity(0.35), in: RoundedRectangle(cornerRadius: 16))
     }
@@ -721,7 +813,7 @@ struct NativeDesktopHomeView: View {
                     Text(room.displayTitle).font(.headline).lineLimit(1)
                     Text(library.calendar.subtitle(for: room) ?? room.lastVisit.map { $0.formatted(date: .abbreviated, time: .shortened) } ?? L("Saved meeting")).font(.caption).foregroundStyle(.secondary).lineLimit(1).frame(height: 16)
                     Text(roomDetail(room.joinURL, engine: room.engine)).font(.caption).foregroundStyle(.secondary).lineLimit(1)
-                    AssistantLastOutcome(assistant: workspace.attention.store.assistant, invitation: room.invitationURL, before: Date())
+                    AssistantLastOutcome(assistant: workspace.attention.store.assistant, invitation: room.invitationURL, before: library.calendar.now)
                 }.frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
             }.buttonStyle(.plain)
             Button { library.toggleFavorite(room) } label: { Image(systemName: room.isStarred ? "star.fill" : "star") }
@@ -800,14 +892,15 @@ struct NativeDesktopHomeView: View {
             }
     }
     @ViewBuilder private func roomMenu(_ room: RecentRoom) -> some View {
-        Button(L("Join")) { library.open(room) }
-        Button(L("Rename")) { renamed = room.displayTitle; editRoom = room }
-        Button(L("Copy invitation")) { NSPasteboard.general.clearContents(); NSPasteboard.general.setString(room.joinURL.absoluteString, forType: .string) }
-        Button(room.isStarred ? L("Remove favorite") : L("Add favorite")) { library.toggleFavorite(room) }
-        Button(L("Attention instructions…")) {
-            workspace.attention.editingPreset = .init(invitation: room.invitationURL, latest: room.latestInvitationURL, title: room.displayTitle)
-        }
-        Divider(); Button(L("Remove"), role: .destructive) { library.delete(room) }
+        NativeDesktopRoomMenuContent(
+            room: room,
+            library: library,
+            attention: workspace.attention,
+            onRename: { target in
+                renamed = target.displayTitle
+                editRoom = target
+            }
+        )
     }
     private func roomDetail(_ url: URL, engine: MeetingEngineKind?) -> String {
         let identity = MeetingRoomIdentity(url, engine: engine)

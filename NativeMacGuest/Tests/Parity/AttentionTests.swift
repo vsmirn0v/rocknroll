@@ -2969,6 +2969,44 @@ import XCTest
         XCTAssertTrue(advisor.isOutboundMuted(sessionID: m.sessionID), "Advise enforces hard outbound mute lock")
         XCTAssertEqual(advisor.activeMode(for: m.sessionID), .advise)
     }
+
+    func testAsyncKeychainLoadMigratesLegacyKeyAndPreservesConcurrentWrites() async {
+        let suite = "attention-async-\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        addTeardownBlock { defaults.removePersistentDomain(forName: suite) }
+        let keychain = AttentionKeychain(service: "dev.vsmirn0v.conferenceguest.attention.tests.\(UUID().uuidString)")
+        addTeardownBlock { keychain.deleteAll() }
+
+        let openRouter = AttentionProvider.defaults[.openRouter]!
+        defaults.set(try! JSONEncoder().encode(openRouter), forKey: AttentionStore.providerKey)
+        keychain.write("sk-legacy-async")
+        keychain.kind(.custom).write("sk-custom-existing")
+        var realtimeYandex = keychain
+        realtimeYandex.account = "realtime-api-key.\(RealtimeProviderKind.yandexRealtime.rawValue)"
+        realtimeYandex.write("yr-key-existing")
+
+        let store = AttentionStore(
+            root: folder(),
+            defaults: defaults,
+            keychain: keychain,
+            preloadKeychainSynchronously: false
+        )
+        closeLibraryAtTeardown(store)
+
+        let openAI = AttentionProvider.defaults[.openAI]!
+        XCTAssertTrue(store.setAPIKey("sk-openai-concurrent", for: openAI))
+        XCTAssertTrue(store.setRealtimeAPIKey("oa-rt-concurrent", for: .openAIRealtime))
+
+        await store.waitForKeychainLoad()
+
+        XCTAssertNil(keychain.read(), "Legacy key must be migrated off @MainActor")
+        XCTAssertEqual(store.apiKey(for: openRouter), "sk-legacy-async")
+        XCTAssertTrue(store.keyedKinds.contains(.openRouter))
+        XCTAssertTrue(store.keyedKinds.contains(.custom))
+        XCTAssertTrue(store.keyedKinds.contains(.openAI), "Concurrent write before async scan must remain set")
+        XCTAssertTrue(store.keyedRealtimeProviders.contains(.yandexRealtime))
+        XCTAssertTrue(store.keyedRealtimeProviders.contains(.openAIRealtime))
+    }
 }
 
 private final class FakeOutcomeWriter: MeetingOutcomeWriter, @unchecked Sendable {

@@ -421,7 +421,7 @@ final class IOSWorkspaceCoordinator: ObservableObject {
                     self.applyProjectedScheduleToCalendar()
                 }
             }
-            self.scheduleSync(delayMilliseconds: 300)
+            self.scheduleSync(delayMilliseconds: 1_500)
         }
     }
 

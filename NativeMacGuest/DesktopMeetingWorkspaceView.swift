@@ -133,8 +133,13 @@ struct NativeDesktopMeetingWorkspaceView: View {
                     .padding(.horizontal, 22).padding(.vertical, 14)
                 Divider()
             }
-            MeetingWorkspaceContent(workspace: workspace, state: state,
-                journal: store.meetingLibrary.workspaceJournal)
+            MeetingWorkspaceContent(
+                workspace: workspace,
+                state: state,
+                journal: store.meetingLibrary.workspaceJournal,
+                calendar: workspace.library.calendar,
+                history: workspace.library.history
+            )
         }
         .navigationTitle(L("Live"))
         .tint(.orange)
@@ -170,6 +175,8 @@ private struct MeetingWorkspaceContent: View {
     @ObservedObject var workspace: NativeDesktopWorkspace
     @ObservedObject var state: MeetingWorkspaceViewState
     @ObservedObject var journal: MeetingWorkspaceJournal
+    @ObservedObject var calendar: CalendarMeetingStore
+    @ObservedObject var history: RoomHistoryStore
 
     private var focused: NativeDesktopMeetingModel? {
         workspace.meetings.first { $0.sessionID == state.focusedID } ?? workspace.talkMeeting ?? workspace.meetings.first
@@ -220,14 +227,15 @@ private struct MeetingWorkspaceContent: View {
                             .buttonStyle(.borderedProminent)
                             .disabled(workspace.preparing || workspace.invitation.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                     }
-                    if let next = workspace.library.calendar.upcoming.first {
+                    if let next = calendar.upcoming.first {
                         Button { workspace.library.open(next) } label: {
                             Label(next.title + " · " + workspaceDate(next.start), systemImage: "calendar")
                         }.buttonStyle(.borderless).foregroundStyle(.orange)
                     }
-                    if !workspace.library.recent.isEmpty {
+                    let recentRooms = history.rooms.filter { !$0.isStarred }
+                    if !recentRooms.isEmpty {
                         Menu(L("Recent rooms")) {
-                            ForEach(workspace.library.recent.prefix(5)) { room in
+                            ForEach(recentRooms.prefix(5)) { room in
                                 Button(room.displayTitle) { workspace.library.open(room) }
                             }
                         }

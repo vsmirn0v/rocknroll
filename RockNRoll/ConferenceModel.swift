@@ -133,6 +133,7 @@ final class ConferenceModel: ObservableObject {
     private let homeReminderHost = MeetingReminderHost()
     private var reminderEngineSubscription: AnyCancellable?
     private var reminderEngineID: ObjectIdentifier?
+    private var reminderRefreshScheduled = false
     private var calendarReminderTarget: (room: MeetingRoomIdentity, eventID: String)?
     private var explicitCalendarEntry = false
     private var liveSessionID: UUID?
@@ -795,12 +796,22 @@ final class ConferenceModel: ObservableObject {
             DispatchQueue.main.async { self?.synchronizeScheduledMeeting() }
         }.store(in: &reminderSubscriptions)
         objectWillChange.sink { [weak self] in
-            DispatchQueue.main.async { self?.refreshReminders() }
+            self?.scheduleReminderRefresh()
         }.store(in: &reminderSubscriptions)
         setup.objectWillChange.sink { [weak self] in
-            DispatchQueue.main.async { self?.refreshReminders() }
+            self?.scheduleReminderRefresh()
         }.store(in: &reminderSubscriptions)
         CalendarReminderBroker.shared.attach(reminders)
+    }
+
+    private func scheduleReminderRefresh() {
+        guard !reminderRefreshScheduled else { return }
+        reminderRefreshScheduled = true
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.reminderRefreshScheduled = false
+            self.refreshReminders()
+        }
     }
 
     private func refreshReminders() {

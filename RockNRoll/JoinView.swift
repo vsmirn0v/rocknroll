@@ -536,16 +536,16 @@ struct JoinView: View {
         }
     }
     private func refreshHome(meetings: [CalendarMeeting]? = nil, handoffs: [ActiveJam]? = nil) {
-        homeNow = Date()
+        let now = Date()
         let hasLocalCalendar = calendar.enabled && calendar.access == .allowed
         let hasRemoteCalendar = !calendar.syncedRemoteMeetings.isEmpty
         let available = (hasLocalCalendar || hasRemoteCalendar) ?
             (meetings ?? calendar.upcoming).filter {
                 ($0.isRemoteSynced || (hasLocalCalendar && calendar.selected.contains($0.calendarID))) &&
-                    $0.end > homeNow && $0.hasResolvedInvitation
+                    $0.end > now && $0.hasResolvedInvitation
             } : []
         let candidates = HomeMeetingPolicy.candidates(meetings: available,
-                            handoffs: handoffs ?? continuation.candidates, at: homeNow)
+                            handoffs: handoffs ?? continuation.candidates, at: now)
         let allowChanges = !homeVisible || (!homeInteracting && foreground)
         var updated = homeSnapshot
         updated.update(candidates, calendarMeetings: available,
@@ -556,20 +556,36 @@ struct JoinView: View {
                 loading: calendar.loading,
                 error: calendar.error
             ), allowChanges: allowChanges)
+        let snapshotChanged = updated != homeSnapshot
+        var anchorsChanged = false
+        var nextLayoutNow = homeLayoutNow
         if allowChanges {
             let before = HomeMeetingPolicy.today(meetings: homeSnapshot.calendarItems, at: homeLayoutNow,
                 excluding: Set(homeSnapshot.items.compactMap { $0.calendar?.id })).map(\.id)
-            let after = HomeMeetingPolicy.today(meetings: updated.calendarItems, at: homeNow,
+            let after = HomeMeetingPolicy.today(meetings: updated.calendarItems, at: now,
                 excluding: Set(updated.items.compactMap { $0.calendar?.id })).map(\.id)
-            if homeSnapshot.items.map(\.id) != updated.items.map(\.id) || before != after || homeSnapshot.calendarState != updated.calendarState {
+            anchorsChanged = before != after
+            if homeSnapshot.items.map(\.id) != updated.items.map(\.id) || anchorsChanged || homeSnapshot.calendarState != updated.calendarState {
                 let surviving = Set(updated.items.map { "urgent." + $0.id.homeAnchorID })
                     .union(after.map { "calendar." + $0 }).union(favorites.map { "favorite." + $0.id })
                     .union(recent.map { "recent." + $0.id }).union(["join"])
                 homeInteraction.preserveVisibleAnchor(surviving: surviving)
             }
-            homeLayoutNow = homeNow
+            let layoutMinuteChanged = Int(now.timeIntervalSinceReferenceDate / 60) != Int(homeLayoutNow.timeIntervalSinceReferenceDate / 60)
+            if snapshotChanged || anchorsChanged || layoutMinuteChanged || abs(now.timeIntervalSince(homeLayoutNow)) >= 30 {
+                nextLayoutNow = now
+            }
         }
-        homeSnapshot = updated
+        let minuteChanged = Int(now.timeIntervalSinceReferenceDate / 60) != Int(homeNow.timeIntervalSinceReferenceDate / 60)
+        if snapshotChanged || anchorsChanged || minuteChanged || abs(now.timeIntervalSince(homeNow)) >= 30 {
+            homeNow = now
+        }
+        if nextLayoutNow != homeLayoutNow {
+            homeLayoutNow = nextLayoutNow
+        }
+        if snapshotChanged {
+            homeSnapshot = updated
+        }
     }
     @ViewBuilder private var activeMeetingsSection: some View {
         if !model.sessions.isEmpty {

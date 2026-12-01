@@ -112,12 +112,15 @@ final class IOSAssistantSkillsController: ObservableObject {
     private var suppressCredentialBroadcast = false
     private var isApplyingRemoteCloudSync = false
     private var credentialObserver: NSObjectProtocol?
+    private var initialLoadTask: Task<Void, Never>?
+    private var mutatedRealtimeProviders: Set<RealtimeProviderKind> = []
 
     init(
         workspace: IOSWorkspaceCoordinator?,
         preferences: UserDefaults = .standard,
         keychain: WorkspaceAPIKeychain? = nil,
-        customRootURL: URL? = nil
+        customRootURL: URL? = nil,
+        preloadSynchronously: Bool? = nil
     ) {
         self.workspace = workspace
         self.preferences = preferences
@@ -135,9 +138,32 @@ final class IOSAssistantSkillsController: ObservableObject {
         self.autonomousMeetingVoiceEnabled = preferences.object(forKey: Keys.autonomousMeetingVoice) as? Bool ?? false
         self.lastBoardURL = preferences.string(forKey: Keys.lastBoardURL) ?? ""
 
-        refreshRealtimeKeyIndicators()
-        refresh()
-        startWatcher()
+        let syncPreload = preloadSynchronously ?? (customRootURL != nil || preferences !== UserDefaults.standard)
+        if syncPreload {
+            refreshRealtimeKeyIndicators()
+            refresh()
+            startWatcher()
+        } else {
+            let keychain = self.keychain
+            initialLoadTask = Task { @MainActor [weak self] in
+                let loaded = await Task.detached(priority: .userInitiated) {
+                    Self.loadRealtimeKeyIndicators(keychain: keychain)
+                }.value
+                guard !Task.isCancelled, let self else { return }
+                var next = loaded
+                for kind in self.mutatedRealtimeProviders {
+                    if self.keyedRealtimeProviders.contains(kind) { next.insert(kind) }
+                    else { next.remove(kind) }
+                }
+                if self.keyedRealtimeProviders != next {
+                    self.keyedRealtimeProviders = next
+                }
+                await Task.yield()
+                guard !Task.isCancelled else { return }
+                self.refresh()
+                self.startWatcher()
+            }
+        }
         workspace?.skillsController = self
         credentialObserver = NotificationCenter.default.addObserver(
             forName: YandexRealtimePreferences.credentialsChangedNotification,
@@ -161,6 +187,7 @@ final class IOSAssistantSkillsController: ObservableObject {
     }
 
     deinit {
+        initialLoadTask?.cancel()
         folderWatcher?.stop()
         watchedVaultURL?.stopAccessingSecurityScopedResource()
         if let credentialObserver {
@@ -603,6 +630,7 @@ final class IOSAssistantSkillsController: ObservableObject {
         let saved = clean.isEmpty
             ? keychain.deleteRealtime(provider: target)
             : keychain.writeRealtime(clean, provider: target)
+        mutatedRealtimeProviders.insert(target)
         refreshRealtimeKeyIndicators()
         if saved && target == .yandexRealtime && !suppressCredentialBroadcast {
             NotificationCenter.default.post(
@@ -614,7 +642,9 @@ final class IOSAssistantSkillsController: ObservableObject {
         return saved
     }
 
-    func refreshRealtimeKeyIndicators() {
+    nonisolated private static func loadRealtimeKeyIndicators(
+        keychain: WorkspaceAPIKeychain
+    ) -> Set<RealtimeProviderKind> {
         var present: Set<RealtimeProviderKind> = []
         for kind in RealtimeProviderKind.allCases where kind != .disabled {
             if let existing = keychain.readRealtime(provider: kind),
@@ -622,7 +652,18 @@ final class IOSAssistantSkillsController: ObservableObject {
                 present.insert(kind)
             }
         }
-        keyedRealtimeProviders = present
+        return present
+    }
+
+    func waitForInitialLoad() async {
+        await initialLoadTask?.value
+    }
+
+    func refreshRealtimeKeyIndicators() {
+        let present = Self.loadRealtimeKeyIndicators(keychain: keychain)
+        if keyedRealtimeProviders != present {
+            keyedRealtimeProviders = present
+        }
     }
 
     // MARK: - Workspace Actions with People.md Resolution
