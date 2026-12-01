@@ -2,6 +2,16 @@
   "schemaVersion": 1,
   "mac": [
     {
+      "build": 177,
+      "version": "0.3.0",
+      "channel": "beta",
+      "date": "2026-12-01",
+      "commit": "04e77bd9",
+      "items": [
+        "Fix remaining macOS launch beachball by moving MeetingWorkspaceJournal SQLite history loading, Obsidian bookmark/skills I/O, and Keychain client-identity discovery off the main thread, deferring Sparkle updater start until after window presentation, and adding startup timing diagnostics."
+      ]
+    },
+    {
       "build": 176,
       "version": "0.3.0",
       "channel": "beta",
