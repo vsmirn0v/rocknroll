@@ -51,7 +51,7 @@ struct ClonedVoiceGPUWorkerMain {
 
         do {
             for await (request, binaryVoiceData) in requests {
-                let task = Task.detached(priority: request.operation == .prepare ? .utility : .userInitiated) {
+                let task = Task.detached(priority: request.operation == .prepare ? .background : .userInitiated) {
                     await worker.perform(request, binaryVoiceData: binaryVoiceData, progress: { stage in
                         if stage == .synthesize {
                             dispatchState.markSynthesizing()
@@ -270,7 +270,7 @@ private final class GPUVoiceWorkerRuntime: @unchecked Sendable {
         }
         let output = try await loaded.generateSavedVoice(text: text, transcript: voice.transcript, patches: voice.patches,
             reference: voice.reference, continuation: voice.continuation, tokenIDs: tokenIDs,
-            generationParameters: GenerateParameters(maxTokens: request.operation == .prepare ? 64 : 256))
+            generationParameters: GenerateParameters(maxTokens: request.operation == .prepare ? 16 : 256))
         let samples = output.asArray(Float.self)
         guard samples.count <= ClonedVoiceWire.pcmLimit / MemoryLayout<Float>.size else { throw ClonedVoiceWorkerError.protocolFailure }
         try ClonedVoiceWire.validatePCM(samples)

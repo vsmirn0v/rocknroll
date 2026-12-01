@@ -165,6 +165,7 @@ public enum SharedAudioEngineError: LocalizedError, Equatable {
     private let makeModule: @MainActor () async throws -> SharedAudioModule
     private let timeouts: Timeouts
     private let grace: Duration
+    private let foregroundPrepareDelay: Duration?
     private let mutedInputHold: Duration?
     private let authorized: () -> Bool
     private let sleep: (Duration) async throws -> Void
@@ -222,6 +223,7 @@ public enum SharedAudioEngineError: LocalizedError, Equatable {
     private var idleSuspended = false
     private var idleRevision = UUID()
     private var idleDeadline: Task<Void, Never>?
+    private var foregroundPrepareTask: Task<Void, Never>?
     private var mutedInputRevision = UUID()
     private var mutedInputDeadline: Task<Void, Never>?
 
@@ -232,8 +234,12 @@ public enum SharedAudioEngineError: LocalizedError, Equatable {
     private let silentInputRecoveryCooldown: TimeInterval
     private let maxSilentInputRecoveriesPerTalkEpoch: Int
 
+    public nonisolated static let defaultLiveForegroundGrace: Duration = .seconds(20)
+    public nonisolated static let defaultLiveForegroundPrepareDelay: Duration = .milliseconds(400)
+
     /// `reportFailedStop` blocks every new physical owner in the process (tests replace it).
-    public init(timeouts: Timeouts = .init(), grace: Duration = .seconds(2),
+    public init(timeouts: Timeouts = .init(), grace: Duration = defaultLiveForegroundGrace,
+         foregroundPrepareDelay: Duration? = nil,
          mutedInputHold: Duration? = nil,
          authorized: @escaping () -> Bool = { GuestSystemAudio.microphoneAuthorized },
          sleep: @escaping (Duration) async throws -> Void = { try await Task.sleep(for: $0) },
@@ -244,7 +250,8 @@ public enum SharedAudioEngineError: LocalizedError, Equatable {
          silentInputRecoveryCooldown: TimeInterval = 60,
          maxSilentInputRecoveriesPerTalkEpoch: Int = 2,
          makeModule: @escaping @MainActor () async throws -> SharedAudioModule) {
-        self.timeouts = timeouts; self.grace = grace; self.mutedInputHold = mutedInputHold; self.authorized = authorized; self.sleep = sleep
+        self.timeouts = timeouts; self.grace = grace; self.foregroundPrepareDelay = foregroundPrepareDelay
+        self.mutedInputHold = mutedInputHold; self.authorized = authorized; self.sleep = sleep
         self.reportFailedStop = reportFailedStop; self.installIntoLiveKitOnCreate = installIntoLiveKitOnCreate
         self.processCaptureMuted = processCaptureMuted; self.uptime = uptime
         self.silentInputRecoveryCooldown = silentInputRecoveryCooldown
@@ -264,8 +271,11 @@ public enum SharedAudioEngineError: LocalizedError, Equatable {
     public static func live(manualRenderingForTesting: Bool = false,
                      installIntoLiveKitOnCreate: Bool = false,
                      mutedInputHold: Duration? = defaultLiveMutedInputHold) -> SharedAudioEngine {
-        SharedAudioEngine(mutedInputHold: manualRenderingForTesting ? nil : mutedInputHold,
-                          installIntoLiveKitOnCreate: installIntoLiveKitOnCreate) {
+        SharedAudioEngine(
+            foregroundPrepareDelay: manualRenderingForTesting ? nil : defaultLiveForegroundPrepareDelay,
+            mutedInputHold: manualRenderingForTesting ? nil : mutedInputHold,
+            installIntoLiveKitOnCreate: installIntoLiveKitOnCreate
+        ) {
             try await GuestSystemAudio.create(microphoneEnabled: false, playoutEnabled: false,
                 profile: manualRenderingForTesting ? .speech : .saved, concurrent: true,
                 manualRendering: manualRenderingForTesting, keepOutputAvailableWithInput: true,
@@ -367,6 +377,14 @@ public enum SharedAudioEngineError: LocalizedError, Equatable {
         assistantInputSink.set(handler)
     }
 
+    private func cancelIdleTimers() {
+        idleRevision = UUID()
+        idleDeadline?.cancel()
+        idleDeadline = nil
+        foregroundPrepareTask?.cancel()
+        foregroundPrepareTask = nil
+    }
+
     public func setAssistantWakeListening(_ enabled: Bool) {
         guard assistantWakeListening != enabled else { return }
         assistantWakeListening = enabled
@@ -374,7 +392,7 @@ public enum SharedAudioEngineError: LocalizedError, Equatable {
         if enabled { cancelMutedInputRelease() }
         else { scheduleMutedInputReleaseIfNeeded() }
         guard attachments.isEmpty, !privateCheckActive, !idleSuspended, !cleanupFailed else { return }
-        idleRevision = UUID(); idleDeadline?.cancel(); idleDeadline = nil
+        cancelIdleTimers()
         if foreground {
             scheduleForegroundPreparation()
         } else if !shouldPrepareForegroundInput {
@@ -420,7 +438,7 @@ public enum SharedAudioEngineError: LocalizedError, Equatable {
         foreground = active; foregroundMicrophone = microphone
         if microphone { cancelMutedInputRelease() }
         else { scheduleMutedInputReleaseIfNeeded() }
-        idleRevision = UUID(); idleDeadline?.cancel(); idleDeadline = nil
+        cancelIdleTimers()
         guard attachments.isEmpty, !privateCheckActive, !idleSuspended, !cleanupFailed else { return }
         if active {
             scheduleForegroundPreparation()
@@ -439,6 +457,19 @@ public enum SharedAudioEngineError: LocalizedError, Equatable {
 
     private func scheduleForegroundPreparation() {
         let token = idleRevision
+        if let delay = foregroundPrepareDelay, delay > .zero, shouldPrepareForegroundInput, !foregroundPrepared {
+            foregroundPrepareTask = Task { [weak self, sleep] in
+                do { try await sleep(delay) } catch { return }
+                guard let self, self.idleRevision == token else { return }
+                self.foregroundPrepareTask = nil
+                self.enqueueForegroundPreparation(token: token)
+            }
+            return
+        }
+        enqueueForegroundPreparation(token: token)
+    }
+
+    private func enqueueForegroundPreparation(token: UUID) {
         work.enqueue { [self] in
             guard idleRevision == token, foreground, attachments.isEmpty, !privateCheckActive, !idleSuspended, !cleanupFailed else { return true }
             if shouldPrepareForegroundInput {
@@ -463,7 +494,7 @@ public enum SharedAudioEngineError: LocalizedError, Equatable {
     /// Suspends idle foreground preparation and releases an unattached, unpinned owner.
     public func suspendIdle() async -> Bool {
         guard !cleanupFailed, attachments.isEmpty, !privateCheckActive else { return false }
-        idleSuspended = true; idleRevision = UUID(); idleDeadline?.cancel(); idleDeadline = nil
+        idleSuspended = true; cancelIdleTimers()
         return await work.run { [self] in
             guard attachments.isEmpty, !privateCheckActive else { return false }
             return await retireIdleLocked()
@@ -472,13 +503,13 @@ public enum SharedAudioEngineError: LocalizedError, Equatable {
 
     public func suspendIdleIfDrained() -> Bool {
         guard !cleanupFailed, attachments.isEmpty, !privateCheckActive, module == nil, !idleSuspended else { return false }
-        idleSuspended = true; idleRevision = UUID(); idleDeadline?.cancel(); idleDeadline = nil
+        idleSuspended = true; cancelIdleTimers()
         return true
     }
 
     public func resumeIdle(clean: Bool) {
         guard idleSuspended else { return }
-        idleSuspended = false; idleRevision = UUID(); idleDeadline?.cancel(); idleDeadline = nil
+        idleSuspended = false; cancelIdleTimers()
         guard clean else { quarantine(); return }
         if foreground, attachments.isEmpty, !privateCheckActive, !cleanupFailed {
             scheduleForegroundPreparation()
@@ -488,7 +519,7 @@ public enum SharedAudioEngineError: LocalizedError, Equatable {
     public func shutdownIdle() async -> Bool {
         foreground = false; foregroundMicrophone = false; idleSuspended = true
         cancelMutedInputRelease()
-        idleRevision = UUID(); idleDeadline?.cancel(); idleDeadline = nil
+        cancelIdleTimers()
         guard attachments.isEmpty, !privateCheckActive else { return false }
         return await work.run { [self] in await retireIdleLocked() }
     }
@@ -503,7 +534,7 @@ public enum SharedAudioEngineError: LocalizedError, Equatable {
     }
 
     public func attach(meetingID: UUID) async throws -> MeetingAudioAttachment {
-        idleRevision = UUID(); idleDeadline?.cancel(); idleDeadline = nil
+        cancelIdleTimers()
         var result: Result<MeetingAudioAttachment, Error> = .failure(SharedAudioEngineError.setupFailed)
         _ = await work.run { [self] in
             guard !cleanupFailed else { result = .failure(SharedAudioEngineError.cleanupFailed); return false }

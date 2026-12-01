@@ -144,7 +144,7 @@ final class LocalSpeechRecognizer: @unchecked Sendable {
     /// about 12 s (beta 71 log); later loads in the same run take about 0.1 s, so the
     /// first meeting's transcript starts at once without the model holding memory idle.
     func warmUp(_ model: ListenRecognizerModel) {
-        queue.async { [self] in
+        queue.async(qos: .background) { [self] in
             let started = ProcessInfo.processInfo.systemUptime
             guard load(model, measurementToken: measurementTokenIfLoadNeeded(model)) else { return }
             lock.lock(); let idle = users == 0; lock.unlock()

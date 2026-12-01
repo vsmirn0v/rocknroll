@@ -35,13 +35,16 @@ import UIKit
     @Published private(set) var lastStartFailure: PushToTalkStartError?
 
     private let processor = IOSAssistantAudioProcessor()
+    private let foregroundTap: IOSForegroundAudioTapController
+    private let wakeStartSettleDelay: Duration
+    private let routeChangeDebounce: Duration
     private var wakeDetector = AssistantWakeDetector(armWindowSeconds: 5.0)
     private var wakeArmExpiryTask: Task<Void, Never>?
     private var wakeEvalTask: Task<Void, Never>?
+    private var refreshDebounceTask: Task<Void, Never>?
+    private var foregroundTapStartTask: Task<Void, Never>?
     private var stateGeneration = 0
     private var sharedObserverInstalled = false
-    private var activatedForegroundSession = false
-    private var foregroundEngine: AVAudioEngine?
     private var observers: [NSObjectProtocol] = []
     private var cancellables: Set<AnyCancellable> = []
 
@@ -54,14 +57,25 @@ import UIKit
     var isInCall: () -> Bool = { false }
     var isAnyMicUnmuted: () -> Bool = { false }
     var isAudioConflictActive: () -> Bool = { false }
+    var isMicrophoneAuthorized: () -> Bool = { AVAudioApplication.shared.recordPermission == .granted }
+    var isWakeWordEnabled: () -> Bool = { IOSVoiceStore.shared.wakeWordEnabled }
+    var isVoicePreviewPlaying: () -> Bool = { IOSVoicePreviewPlayer.shared.isPlaying }
     var onWakeCommand: ((String) async -> Void)?
 
     // Test hooks
     var transcribeOverride: (([Float]) async -> String?)?
+    var requestAudioPermissionsOverride: (() async -> Bool)?
     var isTestingEnvironment: Bool = ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil ||
         NSClassFromString("XCTestCase") != nil
 
-    init() {
+    init(
+        foregroundTap: IOSForegroundAudioTapController = IOSForegroundAudioTapController(),
+        wakeStartSettleDelay: Duration = .milliseconds(250),
+        routeChangeDebounce: Duration = .milliseconds(150)
+    ) {
+        self.foregroundTap = foregroundTap
+        self.wakeStartSettleDelay = wakeStartSettleDelay
+        self.routeChangeDebounce = routeChangeDebounce
         processor.onCompletedSegment = { [weak self] samples in
             Task { @MainActor [weak self] in
                 await self?.handleCompletedSegment(samples)
@@ -80,59 +94,65 @@ import UIKit
         }
         wakeArmExpiryTask?.cancel()
         wakeEvalTask?.cancel()
-        foregroundEngine?.inputNode.removeTap(onBus: 0)
-        foregroundEngine?.stop()
+        refreshDebounceTask?.cancel()
+        foregroundTapStartTask?.cancel()
+        foregroundTap.stop(deactivateSession: true)
         if sharedObserverInstalled {
             sharedObserverInstalled = false
             Task { @MainActor in
                 SharedAudioEngine.shared.setAssistantInputObserver(nil)
             }
         }
-        if activatedForegroundSession {
-            activatedForegroundSession = false
-            try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
-        }
     }
 
     func startObservingEnvironment() {
         guard !isTestingEnvironment, observers.isEmpty else { return }
         let center = NotificationCenter.default
-        for name in [UIApplication.didBecomeActiveNotification, UIApplication.willResignActiveNotification] {
-            observers.append(center.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
-                Task { @MainActor [weak self] in self?.refreshState() }
-            })
-        }
+        observers.append(center.addObserver(forName: UIApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
+            Task { @MainActor [weak self] in self?.scheduleRefresh(debounce: .zero) }
+        })
+        observers.append(center.addObserver(forName: UIApplication.willResignActiveNotification, object: nil, queue: .main) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.cancelScheduledRefresh()
+                self?.refreshState()
+            }
+        })
         observers.append(center.addObserver(forName: AVAudioSession.interruptionNotification, object: nil, queue: .main) { [weak self] notification in
             let typeRaw = notification.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt
             let type = typeRaw.flatMap(AVAudioSession.InterruptionType.init(rawValue:))
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 if type == .began {
+                    self.cancelScheduledRefresh()
                     self.stopForegroundTap()
                 }
                 self.refreshState()
             }
         })
+        let routeDebounce = routeChangeDebounce
         observers.append(center.addObserver(forName: AVAudioSession.routeChangeNotification, object: nil, queue: .main) { [weak self] _ in
-            Task { @MainActor [weak self] in self?.refreshState() }
+            Task { @MainActor [weak self] in self?.scheduleRefresh(debounce: routeDebounce) }
         })
         observers.append(center.addObserver(forName: AVAudioSession.mediaServicesWereResetNotification, object: nil, queue: .main) { [weak self] _ in
             Task { @MainActor [weak self] in
                 guard let self else { return }
+                self.cancelScheduledRefresh()
                 self.stopForegroundTap()
                 self.refreshState()
             }
         })
         IOSVoiceStore.shared.$wakeWordEnabled
             .dropFirst()
+            .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in
-                Task { @MainActor [weak self] in self?.refreshState() }
+                Task { @MainActor [weak self] in self?.scheduleRefresh(debounce: .zero) }
             }
             .store(in: &cancellables)
         IOSVoicePreviewPlayer.shared.$isPlaying
             .dropFirst()
+            .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in
-                Task { @MainActor [weak self] in self?.refreshState() }
+                Task { @MainActor [weak self] in self?.scheduleRefresh(debounce: .zero) }
             }
             .store(in: &cancellables)
         refreshState()
@@ -148,6 +168,12 @@ import UIKit
     }
 
     func requestAudioPermissionsIfNeeded() async -> Bool {
+        if let requestAudioPermissionsOverride {
+            let granted = await requestAudioPermissionsOverride()
+            permissionDenied = !granted
+            refreshState()
+            return granted
+        }
         let granted: Bool
         switch AVAudioApplication.shared.recordPermission {
         case .granted:
@@ -168,6 +194,23 @@ import UIKit
         return granted
     }
 
+    private func scheduleRefresh(debounce: Duration) {
+        refreshDebounceTask?.cancel()
+        refreshDebounceTask = Task { @MainActor [weak self] in
+            if debounce > .zero {
+                try? await Task.sleep(for: debounce)
+            }
+            guard let self, !Task.isCancelled else { return }
+            self.refreshDebounceTask = nil
+            self.refreshState()
+        }
+    }
+
+    private func cancelScheduledRefresh() {
+        refreshDebounceTask?.cancel()
+        refreshDebounceTask = nil
+    }
+
     func refreshState() {
         guard !isTestingEnvironment else { return }
         if mode == .pushToTalk || mode == .dictating { return }
@@ -175,12 +218,12 @@ import UIKit
         let inCall = isInCall()
         let micUnmuted = isAnyMicUnmuted()
         let foreground = isForegroundActive()
-        let micAuthorized = AVAudioApplication.shared.recordPermission == .granted
-        let wantsWake = IOSVoiceStore.shared.wakeWordEnabled
+        let micAuthorized = isMicrophoneAuthorized()
+        let wantsWake = isWakeWordEnabled()
             && foreground
             && !micUnmuted
             && !isSpeakingResponse
-            && !IOSVoicePreviewPlayer.shared.isPlaying
+            && !isVoicePreviewPlaying()
             && !isAudioConflictActive()
             && micAuthorized
 
@@ -209,7 +252,29 @@ import UIKit
         } else {
             SharedAudioEngine.shared.setAssistantWakeListening(false)
             removeSharedObserver()
-            startForegroundTapIfNeeded()
+            guard !foregroundTap.isRunning, foregroundTapStartTask == nil else { return }
+            let settleDelay = wakeStartSettleDelay
+            foregroundTapStartTask = Task { @MainActor [weak self] in
+                guard let self else { return }
+                if settleDelay > .zero {
+                    try? await Task.sleep(for: settleDelay)
+                }
+                guard !Task.isCancelled else { return }
+                guard self.mode == .wakeListening,
+                      self.stateGeneration == gen,
+                      !self.isInCall(),
+                      !self.isAudioConflictActive() else {
+                    self.foregroundTapStartTask = nil
+                    return
+                }
+                _ = await self.startForegroundTapIfNeeded(
+                    expectedMode: .wakeListening,
+                    expectedGeneration: gen
+                )
+                if !Task.isCancelled, self.stateGeneration == gen {
+                    self.foregroundTapStartTask = nil
+                }
+            }
         }
     }
 
@@ -234,6 +299,8 @@ import UIKit
 
     func startDictation(onPartial: @escaping (String) -> Void, onFinal: @escaping (String) -> Void) {
         guard mode != .pushToTalk else { return }
+        foregroundTapStartTask?.cancel()
+        foregroundTapStartTask = nil
         stateGeneration += 1
         let gen = stateGeneration
         wakeArmed = false
@@ -269,9 +336,17 @@ import UIKit
                 SharedAudioEngine.shared.setAssistantWakeListening(true)
                 let ok = await SharedAudioEngine.shared.ensureMutedAssistantCapture()
                 guard self.mode == .dictating, self.stateGeneration == gen else { return }
-                if !ok { self.startForegroundTapIfNeeded() }
+                if !ok {
+                    _ = await self.startForegroundTapIfNeeded(
+                        expectedMode: .dictating,
+                        expectedGeneration: gen
+                    )
+                }
             } else if !self.isInCall() {
-                self.startForegroundTapIfNeeded()
+                _ = await self.startForegroundTapIfNeeded(
+                    expectedMode: .dictating,
+                    expectedGeneration: gen
+                )
             }
         }
     }
@@ -323,6 +398,8 @@ import UIKit
         if mode == .dictating {
             stopDictation(commit: false)
         }
+        foregroundTapStartTask?.cancel()
+        foregroundTapStartTask = nil
         stateGeneration += 1
         let gen = stateGeneration
         wakeArmed = false
@@ -345,7 +422,13 @@ import UIKit
             }
             if sharedOK { return true }
         }
-        let started = startForegroundTapIfNeeded()
+        let started = await startForegroundTapIfNeeded(
+            expectedMode: .pushToTalk,
+            expectedGeneration: gen
+        )
+        guard mode == .pushToTalk, stateGeneration == gen else {
+            return false
+        }
         if !started {
             mode = .idle
             lastStartFailure = isAudioConflictActive() ? .audioBusy : .audioUnavailable
@@ -495,58 +578,30 @@ import UIKit
     }
 
     @discardableResult
-    private func startForegroundTapIfNeeded() -> Bool {
-        guard foregroundEngine == nil, !isInCall(), !isAudioConflictActive() else {
-            return foregroundEngine != nil
-        }
-        let session = AVAudioSession.sharedInstance()
-        try? session.setCategory(
-            .playAndRecord,
-            mode: .default,
-            options: [.defaultToSpeaker, .allowBluetoothHFP, .allowBluetoothA2DP, .mixWithOthers]
-        )
-        try? session.setActive(true)
-        activatedForegroundSession = true
-
-        let engine = AVAudioEngine()
-        let input = engine.inputNode
-        let format = input.outputFormat(forBus: 0)
-        guard format.channelCount > 0, format.sampleRate > 0 else {
-            deactivateForegroundSessionIfNeeded()
+    private func startForegroundTapIfNeeded(expectedMode: Mode, expectedGeneration: Int) async -> Bool {
+        guard !isInCall(), !isAudioConflictActive() else {
             return false
         }
-
         let processor = self.processor
-        input.installTap(onBus: 0, bufferSize: 2048, format: format) { buffer, _ in
+        let started = await foregroundTap.start { buffer in
             processor.enqueueShared(buffer)
         }
-        do {
-            engine.prepare()
-            try engine.start()
-            foregroundEngine = engine
-            return true
-        } catch {
-            input.removeTap(onBus: 0)
-            deactivateForegroundSessionIfNeeded()
+        guard mode == expectedMode,
+              stateGeneration == expectedGeneration,
+              !isInCall(),
+              !isAudioConflictActive() else {
+            if started {
+                foregroundTap.stop(deactivateSession: !isInCall())
+            }
             return false
         }
+        return started
     }
 
     private func stopForegroundTap() {
-        guard let engine = foregroundEngine else {
-            deactivateForegroundSessionIfNeeded()
-            return
-        }
-        engine.inputNode.removeTap(onBus: 0)
-        engine.stop()
-        foregroundEngine = nil
-        deactivateForegroundSessionIfNeeded()
-    }
-
-    private func deactivateForegroundSessionIfNeeded() {
-        guard activatedForegroundSession, !isInCall() else { return }
-        activatedForegroundSession = false
-        try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+        foregroundTapStartTask?.cancel()
+        foregroundTapStartTask = nil
+        foregroundTap.stop(deactivateSession: !isInCall())
     }
 
     private static func requestSpeechAuthorization() async -> Bool {
@@ -694,6 +749,173 @@ private final class IOSAssistantAudioProcessor: @unchecked Sendable {
         preRoll.append(contentsOf: samples)
         if preRoll.count > preRollLimit {
             preRoll.removeFirst(preRoll.count - preRollLimit)
+        }
+    }
+}
+
+/// Serializes iOS foreground `AVAudioSession` and `AVAudioEngine` tap setup/teardown
+/// on a dedicated background queue so `@MainActor` never blocks on CoreAudio HAL work.
+final class IOSForegroundAudioTapController: @unchecked Sendable {
+    struct Backend: @unchecked Sendable {
+        var start: @Sendable (@escaping @Sendable (AVAudioPCMBuffer) -> Void, @escaping @Sendable () -> Bool) -> Bool
+        var stop: @Sendable (_ deactivateSession: Bool) -> Void
+
+        static func live() -> Backend {
+            final class LiveState: @unchecked Sendable {
+                var engine: AVAudioEngine?
+                var activatedSession = false
+            }
+            let state = LiveState()
+            return Backend(
+                start: { onBuffer, isCurrent in
+                    if state.engine != nil { return true }
+                    let session = AVAudioSession.sharedInstance()
+                    try? session.setCategory(
+                        .playAndRecord,
+                        mode: .default,
+                        options: [.defaultToSpeaker, .allowBluetoothHFP, .allowBluetoothA2DP, .mixWithOthers]
+                    )
+                    try? session.setActive(true)
+                    state.activatedSession = true
+
+                    let engine = AVAudioEngine()
+                    let input = engine.inputNode
+                    let format = input.outputFormat(forBus: 0)
+                    guard format.channelCount > 0, format.sampleRate > 0 else {
+                        if isCurrent(), state.activatedSession {
+                            state.activatedSession = false
+                            try? session.setActive(false, options: .notifyOthersOnDeactivation)
+                        }
+                        return false
+                    }
+
+                    input.installTap(onBus: 0, bufferSize: 2048, format: format) { buffer, _ in
+                        onBuffer(buffer)
+                    }
+                    do {
+                        engine.prepare()
+                        try engine.start()
+                        state.engine = engine
+                        return true
+                    } catch {
+                        input.removeTap(onBus: 0)
+                        if isCurrent(), state.activatedSession {
+                            state.activatedSession = false
+                            try? session.setActive(false, options: .notifyOthersOnDeactivation)
+                        }
+                        return false
+                    }
+                },
+                stop: { deactivateSession in
+                    if let engine = state.engine {
+                        engine.inputNode.removeTap(onBus: 0)
+                        engine.stop()
+                        state.engine = nil
+                    }
+                    if state.activatedSession {
+                        state.activatedSession = false
+                        if deactivateSession {
+                            try? AVAudioSession.sharedInstance().setActive(
+                                false,
+                                options: .notifyOthersOnDeactivation
+                            )
+                        }
+                    }
+                }
+            )
+        }
+    }
+
+    private let queue = DispatchQueue(
+        label: "dev.vsmirn0v.conferenceguest.ios-assistant-audio",
+        qos: .userInitiated
+    )
+    private let lock = NSLock()
+    private let backend: Backend
+    private var operationToken: UInt64 = 0
+    private var runningState = false
+    private var startedOrPending = false
+
+    init(backend: Backend = .live()) {
+        self.backend = backend
+    }
+
+    var isRunning: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return runningState
+    }
+
+    private func isTokenCurrent(_ token: UInt64) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return operationToken == token
+    }
+
+    private func beginStartToken() -> UInt64 {
+        lock.lock()
+        defer { lock.unlock() }
+        operationToken &+= 1
+        startedOrPending = true
+        return operationToken
+    }
+
+    private func finishStart(token: UInt64, started: Bool) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        let stillCurrent = operationToken == token
+        let active = started && stillCurrent
+        if stillCurrent {
+            runningState = active
+            startedOrPending = active
+        }
+        return active
+    }
+
+    private func takeStopTokenIfNeeded() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        guard startedOrPending || runningState else { return false }
+        operationToken &+= 1
+        runningState = false
+        startedOrPending = false
+        return true
+    }
+
+    private func clearRunningState() {
+        lock.lock()
+        runningState = false
+        lock.unlock()
+    }
+
+    func start(onBuffer: @escaping @Sendable (AVAudioPCMBuffer) -> Void) async -> Bool {
+        let token = beginStartToken()
+
+        return await withCheckedContinuation { continuation in
+            queue.async { [weak self] in
+                guard let self, self.isTokenCurrent(token) else {
+                    if let self {
+                        _ = self.finishStart(token: token, started: false)
+                    }
+                    continuation.resume(returning: false)
+                    return
+                }
+                let started = self.backend.start(onBuffer) { [weak self] in
+                    self?.isTokenCurrent(token) ?? false
+                }
+                let active = self.finishStart(token: token, started: started)
+                continuation.resume(returning: active)
+            }
+        }
+    }
+
+    func stop(deactivateSession: Bool) {
+        guard takeStopTokenIfNeeded() else { return }
+
+        let backend = self.backend
+        queue.async { [weak self] in
+            backend.stop(deactivateSession)
+            self?.clearRunningState()
         }
     }
 }

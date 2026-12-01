@@ -851,6 +851,32 @@ import XCTest
         _ = await meeting.detach()
     }
 
+    func testForegroundPrepareDelayCancelsQuickBounceAndPreparesWhenSettled() async throws {
+        var created = 0
+        let module = FakeModule()
+        let engine = SharedAudioEngine(
+            grace: .milliseconds(50),
+            foregroundPrepareDelay: .milliseconds(60),
+            authorized: { true },
+            reportFailedStop: {}
+        ) {
+            created += 1; return module
+        }
+        engine.setForeground(true, microphone: true)
+        try await Task.sleep(for: .milliseconds(15))
+        engine.setForeground(false, microphone: true)
+        try await Task.sleep(for: .milliseconds(90))
+        await engine.waitForWork()
+        XCTAssertEqual(created, 0, "Quick foreground/background bounce must not create or start VPIO")
+        XCTAssertTrue(module.log.isEmpty)
+
+        engine.setForeground(true, microphone: true)
+        try await spin { module.log.contains("prepare-idle") }
+        await engine.waitForWork()
+        XCTAssertEqual(created, 1)
+        XCTAssertEqual(module.log, ["prepare-idle"])
+    }
+
     private func ok(_ value: Bool, _ message: String = "", file: StaticString = #filePath, line: UInt = #line) {
         XCTAssertTrue(value, message, file: file, line: line)
     }

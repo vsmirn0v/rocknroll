@@ -2400,4 +2400,211 @@ final class IOSAssistantTalkTests: XCTestCase {
         XCTAssertFalse(talk.listening, "Cancelling before async capture startup finishes must not leave listening stuck true")
         XCTAssertEqual(speech.mode, .idle)
     }
+
+    func testForegroundTapRunsOffMainActorAndRespectsSettleAndInCallDeactivation() async throws {
+        final class MockTapState: @unchecked Sendable {
+            let lock = NSLock()
+            var startMainThreadFlags: [Bool] = []
+            var stopRecords: [(deactivateSession: Bool, isMainThread: Bool)] = []
+            var active = false
+
+            func recordStart(isMainThread: Bool) {
+                lock.lock()
+                startMainThreadFlags.append(isMainThread)
+                active = true
+                lock.unlock()
+            }
+
+            func recordStop(deactivateSession: Bool, isMainThread: Bool) {
+                lock.lock()
+                let wasActive = active
+                active = false
+                if wasActive {
+                    stopRecords.append((deactivateSession, isMainThread))
+                }
+                lock.unlock()
+            }
+
+            func snapshot() -> (starts: [Bool], stops: [(deactivateSession: Bool, isMainThread: Bool)]) {
+                lock.lock()
+                defer { lock.unlock() }
+                return (startMainThreadFlags, stopRecords)
+            }
+        }
+
+        let state = MockTapState()
+        let tap = IOSForegroundAudioTapController(
+            backend: .init(
+                start: { _, _ in
+                    state.recordStart(isMainThread: Thread.isMainThread)
+                    return true
+                },
+                stop: { deactivateSession in
+                    state.recordStop(deactivateSession: deactivateSession, isMainThread: Thread.isMainThread)
+                }
+            )
+        )
+
+        var foreground = true
+        var inCall = false
+        let speech = IOSAssistantSpeechCoordinator(
+            foregroundTap: tap,
+            wakeStartSettleDelay: .milliseconds(80),
+            routeChangeDebounce: .milliseconds(40)
+        )
+        speech.isTestingEnvironment = false
+        speech.isForegroundActive = { foreground }
+        speech.isInCall = { inCall }
+        speech.isMicrophoneAuthorized = { true }
+        speech.isWakeWordEnabled = { true }
+        speech.isVoicePreviewPlaying = { false }
+
+        // 1. Quick app background before settle delay expires cancels wake tap before start runs.
+        speech.refreshState()
+        XCTAssertEqual(speech.mode, .wakeListening)
+        try await Task.sleep(for: .milliseconds(20))
+        foreground = false
+        speech.refreshState()
+        XCTAssertEqual(speech.mode, .idle)
+        try await Task.sleep(for: .milliseconds(100))
+        XCTAssertEqual(state.snapshot().starts.count, 0, "Quick background bounce should cancel before starting audio hardware")
+
+        // 2. Staying active past settle delay starts off MainActor; entering call stops with deactivateSession == false.
+        foreground = true
+        speech.refreshState()
+        try await Task.sleep(for: .milliseconds(150))
+        let afterStart = state.snapshot()
+        XCTAssertEqual(afterStart.starts, [false], "Foreground tap start must run off MainActor")
+
+        inCall = true
+        speech.refreshState()
+        try await Task.sleep(for: .milliseconds(60))
+        let afterCall = state.snapshot()
+        XCTAssertEqual(afterCall.stops.count, 1)
+        XCTAssertEqual(afterCall.stops.first?.deactivateSession, false, "Transitioning into an active call must not deactivate AVAudioSession")
+        XCTAssertEqual(afterCall.stops.first?.isMainThread, false, "Foreground tap stop must run off MainActor")
+    }
+
+    func testRouteChangeNotificationsCoalesceForegroundTapStart() async throws {
+        final class Counter: @unchecked Sendable {
+            let lock = NSLock()
+            var startCount = 0
+            func increment() -> Int {
+                lock.lock()
+                defer { lock.unlock() }
+                startCount += 1
+                return startCount
+            }
+            var value: Int {
+                lock.lock()
+                defer { lock.unlock() }
+                return startCount
+            }
+        }
+
+        let counter = Counter()
+        var refreshEvalCount = 0
+        let tap = IOSForegroundAudioTapController(
+            backend: .init(
+                start: { _, _ in
+                    _ = counter.increment()
+                    return true
+                },
+                stop: { _ in }
+            )
+        )
+        let speech = IOSAssistantSpeechCoordinator(
+            foregroundTap: tap,
+            wakeStartSettleDelay: .zero,
+            routeChangeDebounce: .milliseconds(60)
+        )
+        speech.isTestingEnvironment = false
+        speech.isForegroundActive = { true }
+        speech.isInCall = { false }
+        speech.isMicrophoneAuthorized = { true }
+        speech.isWakeWordEnabled = {
+            refreshEvalCount += 1
+            return true
+        }
+        speech.isVoicePreviewPlaying = { false }
+
+        speech.startObservingEnvironment()
+        try await Task.sleep(for: .milliseconds(50))
+        XCTAssertEqual(counter.value, 1)
+        let evalsBeforeBurst = refreshEvalCount
+
+        // Burst of 4 route changes must coalesce into a single debounced refreshState() evaluation.
+        for _ in 0..<4 {
+            NotificationCenter.default.post(name: AVAudioSession.routeChangeNotification, object: nil)
+        }
+        try await Task.sleep(for: .milliseconds(140))
+        XCTAssertEqual(counter.value, 1)
+        XCTAssertEqual(refreshEvalCount - evalsBeforeBurst, 1, "Rapid routeChangeNotification burst must coalesce into one refresh")
+    }
+
+    func testPushToTalkCancelledMidStartReturnsFalseAndStopsCleanly() async throws {
+        final class InFlightMock: @unchecked Sendable {
+            let lock = NSLock()
+            let startedBlocking = DispatchSemaphore(value: 0)
+            var events: [String] = []
+            func append(_ event: String) {
+                lock.lock()
+                events.append(event)
+                lock.unlock()
+            }
+            func snapshot() -> [String] {
+                lock.lock()
+                defer { lock.unlock() }
+                return events
+            }
+        }
+
+        let mock = InFlightMock()
+        let tap = IOSForegroundAudioTapController(
+            backend: .init(
+                start: { _, _ in
+                    mock.append("start:begin:\(Thread.isMainThread)")
+                    mock.startedBlocking.signal()
+                    Thread.sleep(forTimeInterval: 0.08)
+                    mock.append("start:end")
+                    return true
+                },
+                stop: { deactivateSession in
+                    mock.append("stop:\(deactivateSession):\(Thread.isMainThread)")
+                }
+            )
+        )
+
+        let speech = IOSAssistantSpeechCoordinator(
+            foregroundTap: tap,
+            wakeStartSettleDelay: .zero,
+            routeChangeDebounce: .zero
+        )
+        speech.isTestingEnvironment = false
+        speech.requestAudioPermissionsOverride = { true }
+        speech.isMicrophoneAuthorized = { true }
+        speech.isWakeWordEnabled = { false }
+        speech.isForegroundActive = { true }
+
+        let pttTask = Task { @MainActor in
+            await speech.beginPushToTalkCapture()
+        }
+
+        // Wait until background backend.start has begun executing.
+        await withCheckedContinuation { continuation in
+            DispatchQueue.global().async {
+                mock.startedBlocking.wait()
+                continuation.resume()
+            }
+        }
+
+        _ = speech.finishPushToTalkCapture()
+        let startedResult = await pttTask.value
+        try await Task.sleep(for: .milliseconds(120))
+
+        XCTAssertFalse(startedResult, "Cancelled mid-flight Push-to-Talk start must return false")
+        XCTAssertEqual(speech.mode, .idle)
+        let events = mock.snapshot()
+        XCTAssertEqual(events, ["start:begin:false", "start:end", "stop:true:false"])
+    }
 }

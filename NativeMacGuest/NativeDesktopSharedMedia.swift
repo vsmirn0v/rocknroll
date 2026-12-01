@@ -8,37 +8,71 @@ import MeetingEngine
 /// App activity AND a visible window are required. Menu-bar residency alone
 /// cannot start sensors. Camera metadata has no capture and retains its barrier.
 @MainActor final class NativeDesktopForegroundMedia {
+    private struct ReadinessDefaultsSnapshot: Equatable {
+        var microphone: String?
+        var camera: String?
+        var headsetMute: Bool
+        var wakeWord: Bool
+        static func current(defaults: UserDefaults = .standard) -> Self {
+            .init(
+                microphone: defaults.string(forKey: NativeDesktopJoinReadinessPolicy.microphoneKey),
+                camera: defaults.string(forKey: NativeDesktopJoinReadinessPolicy.cameraKey),
+                headsetMute: defaults.bool(forKey: "nativeDesktop.headsetMuteControls"),
+                wakeWord: AssistantVoicePreferences.loadWakeWordEnabled(from: defaults)
+            )
+        }
+    }
+
     static let shared = NativeDesktopForegroundMedia()
     private let power = NativeDesktopPowerMonitor()
     private var subscriptions = Set<AnyCancellable>()
     private var started = false
     private var stopped = false
+    private var refreshScheduled = false
+    private var lastDefaults = ReadinessDefaultsSnapshot.current()
     private var metadata: Task<Void, Never>?
     private var updateSuspension: (id: UUID, token: NativeDesktopSharedMedia<GuestSystemAudio>.Suspension)?
     private weak var homeWindow: NSWindow?
     private var foregroundWindowVisible: Bool { NSApp.isActive && homeWindow?.isVisible == true && homeWindow?.isMiniaturized == false }
     func setHomeWindow(_ window: NSWindow) {
         homeWindow = window
-        DispatchQueue.main.async { [weak self] in self?.refresh() }
+        scheduleRefresh()
+    }
+    private func scheduleRefresh() {
+        guard !refreshScheduled else { return }
+        refreshScheduled = true
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.refreshScheduled = false
+            self.refresh()
+        }
     }
     func start() {
         guard !started else { return }; started = true
+        lastDefaults = ReadinessDefaultsSnapshot.current()
         power.start { [weak self] in self?.refresh() }
         for name in [NSApplication.didBecomeActiveNotification, NSApplication.didResignActiveNotification,
                      NSWindow.didBecomeKeyNotification, NSWindow.didResignKeyNotification,
                      NSWindow.didMiniaturizeNotification, NSWindow.didDeminiaturizeNotification,
-                     NSWindow.willCloseNotification, UserDefaults.didChangeNotification] {
-            NotificationCenter.default.publisher(for: name).sink { [weak self] _ in
+                     NSWindow.willCloseNotification] {
+            NotificationCenter.default.publisher(for: name).receive(on: DispatchQueue.main).sink { [weak self] _ in
                 // Visibility notifications can precede the actual state change.
-                DispatchQueue.main.async { self?.refresh() }
+                self?.scheduleRefresh()
             }.store(in: &subscriptions)
         }
+        NotificationCenter.default.publisher(for: UserDefaults.didChangeNotification).receive(on: DispatchQueue.main).sink { [weak self] _ in
+            guard let self else { return }
+            let current = ReadinessDefaultsSnapshot.current()
+            guard current != self.lastDefaults else { return }
+            self.lastDefaults = current
+            self.scheduleRefresh()
+        }.store(in: &subscriptions)
         for name in [AVCaptureDevice.wasConnectedNotification, AVCaptureDevice.wasDisconnectedNotification] {
             NotificationCenter.default.publisher(for: name).sink { [weak self] _ in
                 Task { @MainActor in NativeDesktopCameraMetadataPreparation.shared.invalidate(); self?.refresh() }
             }.store(in: &subscriptions)
         }
-        DispatchQueue.main.async { [weak self] in self?.refresh() }
+        scheduleRefresh()
     }
     func refresh() {
         // Nothing is prepared before launch starts the service (never in tests).

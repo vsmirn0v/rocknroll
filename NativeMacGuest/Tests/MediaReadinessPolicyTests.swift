@@ -45,10 +45,11 @@ import Foundation
         monitor.start { events += 1 }
         expect(reads == 0, "Observation must not poll power")
         expect(monitor.snapshot.pluggedIn, "Injected AC state was not read")
+        expect(monitor.snapshot.pluggedIn && reads == 1, "Repeated reads between notifications must reuse cached snapshot")
         state = .init(pluggedIn: false, lowPowerMode: false); notify?()
-        expect(events == 1 && !monitor.snapshot.pluggedIn, "Battery notification must expose fresh state")
+        expect(events == 1 && !monitor.snapshot.pluggedIn && reads == 2, "Battery notification must expose fresh state")
         state.lowPowerMode = true; notify?()
-        expect(events == 2 && monitor.snapshot.lowPowerMode, "Low Power notification must expose fresh state")
+        expect(events == 2 && monitor.snapshot.lowPowerMode && reads == 3, "Low Power notification must expose fresh state")
         monitor.stop()
         expect(cancellations == 1 && notify == nil, "Stopping meeting observation must remove notifications")
         print("Media readiness: 12 power combinations, preference compatibility and injected notifications passed")

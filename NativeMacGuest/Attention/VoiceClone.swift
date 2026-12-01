@@ -299,7 +299,7 @@ struct StoredClonedVoice: Codable, Equatable {
         guard !gpuDeleting, gpuPrepareTask == nil, gpuInstalled, gpuPreparation != .ready, let gpuModel else { return }
         let folder = listen.folder(gpuModel)
         gpuPreparation = .preparing
-        gpuPrepareTask = Task {
+        gpuPrepareTask = Task(priority: .background) {
             defer { gpuPrepareTask = nil; retireGPUIfANEReady() }
             do {
                 try await gpuEngine.prepare(folder)
@@ -317,10 +317,23 @@ struct StoredClonedVoice: Codable, Equatable {
             if gpuPrepareTask == nil { gpuPreparation = .idle }
             return
         }
-        // Verify the fallback proactively, so a sudden ANE failure does not
-        // first require a cold smoke test before the GPU can be used.
-        guard stored != nil, gpuInstalled, gpuPreparation == .idle else { return }
+        // Only prepare the GPU fallback proactively when ANE is not already ready,
+        // avoiding a heavy MLX Metal compilation/smoke pass on every healthy launch.
+        let aneReady = !deleting && installed && preparation == .ready
+        guard !aneReady, stored != nil, gpuInstalled, gpuPreparation == .idle else { return }
         prepareGPU()
+    }
+
+    private func ensureGPUReadyForFailover() async {
+        guard !gpuReady, !gpuDeleting, gpuInstalled, stored != nil else { return }
+        if gpuPrepareTask == nil, gpuPreparation == .idle {
+            prepareGPU()
+        }
+        if let task = gpuPrepareTask {
+            await withTaskCancellationHandler {
+                await task.value
+            } onCancel: {}
+        }
     }
 
     /// The engine makes the idle check and unload atomic. If synthesis or a
@@ -391,22 +404,27 @@ struct StoredClonedVoice: Codable, Equatable {
 
     /// Verifies persisted readiness at launch, resumes interrupted compilations,
     /// and repairs evicted ANE cache entries automatically within the hourly budget.
-    func maintainAtLaunch() {
-        guard !deleting, prepareTask == nil, verifyTask == nil, installed, let folder = bundleFolder, let identity else { return }
+    @discardableResult
+    func maintainAtLaunch() -> Task<Void, Never>? {
+        guard !deleting, prepareTask == nil, verifyTask == nil, installed, let folder = bundleFolder, let identity else {
+            return prepareTask ?? verifyTask
+        }
         restorePreparation()
         switch preparation {
         case .idle:
             startPreparation(explicitRetry: false, requestedRepair: false, allowCacheRepair: true)
+            return prepareTask
         case .preparing:
-            return
+            return prepareTask
         case .failed:
             if failure?.kind == .interrupted || failure?.kind == .cache {
                 startAutomaticCacheRecovery()
             }
+            return prepareTask
         case .ready:
-            guard !verifiedInProcess else { return }
+            guard !verifiedInProcess else { return nil }
             let receipt = ClonedVoicePreparation.read(folder, identity: identity)
-            verifyTask = Task(priority: .utility) { [weak self] in
+            verifyTask = Task(priority: .background) { [weak self] in
                 guard let self else { return }
                 defer {
                     self.verifyTask = nil
@@ -429,6 +447,7 @@ struct StoredClonedVoice: Codable, Equatable {
                     }
                 }
             }
+            return verifyTask
         }
     }
 
@@ -720,6 +739,9 @@ struct StoredClonedVoice: Codable, Equatable {
             } catch is CancellationError {
                 throw CancellationError()
             } catch {
+                if !self.gpuReady, !Task.isCancelled, !chunkTracking.flag.didEmit {
+                    await ensureGPUReadyForFailover()
+                }
                 if self.gpuReady, !Task.isCancelled, !chunkTracking.flag.didEmit, let gpuFolder = gpuModel.map(listen.folder) {
                     let samples = try await withTaskCancellationHandler {
                         try await gpuEngine.speakZeroShot(prompt, folder: gpuFolder, onChunk: chunkTracking.handler)
@@ -791,6 +813,9 @@ struct StoredClonedVoice: Codable, Equatable {
                 let diagnosis = diagnose(error)
                 if diagnosis.kind == .cache {
                     await router.setReadiness(.unavailable, for: .neuralEngine)
+                    if !self.gpuReady, !Task.isCancelled, !chunkTracking.flag.didEmit, currentTime() < deadline, stored == enrolled {
+                        await ensureGPUReadyForFailover()
+                    }
                     if self.gpuReady, !Task.isCancelled, !chunkTracking.flag.didEmit, currentTime() < deadline, stored == enrolled {
                         probeLog("voice-clone-gpu-failover", ["asset": diagnosis.asset ?? diagnosis.repairAsset ?? ""])
                         defer { startAutomaticCacheRecovery() }

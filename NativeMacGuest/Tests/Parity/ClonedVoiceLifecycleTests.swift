@@ -548,7 +548,7 @@ final class ClonedVoiceLifecycleTests: XCTestCase {
         XCTAssertEqual(requests.map(\.operation), [.prepare])
     }
 
-    func testGPUIsVerifiedBeforeANEFailureAndCanTakeTheNextUtterance() async throws {
+    func testGPUIsNotPreparedWhileANEReadyAndPreparesOnDemandAfterANEFailure() async throws {
         let fixtures = try modelFixture(includeGPU: true)
         let enrolled = StoredClonedVoice(voice: voice, recordedAt: Date(), seconds: 5)
         try JSONEncoder().encode(enrolled).write(to: fixtures.root.appendingPathComponent("voxcpm2-voice.json"))
@@ -556,13 +556,16 @@ final class ClonedVoiceLifecycleTests: XCTestCase {
         try ClonedVoicePreparation(identity: identity, attempt: UUID(), state: .ready, startedAt: Date(), recentStarts: []).write(fixtures.modelFolder)
         let ane = FixtureWorker(pcm: pcm), gpu = FixtureWorker(pcm: pcm)
         let store = fixtures.store(ane, gpuWorker: gpu)
-        try await waitUntil { store.gpuPreparation == .ready }
         XCTAssertEqual(store.preparation, .ready)
-        try await waitUntil { await gpu.stops == 1 }
+        XCTAssertEqual(store.gpuPreparation, .idle, "GPU fallback must stay idle while ANE is ready")
+        try await Task.sleep(nanoseconds: 50_000_000)
+        let initialGPURequests = await gpu.requests
+        XCTAssertTrue(initialGPURequests.isEmpty, "GPU worker must not run at launch when ANE is ready")
         await ane.fail(.runtime("ANE failed"))
         do { _ = try await store.speak("failed request", recordedAt: enrolled.recordedAt); XCTFail("expected ANE failure") }
         catch { XCTAssertEqual(error as? ClonedVoiceWorkerError, .runtime("ANE failed")) }
         guard case .failed = store.preparation else { return XCTFail("ANE failure was not recorded") }
+        try await waitUntil { store.gpuPreparation == .ready }
         let samples = try await store.speak("next request", recordedAt: enrolled.recordedAt)
         XCTAssertEqual(samples, pcm)
         let requests = await gpu.requests
@@ -770,16 +773,17 @@ final class ClonedVoiceLifecycleTests: XCTestCase {
         let gpuPCM = Array(repeating: Float(0.25), count: 4_800)
         let ane = FixtureWorker(pcm: pcm), gpu = FixtureWorker(pcm: gpuPCM)
         let store = fixtures.store(ane, gpuWorker: gpu)
-        try await waitUntil { store.gpuPreparation == .ready }
-        try await waitUntil { await gpu.stops == 1 }
+        XCTAssertEqual(store.gpuPreparation, .idle)
+        let preFailoverGPU = await gpu.requests
+        XCTAssertTrue(preFailoverGPU.isEmpty)
         await ane.enqueue([
             .failure(.diagnosed(.init(kind: .cache, repairAsset: base))),
             .success(.init(repairedAsset: base)),
             .success(.init(samples: pcm))
         ])
-        await gpu.block()
+        await gpu.blockOperation(.speak)
         let firstTask = Task { try await store.speak("hello", recordedAt: enrolled.recordedAt) }
-        try await waitUntil { await gpu.requests.count == 2 }
+        try await waitUntil { await gpu.requests.map(\.operation) == [.prepare, .speak] }
         try await Task.sleep(nanoseconds: 30_000_000)
         let aneDuringGPU = await ane.requests
         XCTAssertEqual(aneDuringGPU.map(\.operation), [.speak], "recovery must wait until the GPU utterance finishes")
@@ -788,7 +792,7 @@ final class ClonedVoiceLifecycleTests: XCTestCase {
         XCTAssertEqual(first, gpuPCM)
         try await waitUntil {
             let stops = await gpu.stops
-            return store.preparation == .ready && stops == 2
+            return store.preparation == .ready && stops == 1
         }
         let aneAfterRecovery = await ane.requests
         XCTAssertEqual(aneAfterRecovery.map(\.operation), [.speak, .prepare])
@@ -884,6 +888,7 @@ final class ClonedVoiceLifecycleTests: XCTestCase {
 private actor FixtureWorker: ClonedVoiceWorkerConnection {
     private let pcm: [Float]
     private var blocked = false
+    private var blockedOperation: ClonedVoiceWire.Request.Operation?
     private var failure: ClonedVoiceWorkerError?
     private var repairedAsset: String?
     private var replies: [Result<ClonedVoiceWorkerOutput, ClonedVoiceWorkerError>] = []
@@ -896,6 +901,8 @@ private actor FixtureWorker: ClonedVoiceWorkerConnection {
 
     func block() { blocked = true }
 
+    func blockOperation(_ operation: ClonedVoiceWire.Request.Operation?) { blockedOperation = operation }
+
     func fail(_ error: ClonedVoiceWorkerError) { failure = error }
 
     func succeed(repairedAsset: String? = nil) { failure = nil; self.repairedAsset = repairedAsset }
@@ -906,6 +913,7 @@ private actor FixtureWorker: ClonedVoiceWorkerConnection {
 
     func release() {
         blocked = false
+        blockedOperation = nil
         resume?.resume()
         resume = nil
     }
@@ -922,7 +930,7 @@ private actor FixtureWorker: ClonedVoiceWorkerConnection {
                 onProgress?(item)
             }
         }
-        if blocked { await withCheckedContinuation { resume = $0 } }
+        if blocked || blockedOperation == request.operation { await withCheckedContinuation { resume = $0 } }
         if !replies.isEmpty { return try replies.removeFirst().get() }
         if let failure { throw failure }
         return .init(samples: request.operation == .speak ? pcm : nil, repairedAsset: repairedAsset)

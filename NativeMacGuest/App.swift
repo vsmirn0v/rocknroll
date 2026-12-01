@@ -278,11 +278,15 @@ struct NativeGuestApplication {
         launched = true
         // The speech model's first load after launch is slow (Neural Engine preparation);
         // doing it now, after the window is up, makes the first meeting's transcript start at once.
-        Task { @MainActor in
+        Task(priority: .utility) { @MainActor in
             try? await Task.sleep(for: .seconds(3))
+            // Wait for any in-flight foreground mic preparation to settle before warming models.
+            if SharedAudioEngine.enabledAtLaunch {
+                await SharedAudioEngine.shared.waitForWork()
+            }
             // An app or macOS update or cache eviction makes Core AI compile the cloned voice again; verify and heal in the background.
             if UserDefaults.standard.string(forKey: AttentionStore.voiceEngineKey) == VoiceEngine.cloned.rawValue {
-                VoiceCloneStore.shared.maintainAtLaunch()
+                await VoiceCloneStore.shared.maintainAtLaunch()?.value
             }
             let listen = ListenModelStore.shared
             guard listen.ready, let model = listen.recognizerModel() else { return }

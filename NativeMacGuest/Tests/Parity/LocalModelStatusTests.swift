@@ -486,4 +486,31 @@ import XCTest
         XCTAssertLessThanOrEqual(snapshot.available, snapshot.total)
         XCTAssertGreaterThanOrEqual(snapshot.used, snapshot.total - snapshot.available)
     }
+
+    func testUnrelatedAttentionChangesDoNotChurnStatusStoreWhileVoiceEngineAndPushToTalkUpdate() async throws {
+        let listen = listenStore(models: [], enabled: false)
+        let (_, voice) = try voiceFixtures()
+        let attention = attentionStore(voiceEngine: .system)
+        let store = statusStore(listen: listen, voice: voice, attention: attention)
+        var changes = 0
+        let sub = store.objectWillChange.sink { _ in changes += 1 }
+        defer { sub.cancel() }
+
+        attention.wakeWordEnabled.toggle()
+        try await Task.sleep(for: .milliseconds(30))
+        XCTAssertEqual(changes, 0, "Unrelated AttentionStore properties must not trigger LocalModelStatusStore updates")
+
+        attention.voiceEngine = .personal
+        for _ in 0..<20 where changes == 0 {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertGreaterThan(changes, 0, "VoiceEngine change must update LocalModelStatusStore")
+        let afterVoiceEngine = changes
+
+        attention.pushToTalk = true
+        for _ in 0..<20 where changes == afterVoiceEngine {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertGreaterThan(changes, afterVoiceEngine, "pushToTalk change must update LocalModelStatusStore")
+    }
 }

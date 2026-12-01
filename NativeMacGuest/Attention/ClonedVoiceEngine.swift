@@ -112,7 +112,7 @@ actor ClonedVoiceEngine {
         }
         let generation = runtimeState.generation
         let request = ClonedVoiceWire.Request(operation: .verify, folder: standardized)
-        let task = Task<ClonedVoiceWorkerOutput, Error>(priority: .utility) {
+        let task = Task<ClonedVoiceWorkerOutput, Error>(priority: .background) {
             guard runtimeState.generation == generation, stopping == nil else { throw ClonedVoiceWorkerError.stopped }
             let probe = try connect()
             worker = probe
@@ -230,7 +230,7 @@ actor ClonedVoiceEngine {
         runtimeState.activeSpeeches = request.operation == .speak ? 1 : 0
         publish()
 
-        let priority: TaskPriority = request.operation == .prepare ? .utility : .userInitiated
+        let priority: TaskPriority = request.operation == .prepare ? .background : .userInitiated
         let task = Task(priority: priority) {
             guard runtimeState.generation == generation, stopping == nil else { throw ClonedVoiceWorkerError.stopped }
             do {

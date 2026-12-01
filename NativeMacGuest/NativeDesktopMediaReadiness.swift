@@ -59,18 +59,69 @@ private final class NativeDesktopPowerCallback {
 /// notifications trigger a fresh read without polling or changing system power.
 @MainActor final class NativeDesktopPowerMonitor {
     typealias Observe = @MainActor (@escaping @MainActor () -> Void) -> (() -> Void)
-    private let read: () -> NativeDesktopPowerSnapshot
+    private static let queue = DispatchQueue(label: "native-desktop.power", qos: .utility)
+    private let injectedRead: (() -> NativeDesktopPowerSnapshot)?
     private let observe: Observe
     private var cancel: (() -> Void)?
-    var snapshot: NativeDesktopPowerSnapshot { read() }
+    private var cachedSnapshot: NativeDesktopPowerSnapshot?
+    private var changedHandler: (@MainActor () -> Void)?
+    private var readGeneration: UInt64 = 0
 
-    init(read: @escaping () -> NativeDesktopPowerSnapshot = NativeDesktopPowerSnapshot.current,
-         observe: @escaping Observe = NativeDesktopPowerMonitor.observeSystem) {
-        self.read = read; self.observe = observe
+    var snapshot: NativeDesktopPowerSnapshot {
+        if let cachedSnapshot { return cachedSnapshot }
+        if let injectedRead {
+            let value = injectedRead()
+            cachedSnapshot = value
+            return value
+        }
+        return NativeDesktopPowerSnapshot(pluggedIn: false, lowPowerMode: ProcessInfo.processInfo.isLowPowerModeEnabled)
     }
-    func start(_ changed: @escaping @MainActor () -> Void) { stop(); cancel = observe(changed) }
-    func stop() { cancel?(); cancel = nil }
+
+    init(read: (() -> NativeDesktopPowerSnapshot)? = nil,
+         observe: @escaping Observe = NativeDesktopPowerMonitor.observeSystem) {
+        self.injectedRead = read; self.observe = observe
+    }
+
+    func start(_ changed: @escaping @MainActor () -> Void) {
+        stop()
+        changedHandler = changed
+        if injectedRead != nil {
+            cancel = observe { [weak self] in
+                guard let self else { return }
+                self.cachedSnapshot = nil
+                changed()
+            }
+        } else {
+            cancel = observe { [weak self] in
+                self?.refreshAsync(alwaysNotify: true)
+            }
+            refreshAsync(alwaysNotify: false)
+        }
+    }
+
+    func stop() {
+        cancel?(); cancel = nil
+        changedHandler = nil
+        readGeneration &+= 1
+    }
+
     deinit { cancel?() }
+
+    private func refreshAsync(alwaysNotify: Bool) {
+        readGeneration &+= 1
+        let generation = readGeneration
+        Self.queue.async { [weak self] in
+            let next = NativeDesktopPowerSnapshot.current()
+            Task { @MainActor [weak self] in
+                guard let self, self.readGeneration == generation else { return }
+                let changed = self.cachedSnapshot != next
+                self.cachedSnapshot = next
+                if alwaysNotify || changed {
+                    self.changedHandler?()
+                }
+            }
+        }
+    }
 
     private static func observeSystem(_ changed: @escaping @MainActor () -> Void) -> (() -> Void) {
         let callback = NativeDesktopPowerCallback(changed)

@@ -72,12 +72,16 @@ struct MacAudioSnapshot: Equatable {
 @MainActor
 protocol MacAudioHardware: AnyObject {
     func snapshot() throws -> MacAudioSnapshot
+    func readSnapshotAsync(_ completion: @escaping @Sendable @MainActor (Result<MacAudioSnapshot, Error>) -> Void)
     func validationState(for id: UInt32, direction: MacAudioDirection) throws -> (canSelect: Bool, selectedID: UInt32)
     func select(_ id: UInt32, for direction: MacAudioDirection) throws
     func observe(_ changed: @escaping @MainActor () -> Void)
 }
 
 extension MacAudioHardware {
+    func readSnapshotAsync(_ completion: @escaping @Sendable @MainActor (Result<MacAudioSnapshot, Error>) -> Void) {
+        completion(Result { try snapshot() })
+    }
     func validationState(for id: UInt32, direction: MacAudioDirection) throws -> (canSelect: Bool, selectedID: UInt32) {
         let current = try snapshot()
         return (
@@ -97,32 +101,65 @@ final class MacAudioDevices {
     @Published private(set) var snapshot = MacAudioSnapshot()
     @Published private(set) var unavailable = false
     private let hardware: MacAudioHardware?
-    private var refreshTask: Task<Void, Never>?
+    private var debounceTask: Task<Void, Never>?
+    private var refreshGeneration: UInt64 = 0
 
     init(isMac: Bool = ProcessInfo.processInfo.isiOSAppOnMac, hardware: MacAudioHardware? = nil) {
+        let isDefaultHardware = hardware == nil
         self.hardware = isMac ? (hardware ?? MacCoreAudioHardware()) : nil
         self.hardware?.observe { [weak self] in self?.scheduleRefresh() }
-        refresh()
+        if isDefaultHardware {
+            refreshAsync()
+        } else {
+            refresh()
+        }
     }
 
     private func scheduleRefresh() {
-        guard refreshTask == nil else { return }
-        refreshTask = Task { @MainActor [weak self] in
+        debounceTask?.cancel()
+        debounceTask = Task { @MainActor [weak self] in
+            // VPIO aggregate device setup/teardown emits bursts of dev# HAL notifications;
+            // coalesce them before enumerating devices off the main thread.
+            do { try await Task.sleep(for: .milliseconds(200)) } catch { return }
             guard let self else { return }
-            self.refreshTask = nil
-            self.refresh()
+            self.debounceTask = nil
+            self.refreshAsync()
+        }
+    }
+
+    private func apply(_ result: Result<MacAudioSnapshot, Error>) {
+        switch result {
+        case .success(let current):
+            if snapshot != current { snapshot = current }
+            if unavailable { unavailable = false }
+        case .failure:
+            if snapshot != MacAudioSnapshot() { snapshot = MacAudioSnapshot() }
+            if !unavailable { unavailable = true }
+        }
+    }
+
+    private func refreshAsync() {
+        guard let hardware else {
+            if !unavailable { unavailable = true }
+            return
+        }
+        refreshGeneration &+= 1
+        let generation = refreshGeneration
+        hardware.readSnapshotAsync { [weak self] result in
+            guard let self, self.refreshGeneration == generation else { return }
+            self.apply(result)
         }
     }
 
     func refresh() {
+        debounceTask?.cancel()
+        debounceTask = nil
+        refreshGeneration &+= 1
         do {
             guard let hardware else { unavailable = true; return }
-            let current = try hardware.snapshot()
-            if snapshot != current { snapshot = current }
-            if unavailable { unavailable = false }
+            apply(.success(try hardware.snapshot()))
         } catch {
-            if snapshot != MacAudioSnapshot() { snapshot = MacAudioSnapshot() }
-            if !unavailable { unavailable = true }
+            apply(.failure(error))
         }
     }
 
@@ -132,14 +169,14 @@ final class MacAudioDevices {
         // selected from a stale popup, nor an input-only device used as output.
         let state = try hardware.validationState(for: id, direction: direction)
         guard state.canSelect else {
-            refresh()
+            refreshAsync()
             throw MacAudioError.unavailable
         }
-        guard state.selectedID != id else { refresh(); return }
+        guard state.selectedID != id else { refreshAsync(); return }
         try hardware.select(id, for: direction)
         // HAL setters may complete asynchronously. Checkmarks follow observed
         // state, never an optimistic selection that could fail to take effect.
-        refresh()
+        refreshAsync()
     }
 }
 
@@ -152,7 +189,7 @@ enum MacAudioError: Error {
 /// omits the HAL declarations. Resolve their exact C ABI only on Mac; do not
 /// load or change hardware on iOS.
 @MainActor
-private final class MacCoreAudioHardware: MacAudioHardware {
+private final class MacCoreAudioHardware: MacAudioHardware, @unchecked Sendable {
     typealias Size = @convention(c) (UInt32, UnsafeRawPointer, UInt32,
         UnsafeRawPointer?, UnsafeMutablePointer<UInt32>) -> OSStatus
     typealias Get = @convention(c) (UInt32, UnsafeRawPointer, UInt32,
@@ -163,16 +200,17 @@ private final class MacCoreAudioHardware: MacAudioHardware {
     typealias Observe = @convention(c) (UInt32, UnsafeRawPointer,
         OpaquePointer?, Listener) -> OSStatus
 
-    private let handle: UnsafeMutableRawPointer
-    private let size: Size
-    private let get: Get
-    private let set: Write
-    private let addListener: Observe
-    private let removeListener: Observe
+    nonisolated private let halQueue = DispatchQueue(label: "native-guest.mac-audio-hal", qos: .utility)
+    nonisolated(unsafe) private let handle: UnsafeMutableRawPointer
+    nonisolated private let size: Size
+    nonisolated private let get: Get
+    nonisolated private let set: Write
+    nonisolated private let addListener: Observe
+    nonisolated private let removeListener: Observe
     private var listener: Listener?
     private var observed: [MacAudioPropertyAddress] = []
-    private let system: UInt32 = 1 // kAudioObjectSystemObject
-    private let devicesSelector: UInt32 = 0x64657623 // dev#
+    nonisolated private let system: UInt32 = 1 // kAudioObjectSystemObject
+    nonisolated private let devicesSelector: UInt32 = 0x64657623 // dev#
 
     init?() {
         #if !os(macOS)
@@ -204,6 +242,17 @@ private final class MacCoreAudioHardware: MacAudioHardware {
     }
 
     func snapshot() throws -> MacAudioSnapshot {
+        try halQueue.sync { try readSnapshotSync() }
+    }
+
+    func readSnapshotAsync(_ completion: @escaping @Sendable @MainActor (Result<MacAudioSnapshot, Error>) -> Void) {
+        halQueue.async {
+            let result = Result { try self.readSnapshotSync() }
+            Task { @MainActor in completion(result) }
+        }
+    }
+
+    nonisolated private func readSnapshotSync() throws -> MacAudioSnapshot {
         var address = property(devicesSelector)
         var byteCount: UInt32 = 0
         try check(size(system, &address, 0, nil, &byteCount))
@@ -229,19 +278,23 @@ private final class MacCoreAudioHardware: MacAudioHardware {
     }
 
     func validationState(for id: UInt32, direction: MacAudioDirection) throws -> (canSelect: Bool, selectedID: UInt32) {
-        let selectedID = try number(system, direction.defaultSelector)
-        guard id != 0,
-              (try? number(id, 0x6C69766E /* livn */)) == 1,
-              (try? number(id, 0x64666C74 /* dflt */, scope: direction.scope)) == 1 else {
-            return (canSelect: false, selectedID: selectedID)
+        try halQueue.sync {
+            let selectedID = try number(system, direction.defaultSelector)
+            guard id != 0,
+                  (try? number(id, 0x6C69766E /* livn */)) == 1,
+                  (try? number(id, 0x64666C74 /* dflt */, scope: direction.scope)) == 1 else {
+                return (canSelect: false, selectedID: selectedID)
+            }
+            return (canSelect: true, selectedID: selectedID)
         }
-        return (canSelect: true, selectedID: selectedID)
     }
 
     func select(_ id: UInt32, for direction: MacAudioDirection) throws {
-        var address = property(direction.defaultSelector)
-        var value = id
-        try check(set(system, &address, 0, nil, UInt32(MemoryLayout.size(ofValue: value)), &value))
+        try halQueue.sync {
+            var address = property(direction.defaultSelector)
+            var value = id
+            try check(set(system, &address, 0, nil, UInt32(MemoryLayout.size(ofValue: value)), &value))
+        }
     }
 
     func observe(_ changed: @escaping @MainActor () -> Void) {
@@ -254,13 +307,13 @@ private final class MacCoreAudioHardware: MacAudioHardware {
         }
     }
 
-    private func property(_ selector: UInt32,
-                          scope: UInt32 = 0x676C6F62 /* glob */) -> MacAudioPropertyAddress {
+    nonisolated private func property(_ selector: UInt32,
+                                      scope: UInt32 = 0x676C6F62 /* glob */) -> MacAudioPropertyAddress {
         MacAudioPropertyAddress(mSelector: selector, mScope: scope, mElement: 0)
     }
 
-    private func number(_ id: UInt32, _ selector: UInt32,
-                        scope: UInt32 = 0x676C6F62 /* glob */) throws -> UInt32 {
+    nonisolated private func number(_ id: UInt32, _ selector: UInt32,
+                                    scope: UInt32 = 0x676C6F62 /* glob */) throws -> UInt32 {
         var address = property(selector, scope: scope)
         var value: UInt32 = 0
         var count = UInt32(MemoryLayout.size(ofValue: value))
@@ -269,7 +322,7 @@ private final class MacCoreAudioHardware: MacAudioHardware {
         return value
     }
 
-    private func name(_ id: UInt32) throws -> String {
+    nonisolated private func name(_ id: UInt32) throws -> String {
         var address = property(0x6C6E616D /* lnam */)
         var value: Unmanaged<CFString>?
         var count = UInt32(MemoryLayout.size(ofValue: value))
@@ -279,7 +332,7 @@ private final class MacCoreAudioHardware: MacAudioHardware {
         return value.takeRetainedValue() as String
     }
 
-    private func check(_ status: OSStatus) throws {
+    nonisolated private func check(_ status: OSStatus) throws {
         if status != noErr { throw MacAudioError.status(status) }
     }
 }

@@ -93,6 +93,8 @@ struct LocalModelStatusSnapshot: Equatable, Sendable {
     private var memory = LocalModelMemoryRuntimeState()
     private var subscriptions = Set<AnyCancellable>()
     private var systemTask: Task<Void, Never>?
+    private var cachedLastKnownRecords: [String: ModelMemoryRecord]
+    private var rebuildScheduled = false
 
     init(store: AttentionStore, listen: ListenModelStore = .shared, voice: VoiceCloneStore = .shared,
          speechRecognizer: LocalSpeechRecognizer = .shared, voiceEngine: ClonedVoiceEngine = .shared,
@@ -104,6 +106,7 @@ struct LocalModelStatusSnapshot: Equatable, Sendable {
         self.speechRecognizer = speechRecognizer
         self.voiceEngine = voiceEngine
         self.memoryTracker = memoryTracker
+        self.cachedLastKnownRecords = Self.lastKnownRecords(from: defaults)
         speechStatus = .init(role: .speech, title: L("Speech recognition"), modelName: nil, readiness: .off,
                              residency: .notApplicable, computePath: .init(summary: "", detail: ""), memory: nil,
                              memoryContended: false)
@@ -186,28 +189,43 @@ struct LocalModelStatusSnapshot: Equatable, Sendable {
     private func subscribe() {
         listenStore.objectWillChange.receive(on: DispatchQueue.main).sink { [weak self] _ in
             self?.pruneLastKnownRecords()
-            self?.rebuildStatuses()
+            self?.scheduleRebuild()
         }.store(in: &subscriptions)
-        voiceStore.objectWillChange.receive(on: DispatchQueue.main).sink { [weak self] _ in self?.rebuildStatuses() }.store(in: &subscriptions)
-        attentionStore.objectWillChange.receive(on: DispatchQueue.main).sink { [weak self] _ in self?.rebuildStatuses() }.store(in: &subscriptions)
+        voiceStore.objectWillChange.receive(on: DispatchQueue.main).sink { [weak self] _ in self?.scheduleRebuild() }.store(in: &subscriptions)
+        attentionStore.$voiceEngine.removeDuplicates().dropFirst().receive(on: DispatchQueue.main).sink { [weak self] _ in
+            self?.scheduleRebuild()
+        }.store(in: &subscriptions)
+        attentionStore.$pushToTalk.removeDuplicates().dropFirst().receive(on: DispatchQueue.main).sink { [weak self] _ in
+            self?.scheduleRebuild()
+        }.store(in: &subscriptions)
         speechRecognizer.runtime.receive(on: DispatchQueue.main).sink { [weak self] snapshot in
             self?.speechRuntime = snapshot
-            self?.rebuildStatuses()
+            self?.scheduleRebuild()
         }.store(in: &subscriptions)
         voiceEngine.runtime.receive(on: DispatchQueue.main).sink { [weak self] snapshot in
             self?.voiceRuntime = snapshot
-            self?.rebuildStatuses()
+            self?.scheduleRebuild()
         }.store(in: &subscriptions)
         voiceStore.gpuRuntime.receive(on: DispatchQueue.main).sink { [weak self] snapshot in
             self?.gpuVoiceRuntime = snapshot
-            self?.rebuildStatuses()
+            self?.scheduleRebuild()
         }.store(in: &subscriptions)
         memoryTracker.runtime.receive(on: DispatchQueue.main).sink { [weak self] state in
             self?.memory = state
             self?.persistLiveEstimates()
-            self?.rebuildStatuses()
+            self?.scheduleRebuild()
         }.store(in: &subscriptions)
         pruneLastKnownRecords()
+    }
+
+    private func scheduleRebuild() {
+        guard !rebuildScheduled else { return }
+        rebuildScheduled = true
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.rebuildScheduled = false
+            self.rebuildStatuses()
+        }
     }
 
     // MARK: Last-known estimates
@@ -231,7 +249,7 @@ struct LocalModelStatusSnapshot: Equatable, Sendable {
     /// when the measured model is the configured one, so a switched selection
     /// never inherits another model's figure.
     private func persistLiveEstimates() {
-        var records = Self.lastKnownRecords(from: defaults)
+        var records = cachedLastKnownRecords
         var changed = false
         func record(_ estimate: ModelMemoryEstimate, for key: String) {
             guard records[key]?.measuredAt != estimate.measuredAt || records[key]?.bytes != estimate.bytes else { return }
@@ -247,21 +265,25 @@ struct LocalModelStatusSnapshot: Equatable, Sendable {
            let folder = voiceStore.bundleFolder, voiceRuntime.folder == folder {
             record(estimate, for: "voice:\(model.id)")
         }
-        if changed { Self.writeLastKnownRecords(records, to: defaults) }
+        if changed {
+            cachedLastKnownRecords = records
+            Self.writeLastKnownRecords(records, to: defaults)
+        }
     }
 
     /// Records whose model no longer exists in the catalog (e.g. deleted or
     /// removed by a catalog update) are dropped.
     private func pruneLastKnownRecords() {
-        var records = Self.lastKnownRecords(from: defaults)
+        let records = cachedLastKnownRecords
         let known = Set(listenStore.catalog.models.map(\.id))
         let kept = records.filter { element in
             guard let id = element.key.split(separator: ":", maxSplits: 1).last.map(String.init) else { return false }
             return known.contains(id)
         }
         guard kept.count != records.count else { return }
-        records = Dictionary(uniqueKeysWithValues: kept.map { ($0.key, $0.value) })
-        Self.writeLastKnownRecords(records, to: defaults)
+        let pruned = Dictionary(uniqueKeysWithValues: kept.map { ($0.key, $0.value) })
+        cachedLastKnownRecords = pruned
+        Self.writeLastKnownRecords(pruned, to: defaults)
     }
 
     private func lastKnownEstimate(for role: LocalModelMemoryRole) -> ModelMemoryRecord? {
@@ -271,7 +293,7 @@ struct LocalModelStatusSnapshot: Equatable, Sendable {
         case .voice: id = voiceStore.model?.id
         }
         guard let id else { return nil }
-        return Self.lastKnownRecords(from: defaults)["\(role.rawValue):\(id)"]
+        return cachedLastKnownRecords["\(role.rawValue):\(id)"]
     }
 
     private func isManaged(_ readiness: LocalModelReadiness) -> Bool {
@@ -316,8 +338,10 @@ struct LocalModelStatusSnapshot: Equatable, Sendable {
     }
 
     private func rebuildStatuses() {
-        speechStatus = makeSpeechStatus()
-        voiceStatus = makeVoiceStatus()
+        let nextSpeech = makeSpeechStatus()
+        if speechStatus != nextSpeech { speechStatus = nextSpeech }
+        let nextVoice = makeVoiceStatus()
+        if voiceStatus != nextVoice { voiceStatus = nextVoice }
     }
 
     private func makeSpeechStatus() -> LocalModelStatusSnapshot {

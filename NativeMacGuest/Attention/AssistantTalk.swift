@@ -972,48 +972,110 @@ enum AssistantHeadphoneRoute {
     }
 }
 
-/// Refreshes the settings row when the default output device changes, and when that device's jack changes.
-@MainActor final class HeadphoneOutputMonitor: ObservableObject {
-    @Published private(set) var output: AssistantHeadphoneRoute.Snapshot?
-    private var listener: AudioObjectPropertyListenerBlock?
+private final class HeadphoneOutputHALObserver: @unchecked Sendable {
+    private let queue = DispatchQueue(label: "attention.headphone-route", qos: .utility)
     private var defaultAddress = AudioObjectPropertyAddress(mSelector: kAudioHardwarePropertyDefaultOutputDevice,
         mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
     private var sourceAddress = AudioObjectPropertyAddress(mSelector: kAudioDevicePropertyDataSource,
         mScope: kAudioDevicePropertyScopeOutput, mElement: kAudioObjectPropertyElementMain)
+    private var listener: AudioObjectPropertyListenerBlock?
     private var watchedDevice: AudioDeviceID = 0
+    private var pendingRefresh: DispatchWorkItem?
+    private var stopped = false
+    private let onUpdate: @MainActor (AssistantHeadphoneRoute.Snapshot?) -> Void
 
-    init() {
-        let block: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
-            Task { @MainActor in self?.refresh() }
+    init(onUpdate: @escaping @MainActor (AssistantHeadphoneRoute.Snapshot?) -> Void) {
+        self.onUpdate = onUpdate
+    }
+
+    func start() {
+        queue.async { [self] in
+            guard !stopped, listener == nil else { return }
+            let block: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
+                self?.scheduleDebouncedRefresh()
+            }
+            listener = block
+            AudioObjectAddPropertyListenerBlock(AudioObjectID(kAudioObjectSystemObject), &defaultAddress, queue, block)
+            readAndWatch()
         }
-        listener = block
-        AudioObjectAddPropertyListenerBlock(AudioObjectID(kAudioObjectSystemObject), &defaultAddress, DispatchQueue.main, block)
-        refresh()
     }
 
     func refresh() {
+        queue.async { [self] in
+            guard !stopped else { return }
+            pendingRefresh?.cancel()
+            pendingRefresh = nil
+            readAndWatch()
+        }
+    }
+
+    func invalidate() {
+        queue.async { [self] in
+            stopped = true
+            pendingRefresh?.cancel()
+            pendingRefresh = nil
+            guard let listener else { return }
+            AudioObjectRemovePropertyListenerBlock(AudioObjectID(kAudioObjectSystemObject), &defaultAddress, queue, listener)
+            if watchedDevice != 0 {
+                AudioObjectRemovePropertyListenerBlock(watchedDevice, &sourceAddress, queue, listener)
+                watchedDevice = 0
+            }
+            self.listener = nil
+        }
+    }
+
+    private func scheduleDebouncedRefresh() {
+        guard !stopped else { return }
+        pendingRefresh?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, !self.stopped else { return }
+            self.pendingRefresh = nil
+            self.readAndWatch()
+        }
+        pendingRefresh = work
+        queue.asyncAfter(deadline: .now() + .milliseconds(150), execute: work)
+    }
+
+    private func readAndWatch() {
+        guard !stopped else { return }
         let next = AssistantHeadphoneRoute.outputDevice()
-        if output != next { output = next }
         watchSource(of: next?.deviceID ?? 0)
+        let onUpdate = self.onUpdate
+        Task { @MainActor in onUpdate(next) }
     }
 
     private func watchSource(of device: AudioDeviceID) {
         guard let listener else { return }
         if watchedDevice != 0, watchedDevice != device {
-            AudioObjectRemovePropertyListenerBlock(watchedDevice, &sourceAddress, DispatchQueue.main, listener)
+            AudioObjectRemovePropertyListenerBlock(watchedDevice, &sourceAddress, queue, listener)
             watchedDevice = 0
         }
         guard device != 0, device != watchedDevice else { return }
-        AudioObjectAddPropertyListenerBlock(device, &sourceAddress, DispatchQueue.main, listener)
+        AudioObjectAddPropertyListenerBlock(device, &sourceAddress, queue, listener)
         watchedDevice = device
+    }
+}
+
+/// Refreshes the settings row when the default output device changes, and when that device's jack changes.
+@MainActor final class HeadphoneOutputMonitor: ObservableObject {
+    @Published private(set) var output: AssistantHeadphoneRoute.Snapshot?
+    private var observer: HeadphoneOutputHALObserver?
+
+    init() {
+        let observer = HeadphoneOutputHALObserver { [weak self] next in
+            guard let self else { return }
+            if self.output != next { self.output = next }
+        }
+        self.observer = observer
+        observer.start()
+    }
+
+    func refresh() {
+        observer?.refresh()
     }
 
     deinit {
-        guard let listener else { return }
-        AudioObjectRemovePropertyListenerBlock(AudioObjectID(kAudioObjectSystemObject), &defaultAddress, DispatchQueue.main, listener)
-        if watchedDevice != 0 {
-            AudioObjectRemovePropertyListenerBlock(watchedDevice, &sourceAddress, DispatchQueue.main, listener)
-        }
+        observer?.invalidate()
     }
 }
 
