@@ -2,6 +2,16 @@
   "schemaVersion": 1,
   "mac": [
     {
+      "build": 175,
+      "version": "0.3.0",
+      "channel": "beta",
+      "date": "2026-12-01",
+      "commit": "7ddc729f",
+      "items": [
+        "Make leaving a Mac meeting instant by dismissing the meeting UI immediately while network and audio teardown finish in the background, and stop blocking leave on synchronous foreground audio engine recreation."
+      ]
+    },
+    {
       "build": 174,
       "version": "0.3.0",
       "channel": "beta",
@@ -1063,6 +1073,17 @@
     }
   ],
   "ios": [
+    {
+      "build": 182,
+      "version": "0.2.0",
+      "channel": "beta",
+      "date": "2026-12-01",
+      "commit": "7ddc729f",
+      "items": [
+        "Show immediate haptic, row-level spinner, and cancelable joining status banner on iOS as soon as you tap a meeting, preventing accidental double-taps.",
+        "Open the iOS call screen immediately for saved Favorites, Recent rooms, and Calendar meetings without blocking on protocol discovery probes."
+      ]
+    },
     {
       "build": 181,
       "version": "0.2.0",
