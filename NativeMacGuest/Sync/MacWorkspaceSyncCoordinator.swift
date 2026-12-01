@@ -1234,17 +1234,43 @@ final class MacWorkspaceSyncCoordinator: ObservableObject {
                 }
             }
         }
-        var doc = replica.workspaceDoc
-        var report = doc.mergeLibraryRecords(changes.records)
-        report.changedSessions.formUnion(doc.inferCalendarAssociations())
-        let drafts = Set(doc.sessions.keys.filter { notes.draft(sessionID: $0)?.isDirty == true })
-        let redirects = doc.coalesceOverlappingSessions(excludingSessions: drafts) { roomIdentity in
-            guard let roomIdentity else { return nil }
-            return roomModes[roomIdentity.workspaceFolded]
+        let roomModesSnapshot = roomModes
+        let revisionBeforeMerge = replicaRevision
+        let baseDoc = replica.workspaceDoc
+        let incomingRecords = changes.records
+        let draftsBefore = Set(baseDoc.sessions.keys.filter { notes.draft(sessionID: $0)?.isDirty == true })
+        let detachedMerge = await Task.detached(priority: .utility) { () -> (doc: MeetingWorkspaceSyncDocument, report: MeetingWorkspaceSyncDocument.LibraryMergeOutcome, redirects: [(loser: UUID, winner: UUID)]) in
+            var workingDoc = baseDoc
+            var report = workingDoc.mergeLibraryRecords(incomingRecords)
+            report.changedSessions.formUnion(workingDoc.inferCalendarAssociations())
+            let redirects = workingDoc.coalesceOverlappingSessions(excludingSessions: draftsBefore) { roomIdentity in
+                guard let roomIdentity else { return nil }
+                return roomModesSnapshot[roomIdentity.workspaceFolded]
+            }
+            return (workingDoc, report, redirects)
+        }.value
+
+        let currentDrafts = Set(replica.workspaceDoc.sessions.keys.filter { notes.draft(sessionID: $0)?.isDirty == true })
+        let doc: MeetingWorkspaceSyncDocument
+        var report: MeetingWorkspaceSyncDocument.LibraryMergeOutcome
+        let redirects: [(loser: UUID, winner: UUID)]
+        if replicaRevision == revisionBeforeMerge && currentDrafts == draftsBefore {
+            doc = detachedMerge.doc
+            report = detachedMerge.report
+            redirects = detachedMerge.redirects
+        } else {
+            var workingDoc = replica.workspaceDoc
+            report = workingDoc.mergeLibraryRecords(incomingRecords)
+            report.changedSessions.formUnion(workingDoc.inferCalendarAssociations())
+            redirects = workingDoc.coalesceOverlappingSessions(excludingSessions: currentDrafts) { roomIdentity in
+                guard let roomIdentity else { return nil }
+                return roomModesSnapshot[roomIdentity.workspaceFolded]
+            }
+            doc = workingDoc
         }
         // Cloud fetch can finish while a source note is being edited. Keep the old
         // token and document so the normal note-save notification can retry safely.
-        guard !drafts.contains(where: {
+        guard !currentDrafts.contains(where: {
             doc.resolveCanonicalSessionID(for: $0) != replica.workspaceDoc.resolveCanonicalSessionID(for: $0)
         }) else { throw DeferredHistoryMerge.unsavedNotes }
         replica.libraryToken = changes.token
@@ -1298,10 +1324,10 @@ final class MacWorkspaceSyncCoordinator: ObservableObject {
         if !pendingResult.pending.isEmpty {
             let saved = try await libraryTransport.save(pendingResult.pending, session: zoneSession)
             if !saved.isEmpty { lastCloudSaveCompletedAt = now() }
-            let missingDigests = await Self.computeMissingDigestsIfNeeded(saved, cached: pendingResult.digests)
+            let savedDigests = await Self.computeSavedRecordDigests(saved)
             for record in saved {
                 let id = record.syncRecordID
-                replica.acknowledgedLibraryDigests[id] = pendingResult.digests[id] ?? missingDigests[id]
+                replica.acknowledgedLibraryDigests[id] = savedDigests[id]
                 if case .note(let note) = record {
                     try? await meetingLibrary.store.saveNoteSyncBase(note.sessionID, markdown: note.markdown)
                 }
@@ -1358,10 +1384,10 @@ final class MacWorkspaceSyncCoordinator: ObservableObject {
         if !pendingResult.pending.isEmpty {
             let saved = try await transcriptTransport.save(pendingResult.pending, session: zoneSession)
             if !saved.isEmpty { lastCloudSaveCompletedAt = now() }
-            let missingDigests = await Self.computeMissingDigestsIfNeeded(saved, cached: pendingResult.digests)
+            let savedDigests = await Self.computeSavedRecordDigests(saved)
             for record in saved {
                 let id = record.syncRecordID
-                replica.acknowledgedTranscriptDigests[id] = pendingResult.digests[id] ?? missingDigests[id]
+                replica.acknowledgedTranscriptDigests[id] = savedDigests[id]
                 if case .chunk(let chunk) = record {
                     replica.workspaceDoc.markTranscriptUploaded(
                         recordID: id,
@@ -1411,10 +1437,10 @@ final class MacWorkspaceSyncCoordinator: ObservableObject {
         if !pendingResult.pending.isEmpty {
             let saved = try await scheduleTransport.save(pendingResult.pending, session: zoneSession)
             if !saved.isEmpty { lastCloudSaveCompletedAt = now() }
-            let missingDigests = await Self.computeMissingDigestsIfNeeded(saved, cached: pendingResult.digests)
+            let savedDigests = await Self.computeSavedRecordDigests(saved)
             for record in saved {
                 let id = record.syncRecordID
-                replica.acknowledgedScheduleDigests[id] = pendingResult.digests[id] ?? missingDigests[id]
+                replica.acknowledgedScheduleDigests[id] = savedDigests[id]
             }
         }
 
@@ -1966,16 +1992,14 @@ final class MacWorkspaceSyncCoordinator: ObservableObject {
         return (pending, digests)
     }
 
-    private static func computeMissingDigestsIfNeeded<Record: SyncZoneRecord & Sendable>(
-        _ saved: [Record],
-        cached: [String: String]
+    private static func computeSavedRecordDigests<Record: SyncZoneRecord & Sendable>(
+        _ saved: [Record]
     ) async -> [String: String] {
-        let missing = saved.filter { cached[$0.syncRecordID] == nil }
-        guard !missing.isEmpty else { return [:] }
+        guard !saved.isEmpty else { return [:] }
         return await Task.detached(priority: .utility) {
             var result: [String: String] = [:]
-            result.reserveCapacity(missing.count)
-            for record in missing {
+            result.reserveCapacity(saved.count)
+            for record in saved {
                 result[record.syncRecordID] = SyncRecordDigest.sha256(record)
             }
             return result
@@ -2494,12 +2518,12 @@ final class MacWorkspaceSyncCoordinator: ObservableObject {
     private func archiveUpdatedSessions(_ sessionIDs: [UUID]) {
         let uniqueIDs = Array(Set(sessionIDs))
         guard !uniqueIDs.isEmpty else { return }
-        let doc = replica.workspaceDoc
-        let baselineFingerprints = archivedFingerprints
         let store = archiveStore
         let previous = archiveTask
         archiveTask = Task { @MainActor [weak self] in
             _ = await previous?.value
+            guard let doc = self?.replica.workspaceDoc,
+                  let baselineFingerprints = self?.archivedFingerprints else { return }
             let completed = await Task.detached(priority: .utility) { () -> [(canonicalID: UUID, fingerprint: Int)] in
                 var updated: [(canonicalID: UUID, fingerprint: Int)] = []
                 for canonicalID in uniqueIDs {

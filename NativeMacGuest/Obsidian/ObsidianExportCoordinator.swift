@@ -295,9 +295,11 @@ import Foundation
                 if self.destination?.vaultBookmark == bookmark {
                     cachedVaultBookmark = bookmark
                     cachedVaultName = resolvedName
+                    vaultName = resolvedName
                 }
+            } else if self.destination?.vaultBookmark == bookmark {
+                vaultName = cachedVaultName
             }
-            vaultName = cachedVaultName
             waitingForVault = !(await worker.isVaultAccessible(for: destination))
             // Pick up any refreshed bookmark persisted by the worker without overwriting an in-flight user edit.
             if settingsWrite == nil, let latest = try? await library.store.destination(),
