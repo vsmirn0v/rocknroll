@@ -2,6 +2,18 @@
   "schemaVersion": 1,
   "mac": [
     {
+      "build": 172,
+      "version": "0.3.0",
+      "channel": "beta",
+      "date": "2026-12-01",
+      "commit": "6ada30e4",
+      "items": [
+        "Speed up Guest meeting reconnects by reusing discovered server endpoints across recovery attempts and raising cellular-safe recovery budgets.",
+        "Send a final rtc:ping probe with a bounded grace window before tearing down stalled signaling connections.",
+        "Prevent UI and teardown hangs when leaving stalled meetings by bounding leave/close timeouts and isolating auth refresh cancellation per caller."
+      ]
+    },
+    {
       "build": 171,
       "version": "0.3.0",
       "channel": "beta",
@@ -1030,6 +1042,19 @@
     }
   ],
   "ios": [
+    {
+      "build": 179,
+      "version": "0.2.0",
+      "channel": "beta",
+      "date": "2026-12-01",
+      "commit": "6ada30e4",
+      "items": [
+        "Speed up Guest meeting reconnects on cellular networks by reusing discovered server endpoints across recovery attempts and raising recovery budgets",
+        "Send a final rtc:ping probe with a bounded grace window before tearing down stalled signaling connections",
+        "Dismiss the call screen immediately on terminal leave, skip redundant leave requests on dead sockets, and isolate auth refresh cancellation per caller",
+        "Expand iOS diagnostics log allowlist to capture full transport and leave lifecycle events"
+      ]
+    },
     {
       "build": 178,
       "version": "0.2.0",
