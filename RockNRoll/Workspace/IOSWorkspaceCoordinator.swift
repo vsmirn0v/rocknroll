@@ -2518,16 +2518,21 @@ final class IOSWorkspaceCoordinator: ObservableObject {
                         try await syncTranscriptsPass()
                     }
                     anyPassSucceeded = true
+                } catch is CancellationError {
+                    break
                 } catch {
                     hitRateLimit = handleSyncPassError(error, pass: "library", unresolvedPassError: &unresolvedPassError)
                 }
             }
 
+            if Task.isCancelled { break }
             if syncPreferences.shareCalendar && runZones.contains(.schedule) {
                 if !hitRateLimit {
                     do {
                         try await syncSchedulePass()
                         anyPassSucceeded = true
+                    } catch is CancellationError {
+                        break
                     } catch {
                         if handleSyncPassError(error, pass: "schedule", unresolvedPassError: &unresolvedPassError) {
                             hitRateLimit = true

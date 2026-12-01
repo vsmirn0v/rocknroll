@@ -815,6 +815,8 @@ final class MacWorkspaceSyncCoordinator: ObservableObject {
                 applyTranscriptsToJournal(for: [replica.workspaceDoc.resolveCanonicalSessionID(for: sessionID)])
             }
             persistReplica()
+        } catch is CancellationError {
+            return
         } catch {
             syncError = syncErrorDescription(error)
             let ns = error as NSError
@@ -1017,6 +1019,8 @@ final class MacWorkspaceSyncCoordinator: ObservableObject {
                         try await syncTranscriptsPass(prefetched: prefetchedTranscripts)
                     }
                     anyPassSucceeded = true
+                } catch is CancellationError {
+                    break
                 } catch DeferredHistoryMerge.unsavedNotes {
                     requestedZones.formUnion(zonesToRun)
                     break
@@ -1042,11 +1046,14 @@ final class MacWorkspaceSyncCoordinator: ObservableObject {
                 }
             }
 
+            if Task.isCancelled { break }
             if syncPreferences.shareCalendar && runSchedule {
                 if !hitRateLimit {
                     do {
                         try await syncCalendarPass()
                         anyPassSucceeded = true
+                    } catch is CancellationError {
+                        break
                     } catch {
                         requestedZones.insert(.schedule)
                         syncError = syncErrorDescription(error)

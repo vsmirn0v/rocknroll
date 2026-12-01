@@ -94,90 +94,68 @@ final class CloudRoomTransport: RoomCloudTransport {
     }
 
     private func fetchChanges(session: RoomCloudSession, token: CKServerChangeToken?) async throws -> RoomCloudChanges {
-        try Task.checkCancellation()
         let config = CKFetchRecordZoneChangesOperation.ZoneConfiguration()
         config.previousServerChangeToken = token
         let operation = CKFetchRecordZoneChangesOperation(recordZoneIDs: [zone], configurationsByRecordZoneID: [zone: config])
         operation.fetchAllChanges = true
-        CloudOperationTimeout.configure(operation)
         let expectedControlID = controlID
         let targetZone = zone
-        return try await withTaskCancellationHandler {
-            try await withCheckedThrowingContinuation { continuation in
-                let lock = NSLock()
-                var records: [RoomSyncRecord] = []
-                var nextToken: CKServerChangeToken?
-                var failure: Error?
-                var resumed = false
-                let resumeOnce: (Result<RoomCloudChanges, Error>) -> Void = { result in
-                    lock.lock()
-                    guard !resumed else {
-                        lock.unlock()
-                        return
-                    }
-                    resumed = true
-                    lock.unlock()
-                    continuation.resume(with: result)
-                }
-                operation.recordWasChangedBlock = { id, result in
-                    do {
-                        let record = try result.get()
-                        if id == expectedControlID {
-                            if record.encryptedValues["generation"] as? String != session.generation {
-                                throw RoomCloudError.generationChanged
-                            }
-                        } else if let payload = try Self.decodeRecord(record, generation: session.generation, zone: targetZone) {
-                            lock.lock()
-                            records.append(payload)
-                            lock.unlock()
+        return try await CloudOperationTimeout.runCKOperation(operation, in: database) { finish in
+            let lock = NSLock()
+            var records: [RoomSyncRecord] = []
+            var nextToken: CKServerChangeToken?
+            var failure: Error?
+            operation.recordWasChangedBlock = { id, result in
+                do {
+                    let record = try result.get()
+                    if id == expectedControlID {
+                        if record.encryptedValues["generation"] as? String != session.generation {
+                            throw RoomCloudError.generationChanged
                         }
-                    } catch {
+                    } else if let payload = try Self.decodeRecord(record, generation: session.generation, zone: targetZone) {
                         lock.lock()
-                        failure = error
+                        records.append(payload)
                         lock.unlock()
                     }
-                }
-                operation.recordWithIDWasDeletedBlock = { _, _ in
-                    // Individual records are tombstoned, never physically deleted by this app.
+                } catch {
                     lock.lock()
-                    failure = RoomCloudError.generationChanged
+                    failure = error
                     lock.unlock()
                 }
-                operation.recordZoneFetchResultBlock = { _, result in
-                    lock.lock()
-                    switch result {
-                    case .success(let value): nextToken = value.serverChangeToken
-                    case .failure(let error): failure = error
-                    }
-                    lock.unlock()
-                }
-                operation.fetchRecordZoneChangesResultBlock = { result in
-                    lock.lock()
-                    let capturedRecords = records
-                    let capturedToken = nextToken
-                    let capturedFailure = failure
-                    lock.unlock()
-                    do {
-                        try result.get()
-                        if let capturedFailure { throw capturedFailure }
-                        let encoded = try capturedToken.map {
-                            try NSKeyedArchiver.archivedData(withRootObject: $0, requiringSecureCoding: true)
-                        }
-                        resumeOnce(.success(RoomCloudChanges(records: capturedRecords, token: encoded)))
-                    } catch let ck as CKError where ck.code == .operationCancelled && Task.isCancelled {
-                        resumeOnce(.failure(CancellationError()))
-                    } catch {
-                        resumeOnce(.failure(error))
-                    }
-                }
-                if Task.isCancelled {
-                    resumeOnce(.failure(CancellationError()))
-                    return
-                }
-                database.add(operation)
             }
-        } onCancel: {
-            operation.cancel()
+            operation.recordWithIDWasDeletedBlock = { _, _ in
+                // Individual records are tombstoned, never physically deleted by this app.
+                lock.lock()
+                failure = RoomCloudError.generationChanged
+                lock.unlock()
+            }
+            operation.recordZoneFetchResultBlock = { _, result in
+                lock.lock()
+                switch result {
+                case .success(let value): nextToken = value.serverChangeToken
+                case .failure(let error): failure = error
+                }
+                lock.unlock()
+            }
+            operation.fetchRecordZoneChangesResultBlock = { result in
+                lock.lock()
+                let capturedRecords = records
+                let capturedToken = nextToken
+                let capturedFailure = failure
+                lock.unlock()
+                do {
+                    try result.get()
+                    if let capturedFailure { throw capturedFailure }
+                    let encoded = try capturedToken.map {
+                        try NSKeyedArchiver.archivedData(withRootObject: $0, requiringSecureCoding: true)
+                    }
+                    finish(.success(RoomCloudChanges(records: capturedRecords, token: encoded)))
+                } catch let ck as CKError where ck.code == .operationCancelled && Task.isCancelled {
+                    finish(.failure(CancellationError()))
+                } catch {
+                    finish(.failure(error))
+                }
+            }
         }
     }
 

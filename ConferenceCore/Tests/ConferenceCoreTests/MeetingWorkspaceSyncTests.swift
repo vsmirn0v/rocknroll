@@ -1363,4 +1363,53 @@ final class MeetingWorkspaceSyncTests: XCTestCase {
         }
         await fulfillment(of: [childCancelled], timeout: 1.0)
     }
+
+    func testCloudOperationTimeoutRunCKOperationTimesOutAndCancelsWedgedOperation() async {
+        let operation = CKFetchRecordsOperation(recordIDs: [])
+        let started = ContinuousClock.now
+        do {
+            _ = try await CloudOperationTimeout.runCKOperation(
+                operation,
+                requestTimeout: 0.08,
+                resourceTimeout: 0.08,
+                enqueue: {}
+            ) { (_: @escaping @Sendable (Result<Int, Error>) -> Void) in
+                // Simulate a wedged CKOperation whose completion block never fires.
+            }
+            XCTFail("Expected URLError(.timedOut)")
+        } catch let error as URLError {
+            XCTAssertEqual(error.code, .timedOut)
+        } catch {
+            XCTFail("Unexpected error: \(error)")
+        }
+        XCTAssertLessThan(started.duration(to: .now), .seconds(2))
+        XCTAssertTrue(operation.isCancelled)
+    }
+
+    func testCloudOperationTimeoutRunCKOperationCancelsImmediatelyWhenParentCancels() async {
+        let operation = CKFetchRecordsOperation(recordIDs: [])
+        let enqueued = expectation(description: "operation enqueued")
+        let parent = Task {
+            try await CloudOperationTimeout.runCKOperation(
+                operation,
+                requestTimeout: 10,
+                resourceTimeout: 10,
+                enqueue: { enqueued.fulfill() }
+            ) { (_: @escaping @Sendable (Result<Int, Error>) -> Void) in
+                // Callback intentionally not called.
+            }
+        }
+        await fulfillment(of: [enqueued], timeout: 1.0)
+        let started = ContinuousClock.now
+        parent.cancel()
+        do {
+            _ = try await parent.value
+            XCTFail("Expected CancellationError")
+        } catch is CancellationError {
+        } catch {
+            XCTFail("Unexpected error: \(error)")
+        }
+        XCTAssertLessThan(started.duration(to: .now), .seconds(2))
+        XCTAssertTrue(operation.isCancelled)
+    }
 }

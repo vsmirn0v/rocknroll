@@ -35,6 +35,7 @@ final class IOSWorkspaceSyncTests: XCTestCase {
         var generation = "zone-gen-1"
         var connectError: Error?
         var connectCalls = 0
+        var fetchCalls = 0
         var onConnect: (() async throws -> Void)?
 
         func connect() async throws -> CloudZoneSession {
@@ -45,7 +46,8 @@ final class IOSWorkspaceSyncTests: XCTestCase {
         }
 
         func fetch(session: CloudZoneSession, after token: Data?) async throws -> CloudZoneChanges<Record> {
-            CloudZoneChanges(records: Array(records.values), token: Data([1]))
+            fetchCalls += 1
+            return CloudZoneChanges(records: Array(records.values), token: Data([1]))
         }
 
         func save(_ values: [Record], session: CloudZoneSession) async throws -> [Record] {
@@ -1693,7 +1695,7 @@ final class IOSWorkspaceSyncTests: XCTestCase {
         }
 
         let syncTask = Task { @MainActor in
-            await f.workspace.synchronizeNow(zones: [.library], userInitiated: true)
+            await f.workspace.synchronizeNow(userInitiated: true)
         }
         await fulfillment(of: [connectStarted], timeout: 2.0)
 
@@ -1702,5 +1704,7 @@ final class IOSWorkspaceSyncTests: XCTestCase {
         XCTAssertLessThan(started.duration(to: .now), .seconds(2))
         await fulfillment(of: [connectCancelled], timeout: 2.0)
         await syncTask.value
+        XCTAssertNil(f.workspace.syncError)
+        XCTAssertEqual(f.scheduleCloud.fetchCalls, 0)
     }
 }

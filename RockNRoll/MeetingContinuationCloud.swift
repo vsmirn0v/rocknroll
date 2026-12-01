@@ -134,7 +134,6 @@ final class MeetingContinuationCloud: MeetingContinuationTransport {
             try await validate()
             lastValidatedAt = Date()
         }
-        try Task.checkCancellation()
         guard let expectedGen = generation else { throw ContinuationError.unavailable }
         let expected = revision
         let expectedControlID = controlID
@@ -142,95 +141,76 @@ final class MeetingContinuationCloud: MeetingContinuationTransport {
         configuration.previousServerChangeToken = token
         let operation = CKFetchRecordZoneChangesOperation(recordZoneIDs: [zone], configurationsByRecordZoneID: [zone: configuration])
         operation.fetchAllChanges = true
-        CloudOperationTimeout.configure(operation)
+        let initialJams = cachedJams
+        let initialTransfers = cachedTransfers
         let fetched: (jams: [CKRecord.ID: ActiveJam], transfers: [CKRecord.ID: JamTransfer], token: CKServerChangeToken?) =
-            try await withTaskCancellationHandler {
-            try await withCheckedThrowingContinuation { continuation in
-                let lock = NSLock()
-                var result = cachedJams
-                var transfers = cachedTransfers
-                var failure: Error?
-                var nextToken: CKServerChangeToken?
-                var resumed = false
-                let resumeOnce: (Result<(jams: [CKRecord.ID: ActiveJam], transfers: [CKRecord.ID: JamTransfer], token: CKServerChangeToken?), Error>) -> Void = { value in
-                    lock.lock()
-                    guard !resumed else {
-                        lock.unlock()
+            try await CloudOperationTimeout.runCKOperation(operation, in: database) { finish in
+            let lock = NSLock()
+            var result = initialJams
+            var transfers = initialTransfers
+            var failure: Error?
+            var nextToken: CKServerChangeToken?
+            operation.recordWasChangedBlock = { id, value in
+                do {
+                    let record = try value.get()
+                    if id == expectedControlID {
+                        guard record.encryptedValues["generation"] as? String == expectedGen else {
+                            throw ContinuationError.expired
+                        }
                         return
                     }
-                    resumed = true
-                    lock.unlock()
-                    continuation.resume(with: value)
-                }
-                operation.recordWasChangedBlock = { id, value in
                     do {
-                        let record = try value.get()
-                        if id == expectedControlID {
-                            guard record.encryptedValues["generation"] as? String == expectedGen else {
-                                throw ContinuationError.expired
-                            }
-                            return
-                        }
-                        do {
-                            switch try Self.decodeRecord(record, expectedGeneration: expectedGen, controlID: expectedControlID) {
-                            case .jam(let jam):
-                                lock.lock(); result[id] = jam; lock.unlock()
-                            case .transfer(let transfer):
-                                lock.lock(); transfers[id] = transfer; lock.unlock()
-                            case .vacant, .none:
-                                lock.lock(); result.removeValue(forKey: id); transfers.removeValue(forKey: id); lock.unlock()
-                            }
-                        } catch is DecodingError, ContinuationError.expired, ContinuationError.unavailable {
-                            // Drop individual stale/incompatible records rather than failing the whole ActiveJams zone.
+                        switch try Self.decodeRecord(record, expectedGeneration: expectedGen, controlID: expectedControlID) {
+                        case .jam(let jam):
+                            lock.lock(); result[id] = jam; lock.unlock()
+                        case .transfer(let transfer):
+                            lock.lock(); transfers[id] = transfer; lock.unlock()
+                        case .vacant, .none:
                             lock.lock(); result.removeValue(forKey: id); transfers.removeValue(forKey: id); lock.unlock()
                         }
-                    } catch {
-                        lock.lock(); failure = error; lock.unlock()
+                    } catch is DecodingError, ContinuationError.expired, ContinuationError.unavailable {
+                        // Drop individual stale/incompatible records rather than failing the whole ActiveJams zone.
+                        lock.lock(); result.removeValue(forKey: id); transfers.removeValue(forKey: id); lock.unlock()
                     }
+                } catch {
+                    lock.lock(); failure = error; lock.unlock()
                 }
-                operation.recordWithIDWasDeletedBlock = { id, _ in
-                    lock.lock()
-                    if id == expectedControlID {
-                        failure = ContinuationError.expired
-                    } else {
-                        result.removeValue(forKey: id)
-                        transfers.removeValue(forKey: id)
-                    }
-                    lock.unlock()
-                }
-                operation.recordZoneFetchResultBlock = { _, zoneResult in
-                    lock.lock()
-                    switch zoneResult {
-                    case .success(let value): nextToken = value.serverChangeToken
-                    case .failure(let error): failure = error
-                    }
-                    lock.unlock()
-                }
-                operation.fetchRecordZoneChangesResultBlock = { value in
-                    lock.lock()
-                    let capturedJams = result
-                    let capturedTransfers = transfers
-                    let capturedToken = nextToken
-                    let capturedFailure = failure
-                    lock.unlock()
-                    do {
-                        try value.get()
-                        if let capturedFailure { throw capturedFailure }
-                        resumeOnce(.success((capturedJams, capturedTransfers, capturedToken)))
-                    } catch let ck as CKError where ck.code == .operationCancelled && Task.isCancelled {
-                        resumeOnce(.failure(CancellationError()))
-                    } catch {
-                        resumeOnce(.failure(error))
-                    }
-                }
-                if Task.isCancelled {
-                    resumeOnce(.failure(CancellationError()))
-                    return
-                }
-                database.add(operation)
             }
-        } onCancel: {
-            operation.cancel()
+            operation.recordWithIDWasDeletedBlock = { id, _ in
+                lock.lock()
+                if id == expectedControlID {
+                    failure = ContinuationError.expired
+                } else {
+                    result.removeValue(forKey: id)
+                    transfers.removeValue(forKey: id)
+                }
+                lock.unlock()
+            }
+            operation.recordZoneFetchResultBlock = { _, zoneResult in
+                lock.lock()
+                switch zoneResult {
+                case .success(let value): nextToken = value.serverChangeToken
+                case .failure(let error): failure = error
+                }
+                lock.unlock()
+            }
+            operation.fetchRecordZoneChangesResultBlock = { value in
+                lock.lock()
+                let capturedJams = result
+                let capturedTransfers = transfers
+                let capturedToken = nextToken
+                let capturedFailure = failure
+                lock.unlock()
+                do {
+                    try value.get()
+                    if let capturedFailure { throw capturedFailure }
+                    finish(.success((capturedJams, capturedTransfers, capturedToken)))
+                } catch let ck as CKError where ck.code == .operationCancelled && Task.isCancelled {
+                    finish(.failure(CancellationError()))
+                } catch {
+                    finish(.failure(error))
+                }
+            }
         }
         guard expected == revision else { throw ContinuationError.unavailable }
         cachedJams = fetched.jams
