@@ -5,13 +5,20 @@ public struct CalendarScheduleSyncDocument: Codable, Equatable, Sendable {
     public static let futureHorizon: TimeInterval = 14 * 86_400
     public static let maxProjectedUpcoming = 250
 
+    private struct LocalOccurrenceRecord: Codable, Equatable, Sendable {
+        var canonicalKey: String
+        var calendarID: String
+    }
+
     public let device: String
     public private(set) var counter: Int64 = 0
     public private(set) var occurrences: [String: SyncedCalendarOccurrence] = [:]
     private var lastLocalInvitations: [String: URL] = [:]
+    private var lastLocalOccurrences: [String: LocalOccurrenceRecord] = [:]
+    private var acknowledgedDeletionVersions: [String: SyncVersion] = [:]
 
     private enum CodingKeys: String, CodingKey {
-        case device, counter, occurrences, lastLocalInvitations
+        case device, counter, occurrences, lastLocalInvitations, lastLocalOccurrences, acknowledgedDeletionVersions
     }
 
     public init(device: String = UUID().uuidString) {
@@ -24,6 +31,8 @@ public struct CalendarScheduleSyncDocument: Codable, Equatable, Sendable {
         counter = try c.decodeIfPresent(Int64.self, forKey: .counter) ?? 0
         occurrences = try c.decodeIfPresent([String: SyncedCalendarOccurrence].self, forKey: .occurrences) ?? [:]
         lastLocalInvitations = try c.decodeIfPresent([String: URL].self, forKey: .lastLocalInvitations) ?? [:]
+        lastLocalOccurrences = try c.decodeIfPresent([String: LocalOccurrenceRecord].self, forKey: .lastLocalOccurrences) ?? [:]
+        acknowledgedDeletionVersions = try c.decodeIfPresent([String: SyncVersion].self, forKey: .acknowledgedDeletionVersions) ?? [:]
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -33,6 +42,12 @@ public struct CalendarScheduleSyncDocument: Codable, Equatable, Sendable {
         try c.encode(occurrences, forKey: .occurrences)
         if !lastLocalInvitations.isEmpty {
             try c.encode(lastLocalInvitations, forKey: .lastLocalInvitations)
+        }
+        if !lastLocalOccurrences.isEmpty {
+            try c.encode(lastLocalOccurrences, forKey: .lastLocalOccurrences)
+        }
+        if !acknowledgedDeletionVersions.isEmpty {
+            try c.encode(acknowledgedDeletionVersions, forKey: .acknowledgedDeletionVersions)
         }
     }
 
@@ -46,21 +61,59 @@ public struct CalendarScheduleSyncDocument: Codable, Equatable, Sendable {
         bindings: [String: URL],
         suppressed: [String: Date],
         reminderStates: [String: (override: ReminderOverride?, skipped: Bool, snooze: Date?, snoozeScope: ReminderDeliveryScope?, attended: Bool)],
+        activeCalendarIDs: Set<String>? = nil,
         now: Date = Date()
     ) {
         let lower = now.addingTimeInterval(-Self.pastHorizon)
         let upper = now.addingTimeInterval(Self.futureHorizon)
-        let eligible = Array(
-            localMeetings
-                .filter { !$0.isRemoteSynced && $0.end >= lower && $0.start <= upper }
-                .sorted { ($0.start, $0.id) < ($1.start, $1.id) }
-                .prefix(Self.maxProjectedUpcoming)
-        )
+        let allInWindow = localMeetings
+            .filter { !$0.isRemoteSynced && $0.end >= lower && $0.start <= upper }
+            .sorted { ($0.start, $0.id) < ($1.start, $1.id) }
+        let eligible = Array(allInWindow.prefix(Self.maxProjectedUpcoming))
+        let capCutoffStart: Date? = allInWindow.count > Self.maxProjectedUpcoming ? eligible.last?.start : nil
+        let activeFingerprints = occurrences.values
+            .filter { !$0.isDeleted.value && !$0.sourceDevices.isEmpty }
+            .map(\.semanticFingerprint)
 
         var seenKeys: Set<String> = []
+        var seenLocalKeys: Set<String> = []
+        var suppressedTombstoneKeys: Set<String> = []
         for meeting in eligible {
             let fp = meeting.semanticFingerprint
             let localKey = meeting.occurrenceSyncKey
+            seenLocalKeys.insert(localKey)
+
+            if !activeFingerprints.contains(where: { $0.matches(fp) }) {
+                let localDevice = device
+                let ackedVersions = acknowledgedDeletionVersions
+                func isUnacknowledgedRemoteTombstone(_ occ: SyncedCalendarOccurrence) -> Bool {
+                    occ.isDeleted.value &&
+                        occ.isDeleted.version.device != localDevice &&
+                        occ.semanticFingerprint.matches(fp) &&
+                        ackedVersions[occ.occurrenceKey] != occ.isDeleted.version
+                }
+                let remoteTombstone: SyncedCalendarOccurrence? = {
+                    if let mapped = lastLocalOccurrences[localKey].flatMap({ occurrences[$0.canonicalKey] }),
+                       isUnacknowledgedRemoteTombstone(mapped) {
+                        return mapped
+                    }
+                    if let direct = occurrences[localKey],
+                       isUnacknowledgedRemoteTombstone(direct) {
+                        return direct
+                    }
+                    return occurrences.values
+                        .filter(isUnacknowledgedRemoteTombstone)
+                        .max { ($0.isDeleted.version, $0.occurrenceKey) < ($1.isDeleted.version, $1.occurrenceKey) }
+                }()
+                if let dead = remoteTombstone {
+                    suppressedTombstoneKeys.insert(dead.occurrenceKey)
+                    lastLocalOccurrences[localKey] = LocalOccurrenceRecord(
+                        canonicalKey: dead.occurrenceKey,
+                        calendarID: meeting.calendarID
+                    )
+                    continue
+                }
+            }
             var candidates = occurrences.values
                 .filter { !$0.isDeleted.value && $0.semanticFingerprint.matches(fp) }
                 .map(\.occurrenceKey)
@@ -290,12 +343,24 @@ public struct CalendarScheduleSyncDocument: Codable, Equatable, Sendable {
                 metadataChanged = true
             }
             let missingLocalSource = existing?.sourceDevices[device] == nil
+            var deviceStates = existing?.sourceDeviceStates ?? [:]
+            var deviceStateChanged = false
+            if missingLocalSource || deviceStates[device]?.value == false {
+                deviceStates[device] = SyncValue(true, version: nextVersion())
+                deviceStateChanged = true
+            }
             let shouldWrite = existing == nil
                 || migratedDuplicate
                 || missingLocalSource
+                || deviceStateChanged
                 || metadataChanged
                 || crdtChanged
                 || attendedChanged
+
+            lastLocalOccurrences[localKey] = LocalOccurrenceRecord(canonicalKey: key, calendarID: meeting.calendarID)
+            if existing?.isDeleted.value == true {
+                acknowledgedDeletionVersions.removeValue(forKey: key)
+            }
 
             guard shouldWrite else { continue }
 
@@ -319,6 +384,7 @@ public struct CalendarScheduleSyncDocument: Codable, Equatable, Sendable {
                 requiresChoice: resolvedRequiresChoice,
                 invitationVersion: resolvedInvitationVersion,
                 sourceDevices: sources,
+                sourceDeviceStates: deviceStates.isEmpty ? nil : deviceStates,
                 boundInvitation: nextBoundInvitation,
                 reminderOverride: nextReminderOverride,
                 skipped: nextSkipped,
@@ -332,14 +398,67 @@ public struct CalendarScheduleSyncDocument: Codable, Equatable, Sendable {
             occurrences[key] = updated
         }
 
+        if let activeCals = activeCalendarIDs, !activeCals.isEmpty {
+            for (key, occ) in occurrences
+            where occ.isDeleted.value &&
+                occ.isDeleted.version.device != device &&
+                !seenKeys.contains(key) &&
+                !suppressedTombstoneKeys.contains(key) {
+                if occ.end >= lower && occ.start <= upper && (capCutoffStart.map { occ.start < $0 } ?? true) {
+                    acknowledgedDeletionVersions[key] = occ.isDeleted.version
+                }
+            }
+        }
+
+        var previousCalendarIDByCanonicalKey: [String: String] = [:]
+        for (localKey, record) in lastLocalOccurrences where !seenLocalKeys.contains(localKey) {
+            previousCalendarIDByCanonicalKey[record.canonicalKey] = record.calendarID
+        }
+        lastLocalOccurrences = lastLocalOccurrences.filter { seenLocalKeys.contains($0.key) }
+
+        var cancelledFingerprints: [CalendarOccurrenceSemanticFingerprint] = []
         for (key, var occurrence) in occurrences where !seenKeys.contains(key) && !occurrence.isDeleted.value {
-            if occurrence.sourceDevices.removeValue(forKey: device) != nil {
-                if occurrence.sourceDevices.isEmpty {
+            guard occurrence.sourceDevices[device] != nil else { continue }
+            let inObservedWindow = occurrence.end >= lower &&
+                occurrence.start <= upper &&
+                (capCutoffStart.map { occurrence.start < $0 } ?? true)
+            let isCancellation: Bool
+            if inObservedWindow, let activeCals = activeCalendarIDs, !activeCals.isEmpty {
+                isCancellation = previousCalendarIDByCanonicalKey[key].map { activeCals.contains($0) } ?? true
+            } else {
+                isCancellation = false
+            }
+            occurrence.sourceDevices.removeValue(forKey: device)
+            var deviceStates = occurrence.sourceDeviceStates ?? [:]
+            deviceStates[device] = SyncValue(false, version: nextVersion())
+            occurrence.sourceDeviceStates = deviceStates
+            if isCancellation {
+                occurrence.sourceDevices = [:]
+                let deletedRes = reusingSyncValue(true, existing: occurrence.isDeleted)
+                occurrence.isDeleted = deletedRes.value
+                cancelledFingerprints.append(occurrence.semanticFingerprint)
+            } else if occurrence.sourceDevices.isEmpty {
+                let deletedRes = reusingSyncValue(true, existing: occurrence.isDeleted)
+                occurrence.isDeleted = deletedRes.value
+            }
+            occurrence.updatedAt = now
+            occurrences[key] = occurrence
+            lastLocalInvitations.removeValue(forKey: key)
+        }
+
+        if !cancelledFingerprints.isEmpty {
+            for (key, var occurrence) in occurrences where !seenKeys.contains(key) && !occurrence.isDeleted.value {
+                if cancelledFingerprints.contains(where: { $0.matches(occurrence.semanticFingerprint) }) {
+                    occurrence.sourceDevices = [:]
+                    var deviceStates = occurrence.sourceDeviceStates ?? [:]
+                    deviceStates[device] = SyncValue(false, version: nextVersion())
+                    occurrence.sourceDeviceStates = deviceStates
                     let deletedRes = reusingSyncValue(true, existing: occurrence.isDeleted)
                     occurrence.isDeleted = deletedRes.value
+                    occurrence.updatedAt = now
+                    occurrences[key] = occurrence
+                    lastLocalInvitations.removeValue(forKey: key)
                 }
-                occurrence.updatedAt = now
-                occurrences[key] = occurrence
             }
         }
     }
@@ -446,11 +565,30 @@ public struct CalendarScheduleSyncDocument: Codable, Equatable, Sendable {
     public mutating func pruneExpired(now: Date = Date()) -> [String] {
         let cutoff = now.addingTimeInterval(-Self.pastHorizon)
         let expiredKeys = occurrences.values.filter { $0.end < cutoff }.map(\.occurrenceKey)
+        let expiredSet = Set(expiredKeys)
         for key in expiredKeys {
             occurrences.removeValue(forKey: key)
             lastLocalInvitations.removeValue(forKey: key)
+            acknowledgedDeletionVersions.removeValue(forKey: key)
         }
+        lastLocalOccurrences = lastLocalOccurrences.filter { !expiredSet.contains($0.value.canonicalKey) }
         return expiredKeys.map { "cal:" + $0 }
+    }
+
+    public func activeRemoteTombstones(now: Date = Date()) -> [SyncedCalendarOccurrence] {
+        let lower = now.addingTimeInterval(-Self.pastHorizon)
+        let upper = now.addingTimeInterval(Self.futureHorizon)
+        let activeFingerprints = projectedOccurrences(now: now).map(\.semanticFingerprint)
+        return occurrences.values
+            .filter { occ in
+                occ.isDeleted.value &&
+                    occ.isDeleted.version.device != device &&
+                    occ.end >= lower &&
+                    occ.start <= upper &&
+                    acknowledgedDeletionVersions[occ.occurrenceKey] != occ.isDeleted.version &&
+                    !activeFingerprints.contains(where: { $0.matches(occ.semanticFingerprint) })
+            }
+            .sorted { ($0.start, $0.occurrenceKey) < ($1.start, $1.occurrenceKey) }
     }
 
     public func projectedOccurrences(now: Date = Date()) -> [SyncedCalendarOccurrence] {

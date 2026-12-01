@@ -73,7 +73,8 @@ final class CalendarMeetingStore: ObservableObject {
     var onScheduledActivity: (Date?) -> Void = { _ in }
     var onScheduledInvalidation: () -> Void = {}
     var schedulingIsAvailable: () -> Bool = { true }
-    var onLocalScheduleSnapshot: (([CalendarMeeting], [String: URL], [String: Date]) -> Void)?
+    var hasVisibleWindow: () -> Bool = { false }
+    var onLocalScheduleSnapshot: (([CalendarMeeting], [String: URL], [String: Date], Set<String>) -> Void)?
     var onLocalOccurrenceStateChanged: ((String) -> Void)?
     @Published var showingMacSettings = false {
         didSet { if showingMacSettings { cancelAutomaticJoin(suppress: true) } }
@@ -104,6 +105,7 @@ final class CalendarMeetingStore: ObservableObject {
     private var extraRangeMonths: [String: Date] = [:]
     private var extraRangeMonthOrder: [String] = []
     private var remoteOccurrences: [SyncedCalendarOccurrence] = []
+    private var remoteDeletedOccurrences: [SyncedCalendarOccurrence] = []
     private var lastLocalDeviceID: String = ""
     private var previousLocalInvitations: [String: URL] = [:]
     private var locallyChangedInviteKeys: Set<String> = []
@@ -171,7 +173,7 @@ final class CalendarMeetingStore: ObservableObject {
             rebuildMeetings()
             state.visits = [:]; persist()
             updateReminders()
-            onLocalScheduleSnapshot?([], state.bindings, state.suppressed)
+            onLocalScheduleSnapshot?([], state.bindings, state.suppressed, [])
         } else { armedAfter = clock(); refresh(requestPermission: true) }
     }
     func setAutomaticJoin(_ value: Bool) {
@@ -286,11 +288,15 @@ final class CalendarMeetingStore: ObservableObject {
             if joiningMeeting == nil { scheduleBoundary() }
             return
         }
+        if hasVisibleWindow() {
+            cancelAutomaticJoin()
+            return
+        }
         task?.cancel(); revision = UUID(); loading = false
         boundaryTask?.cancel(); notificationTask?.cancel(); cancelAutomaticJoin()
     }
     func calendarDidChange() {
-        guard enabled, foreground || reminders.enabled || scheduledJoiningEnabled && schedulingAvailable else { return }
+        guard enabled, foreground || hasVisibleWindow() || reminders.enabled || scheduledJoiningEnabled && schedulingAvailable else { return }
         invalidateScheduledAdmission()
         cancelAutomaticJoin()
         notificationTask?.cancel()
@@ -317,7 +323,7 @@ final class CalendarMeetingStore: ObservableObject {
                     localMeetings = []; calendars = []; loading = false
                     extraRangeMeetings = []; loadedMonthKeys.removeAll()
                     rebuildMeetings(); state.visits = [:]; persist(); updateReminders()
-                    onLocalScheduleSnapshot?([], state.bindings, state.suppressed)
+                    onLocalScheduleSnapshot?([], state.bindings, state.suppressed, [])
                     return
                 }
                 if refreshSources {
@@ -358,7 +364,7 @@ final class CalendarMeetingStore: ObservableObject {
                 if retained != state.suppressed { state.suppressed = retained; persist() }
                 completedRevision = token
                 updateReminders(); scheduleBoundary(); considerAutomaticJoin()
-                onLocalScheduleSnapshot?(localMeetings, state.bindings, state.suppressed)
+                onLocalScheduleSnapshot?(localMeetings, state.bindings, state.suppressed, selected)
                 let rememberedMonths = Array(extraRangeMonths.values)
                 for monthDate in rememberedMonths {
                     loadMonthIfNeeded(containing: monthDate)
@@ -371,8 +377,15 @@ final class CalendarMeetingStore: ObservableObject {
     }
     private var hasAppliedRemoteSchedule = false
 
-    func applyRemoteSchedule(_ occurrences: [SyncedCalendarOccurrence], localDeviceID: String) {
-        if hasAppliedRemoteSchedule, lastLocalDeviceID == localDeviceID, remoteOccurrences == occurrences {
+    func applyRemoteSchedule(
+        _ occurrences: [SyncedCalendarOccurrence],
+        deletedOccurrences: [SyncedCalendarOccurrence] = [],
+        localDeviceID: String
+    ) {
+        if hasAppliedRemoteSchedule,
+           lastLocalDeviceID == localDeviceID,
+           remoteOccurrences == occurrences,
+           remoteDeletedOccurrences == deletedOccurrences {
             return
         }
         hasAppliedRemoteSchedule = true
@@ -407,6 +420,7 @@ final class CalendarMeetingStore: ObservableObject {
             }
         }
         remoteOccurrences = occurrences
+        remoteDeletedOccurrences = deletedOccurrences
         rebuildMeetings()
         reminders.applyRemoteOccurrenceStates(occurrences, to: meetings, localDeviceID: localDeviceID)
         updateReminders()
@@ -430,15 +444,22 @@ final class CalendarMeetingStore: ObservableObject {
         }
     }
     private func rebuildMeetings() {
-        let localKeys = Set(localMeetings.map(\.occurrenceSyncKey))
-        let localFingerprints = localMeetings.map(\.semanticFingerprint)
+        let visibleLocal = localMeetings.filter { item in
+            !remoteDeletedOccurrences.contains { dead in
+                dead.isDeleted.value &&
+                    (dead.isDeleted.version.device != lastLocalDeviceID || lastLocalDeviceID.isEmpty) &&
+                    dead.semanticFingerprint.matches(item.semanticFingerprint)
+            }
+        }
+        let localKeys = Set(visibleLocal.map(\.occurrenceSyncKey))
+        let localFingerprints = visibleLocal.map(\.semanticFingerprint)
         let activeRemote = remoteOccurrences.filter { !$0.isDeleted.value }
         let remoteByKey = Dictionary(
             remoteOccurrences.map { ($0.occurrenceKey, $0) },
             uniquingKeysWith: { lhs, rhs in lhs.merging(rhs) }
         )
         var matchedRemoteKeys: Set<String> = []
-        let enrichedLocal = localMeetings.map { item -> CalendarMeeting in
+        let enrichedLocal = visibleLocal.map { item -> CalendarMeeting in
             var updated = item
             let directRemote = remoteByKey[item.occurrenceSyncKey].flatMap { $0.isDeleted.value ? nil : $0 }
             let matchedRemote: SyncedCalendarOccurrence?
@@ -748,7 +769,7 @@ final class CalendarMeetingStore: ObservableObject {
         state.bindings[series ? meeting.seriesID : meeting.id] = url
         if series { state.bindings.removeValue(forKey: meeting.id) }
         persist(); choosingMeeting = nil; refresh()
-        onLocalScheduleSnapshot?(localMeetings, state.bindings, state.suppressed)
+        onLocalScheduleSnapshot?(localMeetings, state.bindings, state.suppressed, (enabled && access == .allowed) ? selected : [])
     }
     func forgetBindings() { state.bindings = [:]; persist(); refresh() }
     private func upcomingMeeting(matching invitation: URL, engine: MeetingEngineKind?) -> CalendarMeeting? {
@@ -943,7 +964,7 @@ final class CalendarMeetingStore: ObservableObject {
     private func scheduleBoundary() {
         boundaryTask?.cancel()
         let scheduled = isMac && enabled && (automaticJoinMode == .scheduled || hasPerMeetingAutoJoinCandidate) && schedulingAvailable
-        guard foreground || scheduled else { finishScheduledTransportPreparation(); return }
+        guard foreground || hasVisibleWindow() || scheduled else { finishScheduledTransportPreparation(); return }
         let current = clock()
         var dates = meetings.flatMap { [$0.start.addingTimeInterval(-900),
             $0.start.addingTimeInterval(-HomeMeetingPolicy.soonInterval), $0.start, $0.end] }.filter { $0 > now }

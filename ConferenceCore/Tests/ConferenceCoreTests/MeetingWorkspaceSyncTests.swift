@@ -1412,4 +1412,153 @@ final class MeetingWorkspaceSyncTests: XCTestCase {
         XCTAssertLessThan(started.duration(to: .now), .seconds(2))
         XCTAssertTrue(operation.isCancelled)
     }
+
+    func testMultiDeviceCalendarCancellationPropagatesWithoutStalePeerResurrection() throws {
+        let now = Date(timeIntervalSince1970: 1_796_124_000)
+        let start = now.addingTimeInterval(600)
+        let end = now.addingTimeInterval(4200)
+        let roomURL = URL(string: "https://salutejazz.ru/calls/v93hki?psw=secret")!
+
+        func makeMeeting(id: String, series: String, ext: String, calendarID: String = "exchange-1") -> CalendarMeeting {
+            var m = CalendarMeeting(
+                id: id,
+                seriesID: series,
+                calendarID: calendarID,
+                calendarTitle: "Exchange",
+                title: "Синк ТБ и РМО (Гибрид/ПАК)",
+                start: start,
+                end: end,
+                links: [roomURL],
+                externalSeriesID: ext
+            )
+            m.invitation = roomURL
+            m.engine = .guest
+            return m
+        }
+
+        // 1. Mac and iOS converge on the same occurrence (plus an unconverged duplicate check below).
+        var macDoc = CalendarScheduleSyncDocument(device: "mac")
+        var iosDoc = CalendarScheduleSyncDocument(device: "ios")
+        let macEvent = makeMeeting(id: "mac-1", series: "mac-s", ext: "a-ext")
+        let iosEvent = makeMeeting(id: "ios-1", series: "ios-s", ext: "z-ext")
+
+        macDoc.updateLocalMeetings([macEvent], bindings: [:], suppressed: [:], reminderStates: [:], activeCalendarIDs: ["exchange-1"], now: now)
+        iosDoc.updateLocalMeetings([iosEvent], bindings: [:], suppressed: [:], reminderStates: [:], activeCalendarIDs: ["exchange-1"], now: now.addingTimeInterval(1))
+        _ = macDoc.merge(iosDoc.records)
+        _ = iosDoc.merge(macDoc.records)
+        macDoc.updateLocalMeetings([macEvent], bindings: [:], suppressed: [:], reminderStates: [:], activeCalendarIDs: ["exchange-1"], now: now.addingTimeInterval(2))
+        iosDoc.updateLocalMeetings([iosEvent], bindings: [:], suppressed: [:], reminderStates: [:], activeCalendarIDs: ["exchange-1"], now: now.addingTimeInterval(3))
+        _ = macDoc.merge(iosDoc.records)
+        _ = iosDoc.merge(macDoc.records)
+
+        let convergedKey = macEvent.occurrenceSyncKey
+        XCTAssertEqual(macDoc.projectedOccurrences(now: now).count, 1)
+        XCTAssertEqual(macDoc.projectedOccurrences(now: now).first?.sourceDevices.keys.sorted(), ["ios", "mac"])
+
+        // 2. Organizer cancels the meeting on Mac while exchange-1 stays selected.
+        macDoc.updateLocalMeetings([], bindings: [:], suppressed: [:], reminderStates: [:], activeCalendarIDs: ["exchange-1"], now: now.addingTimeInterval(10))
+        XCTAssertTrue(macDoc.projectedOccurrences(now: now).isEmpty, "Mac must drop cancelled meeting immediately even though iOS previously observed it")
+        XCTAssertEqual(macDoc.occurrences[convergedKey]?.isDeleted.value, true)
+        XCTAssertEqual(macDoc.occurrences[convergedKey]?.sourceDevices, [:])
+
+        // 3. iOS merges Mac's tombstone while iOS EventKit is still stale and reports iosEvent.
+        _ = iosDoc.merge(macDoc.records)
+        XCTAssertTrue(iosDoc.projectedOccurrences(now: now).isEmpty)
+        XCTAssertEqual(iosDoc.activeRemoteTombstones(now: now).map(\.occurrenceKey), [convergedKey])
+
+        iosDoc.updateLocalMeetings([iosEvent], bindings: [:], suppressed: [:], reminderStates: [:], activeCalendarIDs: ["exchange-1"], now: now.addingTimeInterval(12))
+        XCTAssertTrue(iosDoc.projectedOccurrences(now: now).isEmpty, "Stale iOS EventKit must NOT resurrect Mac's cancellation")
+        XCTAssertEqual(iosDoc.occurrences[convergedKey]?.isDeleted.value, true)
+        XCTAssertEqual(iosDoc.activeRemoteTombstones(now: now).map(\.occurrenceKey), [convergedKey])
+
+        // 4. iOS EventKit catches up and sees the cancellation too -> deletion is acknowledged.
+        iosDoc.updateLocalMeetings([], bindings: [:], suppressed: [:], reminderStates: [:], activeCalendarIDs: ["exchange-1"], now: now.addingTimeInterval(15))
+        XCTAssertTrue(iosDoc.activeRemoteTombstones(now: now).isEmpty)
+
+        // 5. Meeting is later un-cancelled / re-created on iOS -> reappears cleanly across both devices.
+        let recreated = makeMeeting(id: "ios-1", series: "ios-s", ext: "z-ext")
+        iosDoc.updateLocalMeetings([recreated], bindings: [:], suppressed: [:], reminderStates: [:], activeCalendarIDs: ["exchange-1"], now: now.addingTimeInterval(20))
+        _ = macDoc.merge(iosDoc.records)
+        XCTAssertEqual(iosDoc.projectedOccurrences(now: now).count, 1)
+        XCTAssertEqual(macDoc.projectedOccurrences(now: now).count, 1)
+    }
+
+    func testMultiDeviceCalendarWithdrawalDoesNotResurrectRemovedDeviceOrCancelPeer() throws {
+        let now = Date(timeIntervalSince1970: 1_796_124_000)
+        let start = now.addingTimeInterval(600)
+        let end = now.addingTimeInterval(4200)
+        let roomURL = URL(string: "https://salutejazz.ru/calls/99odsb?psw=ok")!
+
+        var meeting = CalendarMeeting(
+            id: "ev-shared",
+            seriesID: "ser-shared",
+            calendarID: "cal-work",
+            calendarTitle: "Work",
+            title: "Текущие задачи на inference",
+            start: start,
+            end: end,
+            links: [roomURL],
+            externalSeriesID: "ext-shared"
+        )
+        meeting.invitation = roomURL
+        meeting.engine = .guest
+
+        var macDoc = CalendarScheduleSyncDocument(device: "mac")
+        var iosDoc = CalendarScheduleSyncDocument(device: "ios")
+        macDoc.updateLocalMeetings([meeting], bindings: [:], suppressed: [:], reminderStates: [:], activeCalendarIDs: ["cal-work"], now: now)
+        _ = iosDoc.merge(macDoc.records)
+        iosDoc.updateLocalMeetings([meeting], bindings: [:], suppressed: [:], reminderStates: [:], activeCalendarIDs: ["cal-work"], now: now.addingTimeInterval(1))
+        _ = macDoc.merge(iosDoc.records)
+
+        let key = meeting.occurrenceSyncKey
+        XCTAssertEqual(macDoc.projectedOccurrences(now: now).first?.sourceDevices.keys.sorted(), ["ios", "mac"])
+
+        // Mac unchecks cal-work (withdrawal, NOT cancellation): Mac removes itself, leaving iOS active.
+        macDoc.updateLocalMeetings([], bindings: [:], suppressed: [:], reminderStates: [:], activeCalendarIDs: ["cal-personal"], now: now.addingTimeInterval(5))
+        XCTAssertEqual(macDoc.occurrences[key]?.isDeleted.value, false)
+        XCTAssertEqual(macDoc.occurrences[key]?.sourceDevices.keys.sorted(), ["ios"])
+        XCTAssertEqual(macDoc.occurrences[key]?.sourceDeviceStates?["mac"]?.value, false)
+
+        // iOS merges Mac's withdrawal: grow-only set union must NOT resurrect "mac", and iOS keeps projecting.
+        _ = iosDoc.merge(macDoc.records)
+        XCTAssertEqual(iosDoc.occurrences[key]?.sourceDevices.keys.sorted(), ["ios"])
+        XCTAssertEqual(iosDoc.projectedOccurrences(now: now).count, 1)
+
+        // When iOS later cancels or withdraws, sourceDevices becomes empty and isDeleted becomes true.
+        iosDoc.updateLocalMeetings([], bindings: [:], suppressed: [:], reminderStates: [:], activeCalendarIDs: [], now: now.addingTimeInterval(10))
+        XCTAssertEqual(iosDoc.occurrences[key]?.isDeleted.value, true)
+        XCTAssertEqual(iosDoc.occurrences[key]?.sourceDevices, [:])
+        XCTAssertTrue(iosDoc.projectedOccurrences(now: now).isEmpty)
+    }
+
+    func testLegacyScheduleRecordCancelsCleanlyWithoutSourceDeviceStates() throws {
+        let now = Date(timeIntervalSince1970: 1_796_124_000)
+        let start = now.addingTimeInterval(600)
+        let end = now.addingTimeInterval(4200)
+        let url = URL(string: "https://salutejazz.ru/calls/legacy123")!
+        let key = "ext-legacy|\(Int64(start.timeIntervalSince1970.rounded()))"
+
+        var doc = CalendarScheduleSyncDocument(device: "mac")
+        let legacyRecord = MeetingScheduleSyncRecord.occurrence(SyncedCalendarOccurrence(
+            occurrenceKey: key,
+            seriesKey: "ext-legacy",
+            title: "Legacy Synced Call",
+            calendarTitle: "Work",
+            start: start,
+            end: end,
+            links: [url],
+            invitation: url,
+            engine: .guest,
+            sourceDevices: ["mac": now, "ios": now],
+            isDeleted: SyncValue(false, version: SyncVersion(counter: 1, device: "ios")),
+            updatedAt: now
+        ))
+        _ = doc.merge([legacyRecord])
+        XCTAssertEqual(doc.projectedOccurrences(now: now).count, 1)
+
+        // First local sync on Mac observes active calendar without the meeting -> cancels cleanly.
+        doc.updateLocalMeetings([], bindings: [:], suppressed: [:], reminderStates: [:], activeCalendarIDs: ["cal-work"], now: now.addingTimeInterval(5))
+        XCTAssertEqual(doc.occurrences[key]?.isDeleted.value, true)
+        XCTAssertTrue(doc.projectedOccurrences(now: now).isEmpty)
+    }
 }

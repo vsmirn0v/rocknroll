@@ -152,11 +152,12 @@ final class IOSWorkspaceCoordinator: ObservableObject {
     private var transcriptWriteGenerationBySession: [UUID: UInt64] = [:]
     private var micIntervalsBySession: [UUID: [DateInterval]] = [:]
     private var transcriptWriteTasks: [UUID: Task<Void, Never>] = [:]
-    private var lastLocalSchedule: (meetings: [CalendarMeeting], bindings: [String: URL], suppressed: [String: Date])?
+    private var lastLocalSchedule: (meetings: [CalendarMeeting], bindings: [String: URL], suppressed: [String: Date], activeCalendarIDs: Set<String>)?
     private var archivedFingerprints: [UUID: Int] = [:]
     private let replicaIOQueue = DispatchQueue(label: "dev.vsmirn0v.ios.workspace.replica-io", qos: .utility)
     private var replicaSaveTask: Task<Void, Never>?
     private var replicaLoaded = false
+    private var replicaDiskLoadCompleted = false
     private var pendingLocalAssistantExportCount = 0
     private var cloudBackoffUntil: Date = .distantPast
     private var consecutiveCloudBackoffs = 0
@@ -358,10 +359,21 @@ final class IOSWorkspaceCoordinator: ObservableObject {
         pathMonitor = monitor
 
         if let calendar {
-            calendar.onLocalScheduleSnapshot = { [weak self] meetings, bindings, suppressed in
+            calendar.onLocalScheduleSnapshot = { [weak self] meetings, bindings, suppressed, activeCalendarIDs in
                 guard let self else { return }
-                self.lastLocalSchedule = (meetings, bindings, suppressed)
+                if let previous = self.lastLocalSchedule,
+                   previous.meetings == meetings, previous.bindings == bindings,
+                   previous.suppressed == suppressed, previous.activeCalendarIDs == activeCalendarIDs { return }
+                self.lastLocalSchedule = (meetings, bindings, suppressed, activeCalendarIDs)
                 if self.syncPreferences.enabled && self.syncPreferences.shareCalendar {
+                    if self.replicaDiskLoadCompleted {
+                        let beforeDoc = self.replica.scheduleDoc
+                        self.updateScheduleFromLocalCalendar()
+                        self.applyProjectedScheduleToCalendar()
+                        if self.replica.scheduleDoc != beforeDoc {
+                            self.persistReplica()
+                        }
+                    }
                     self.scheduleSync(zones: [.schedule], delayMilliseconds: 400)
                 }
             }
@@ -396,9 +408,18 @@ final class IOSWorkspaceCoordinator: ObservableObject {
             await self.seedTaskProfileWithMeetingName(self.preferences.string(forKey: "savedDisplayName") ?? "")
             await self.refreshArchiveStats()
             if !self.syncPreferences.enabled || !self.syncPreferences.shareCalendar {
-                self.calendar?.applyRemoteSchedule([], localDeviceID: self.deviceID)
-            } else if !self.replica.scheduleDoc.occurrences.isEmpty {
-                self.calendar?.applyRemoteSchedule(self.replica.scheduleDoc.projectedOccurrences(), localDeviceID: self.deviceID)
+                self.calendar?.applyRemoteSchedule([], deletedOccurrences: [], localDeviceID: self.deviceID)
+            } else {
+                if self.lastLocalSchedule != nil {
+                    let beforeDoc = self.replica.scheduleDoc
+                    self.updateScheduleFromLocalCalendar()
+                    if self.replica.scheduleDoc != beforeDoc {
+                        self.persistReplica()
+                    }
+                }
+                if !self.replica.scheduleDoc.occurrences.isEmpty {
+                    self.applyProjectedScheduleToCalendar()
+                }
             }
             self.scheduleSync(delayMilliseconds: 300)
         }
@@ -2748,6 +2769,11 @@ final class IOSWorkspaceCoordinator: ObservableObject {
         }
         let changes = try await scheduleTransport.fetch(session: session, after: replica.scheduleToken)
         replica.scheduleToken = changes.token
+        let tombstonesBefore = Set(
+            replica.scheduleDoc.activeRemoteTombstones().map {
+                "\($0.occurrenceKey)|\($0.isDeleted.version.counter)|\($0.isDeleted.version.device)"
+            }
+        )
         _ = replica.scheduleDoc.merge(changes.records)
 
         let expired = replica.scheduleDoc.pruneExpired()
@@ -2767,7 +2793,20 @@ final class IOSWorkspaceCoordinator: ObservableObject {
             }
         }
 
-        calendar?.applyRemoteSchedule(replica.scheduleDoc.projectedOccurrences(), localDeviceID: deviceID)
+        let remoteTombstones = replica.scheduleDoc.activeRemoteTombstones()
+        let localSnapshot = lastLocalSchedule?.meetings ?? []
+        let hasNewMatchingTombstone = remoteTombstones.contains { occ in
+            let versionKey = "\(occ.occurrenceKey)|\(occ.isDeleted.version.counter)|\(occ.isDeleted.version.device)"
+            guard !tombstonesBefore.contains(versionKey) else { return false }
+            return localSnapshot.contains {
+                $0.occurrenceSyncKey == occ.occurrenceKey || occ.semanticFingerprint.matches($0.semanticFingerprint)
+            }
+        }
+        if hasNewMatchingTombstone {
+            calendar?.refresh(refreshSources: true)
+        }
+
+        applyProjectedScheduleToCalendar()
     }
 
     private func applyReportToLocalStore(
@@ -3380,6 +3419,14 @@ final class IOSWorkspaceCoordinator: ObservableObject {
         try? await UNUserNotificationCenter.current().add(request)
     }
 
+    private func applyProjectedScheduleToCalendar() {
+        calendar?.applyRemoteSchedule(
+            replica.scheduleDoc.projectedOccurrences(),
+            deletedOccurrences: replica.scheduleDoc.activeRemoteTombstones(),
+            localDeviceID: deviceID
+        )
+    }
+
     private func updateScheduleFromLocalCalendar() {
         guard let calendar, let snapshot = lastLocalSchedule else { return }
         var reminderStates: [String: (override: ReminderOverride?, skipped: Bool, snooze: Date?, snoozeScope: ReminderDeliveryScope?, attended: Bool)] = [:]
@@ -3393,7 +3440,8 @@ final class IOSWorkspaceCoordinator: ObservableObject {
             snapshot.meetings,
             bindings: snapshot.bindings,
             suppressed: snapshot.suppressed,
-            reminderStates: reminderStates
+            reminderStates: reminderStates,
+            activeCalendarIDs: snapshot.activeCalendarIDs
         )
     }
 
@@ -3536,6 +3584,7 @@ final class IOSWorkspaceCoordinator: ObservableObject {
         if !result.sidecarChunks.isEmpty {
             replica.workspaceDoc.restoreTranscriptChunks(result.sidecarChunks)
         }
+        replicaDiskLoadCompleted = true
     }
 
     private static func writeReplicaToDisk(

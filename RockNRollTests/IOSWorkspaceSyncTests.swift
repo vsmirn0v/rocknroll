@@ -1707,4 +1707,126 @@ final class IOSWorkspaceSyncTests: XCTestCase {
         XCTAssertNil(f.workspace.syncError)
         XCTAssertEqual(f.scheduleCloud.fetchCalls, 0)
     }
+
+    func testLocalCalendarCancellationRemovesSyncedMeetingImmediatelyOffline() async throws {
+        let suiteName = "IOSWorkspaceSyncTests.LocalCancel.\(UUID().uuidString)"
+        let prefs = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        prefs.set(true, forKey: "iCloudSync.workspace")
+        prefs.set(true, forKey: "iCloudSync.shareCalendar")
+        prefs.set(true, forKey: "calendarMeetings.enabled")
+        prefs.set(["work"], forKey: "calendarMeetings.selected")
+
+        let now = Date()
+        let start = now.addingTimeInterval(600)
+        let end = now.addingTimeInterval(3600)
+        let roomURL = try XCTUnwrap(URL(string: "https://salutejazz.ru/calls/v93hki?psw=secret"))
+        let meeting = CalendarMeeting(
+            id: "ev-local-cancel",
+            seriesID: "ser-local-cancel",
+            calendarID: "work",
+            calendarTitle: "Work",
+            title: "Синк ТБ и РМО",
+            start: start,
+            end: end,
+            links: [roomURL],
+            externalSeriesID: "ext-ios-cancel"
+        )
+
+        final actor MutableCalendarReader: CalendarReading {
+            var events: [CalendarMeeting]
+            init(events: [CalendarMeeting]) { self.events = events }
+            func setEvents(_ next: [CalendarMeeting]) { events = next }
+            func access() -> CalendarAccess { .allowed }
+            func requestAccess() -> Bool { true }
+            func read(selected: Set<String>, now: Date, knownOrigins: Set<String>, aliases: [String: URL]) -> CalendarSnapshot {
+                .init(calendars: [MeetingCalendar(id: "work", name: "Work", source: "Exchange")], meetings: events)
+            }
+        }
+
+        let reader = MutableCalendarReader(events: [meeting])
+        let history = RoomHistoryStore(storage: RoomSyncCoordinatorTests.Storage())
+        let roomSync = RoomSyncCoordinator(
+            history: history,
+            name: "Vlad",
+            preferences: prefs,
+            storage: RoomSyncCoordinatorTests.Storage(),
+            transport: RoomSyncCoordinatorTests.Cloud()
+        )
+        roomSync.setEnabled(true)
+        roomSync.setSyncWorkspace(true)
+        roomSync.setShareCalendar(true)
+
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [CalendarMeetingStoreTests.Response.self]
+        let detector = MeetingEngineDetector(serviceName: "fixture", session: URLSession(configuration: config))
+        let reminders = CalendarReminderCoordinator(
+            preferences: prefs,
+            storage: CalendarReminderTests.Storage(),
+            notifications: CalendarReminderTests.Notifications()
+        )
+        let calendar = CalendarMeetingStore(
+            reader: reader,
+            detector: detector,
+            preferences: prefs,
+            storage: RoomSyncCoordinatorTests.Storage(),
+            reminders: reminders
+        )
+        calendar.knownEngine = { _ in .guest }
+
+        let store = IOSWorkspaceStore(root: temp.appendingPathComponent("LocalCancelDB", isDirectory: true))
+        try await store.prepare()
+        stores.append(store)
+
+        let scheduleCloud = MockZoneTransport<MeetingScheduleSyncRecord>()
+        let ws = IOSWorkspaceCoordinator(
+            store: store,
+            calendar: calendar,
+            syncPreferences: roomSync,
+            preferences: prefs,
+            outcomeWriter: MockOutcomeWriter(),
+            archiveStore: TranscriptArchiveStore(root: temp.appendingPathComponent("LocalCancelArchive", isDirectory: true), preferences: prefs),
+            libraryTransport: AnyCloudZoneTransport(MockZoneTransport<MeetingLibrarySyncRecord>()),
+            transcriptTransport: AnyCloudZoneTransport(MockZoneTransport<MeetingTranscriptSyncRecord>()),
+            scheduleTransport: AnyCloudZoneTransport(scheduleCloud),
+            isNetworkOnline: { true },
+            macGraceOverrideSeconds: 0.05,
+            scheduleTaskNotification: { _ in },
+            cancelTaskNotification: { _ in }
+        )
+        self.coordinator = ws
+        ws.start()
+        try await Task.sleep(for: .milliseconds(60))
+
+        // Seed Mac as another sourceDevice in CloudKit and sync initial state.
+        let macOcc = SyncedCalendarOccurrence(
+            occurrenceKey: meeting.occurrenceSyncKey,
+            seriesKey: "ext-ios-cancel",
+            title: meeting.title,
+            calendarTitle: "Work",
+            start: start,
+            end: end,
+            links: [roomURL],
+            invitation: roomURL,
+            engine: .guest,
+            sourceDevices: ["mac-peer": now],
+            sourceDeviceStates: ["mac-peer": SyncValue(true, version: SyncVersion(counter: 1, device: "mac-peer"))],
+            isDeleted: SyncValue(false, version: SyncVersion(counter: 1, device: "mac-peer")),
+            updatedAt: now
+        )
+        scheduleCloud.records["cal:" + meeting.occurrenceSyncKey] = .occurrence(macOcc)
+
+        calendar.refresh()
+        for _ in 0..<100 where calendar.loading { try await Task.sleep(for: .milliseconds(10)) }
+        await ws.synchronizeNow()
+        XCTAssertEqual(calendar.meetings.map(\.title), ["Синк ТБ и РМО"])
+
+        // Now cancel locally while CloudKit sync is blocked / offline (active meeting).
+        ws.hasActiveMeeting = { true }
+        await reader.setEvents([])
+        calendar.refresh()
+        for _ in 0..<100 where calendar.loading { try await Task.sleep(for: .milliseconds(10)) }
+
+        XCTAssertTrue(calendar.meetings.isEmpty, "Cancelled local meeting must vanish immediately without being resurrected as isRemoteSynced")
+        XCTAssertTrue(calendar.syncedRemoteMeetings.isEmpty)
+    }
 }

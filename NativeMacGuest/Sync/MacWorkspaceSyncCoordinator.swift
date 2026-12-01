@@ -66,7 +66,7 @@ final class MacWorkspaceSyncCoordinator: ObservableObject {
     private var remoteEventIDsBySession: [UUID: Set<String>] = [:]
     private var archivedFingerprints: [UUID: Int] = [:]
 
-    private var lastLocalSchedule: (meetings: [CalendarMeeting], bindings: [String: URL], suppressed: [String: Date])?
+    private var lastLocalSchedule: (meetings: [CalendarMeeting], bindings: [String: URL], suppressed: [String: Date], activeCalendarIDs: Set<String>)?
     private var cancellables: Set<AnyCancellable> = []
     private var pathMonitor: NWPathMonitor?
     private var reachabilityOnline = true
@@ -438,9 +438,18 @@ final class MacWorkspaceSyncCoordinator: ObservableObject {
         pathMonitor = monitor
         installObservers()
         if !syncPreferences.enabled || !syncPreferences.shareCalendar {
-            calendar?.applyRemoteSchedule([], localDeviceID: deviceID)
-        } else if !replica.scheduleDoc.occurrences.isEmpty {
-            calendar?.applyRemoteSchedule(replica.scheduleDoc.projectedOccurrences(), localDeviceID: deviceID)
+            calendar?.applyRemoteSchedule([], deletedOccurrences: [], localDeviceID: deviceID)
+        } else {
+            if lastLocalSchedule != nil {
+                let beforeDoc = replica.scheduleDoc
+                updateScheduleFromLocalCalendar()
+                if replica.scheduleDoc != beforeDoc {
+                    persistReplica()
+                }
+            }
+            if !replica.scheduleDoc.occurrences.isEmpty {
+                applyProjectedScheduleToCalendar()
+            }
         }
         scheduleSync(delayMilliseconds: 300)
     }
@@ -943,13 +952,19 @@ final class MacWorkspaceSyncCoordinator: ObservableObject {
         }.store(in: &cancellables)
 
         if let calendar {
-            calendar.onLocalScheduleSnapshot = { [weak self] meetings, bindings, suppressed in
+            calendar.onLocalScheduleSnapshot = { [weak self] meetings, bindings, suppressed, activeCalendarIDs in
                 guard let self else { return }
                 if let previous = self.lastLocalSchedule,
                    previous.meetings == meetings, previous.bindings == bindings,
-                   previous.suppressed == suppressed { return }
-                self.lastLocalSchedule = (meetings, bindings, suppressed)
+                   previous.suppressed == suppressed, previous.activeCalendarIDs == activeCalendarIDs { return }
+                self.lastLocalSchedule = (meetings, bindings, suppressed, activeCalendarIDs)
                 if self.syncPreferences.enabled && self.syncPreferences.shareCalendar {
+                    let beforeDoc = self.replica.scheduleDoc
+                    self.updateScheduleFromLocalCalendar()
+                    self.applyProjectedScheduleToCalendar()
+                    if self.replica.scheduleDoc != beforeDoc {
+                        self.persistReplica()
+                    }
                     self.scheduleSync(delayMilliseconds: 400, localChanges: false, zones: [.schedule])
                 }
             }
@@ -1349,6 +1364,11 @@ final class MacWorkspaceSyncCoordinator: ObservableObject {
         }
         let changes = try await scheduleTransport.fetch(session: zoneSession, after: replica.scheduleToken)
         replica.scheduleToken = changes.token
+        let tombstonesBefore = Set(
+            replica.scheduleDoc.activeRemoteTombstones().map {
+                "\($0.occurrenceKey)|\($0.isDeleted.version.counter)|\($0.isDeleted.version.device)"
+            }
+        )
         _ = replica.scheduleDoc.merge(changes.records)
 
         let expiredIDs = replica.scheduleDoc.pruneExpired()
@@ -1368,8 +1388,21 @@ final class MacWorkspaceSyncCoordinator: ObservableObject {
             }
         }
 
+        let remoteTombstones = replica.scheduleDoc.activeRemoteTombstones()
+        let localSnapshot = lastLocalSchedule?.meetings ?? []
+        let hasNewMatchingTombstone = remoteTombstones.contains { occ in
+            let versionKey = "\(occ.occurrenceKey)|\(occ.isDeleted.version.counter)|\(occ.isDeleted.version.device)"
+            guard !tombstonesBefore.contains(versionKey) else { return false }
+            return localSnapshot.contains {
+                $0.occurrenceSyncKey == occ.occurrenceKey || occ.semanticFingerprint.matches($0.semanticFingerprint)
+            }
+        }
+        if hasNewMatchingTombstone {
+            calendar?.refresh(refreshSources: true)
+        }
+
         let previousMeetings = calendar?.meetings
-        calendar?.applyRemoteSchedule(replica.scheduleDoc.projectedOccurrences(), localDeviceID: deviceID)
+        applyProjectedScheduleToCalendar()
         if calendar?.meetings != previousMeetings { scheduleSync() }
     }
 
@@ -2367,6 +2400,14 @@ final class MacWorkspaceSyncCoordinator: ObservableObject {
 
     // MARK: - Calendar Helpers
 
+    private func applyProjectedScheduleToCalendar() {
+        calendar?.applyRemoteSchedule(
+            replica.scheduleDoc.projectedOccurrences(),
+            deletedOccurrences: replica.scheduleDoc.activeRemoteTombstones(),
+            localDeviceID: deviceID
+        )
+    }
+
     private func updateScheduleFromLocalCalendar() {
         guard let calendar, let snapshot = lastLocalSchedule else { return }
         let reminderStates = calendar.reminders.syncedStatesByOccurrenceKey(for: snapshot.meetings.filter { !$0.isRemoteSynced })
@@ -2374,7 +2415,8 @@ final class MacWorkspaceSyncCoordinator: ObservableObject {
             snapshot.meetings,
             bindings: snapshot.bindings,
             suppressed: snapshot.suppressed,
-            reminderStates: reminderStates
+            reminderStates: reminderStates,
+            activeCalendarIDs: snapshot.activeCalendarIDs
         )
     }
 

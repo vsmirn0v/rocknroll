@@ -632,6 +632,94 @@ final class CalendarMeetingStoreTests: XCTestCase {
         XCTAssertEqual(storeB.upcoming.count, 1)
         XCTAssertEqual(storeB.upcoming.first?.invitation, thirdURL)
     }
+
+    func testRemoteTombstoneSuppressesMatchingStaleLocalMeetingWithoutHidingEditedOrUnrelatedMeetings() async throws {
+        let now = Date()
+        let start = now.addingTimeInterval(600)
+        let end = now.addingTimeInterval(3600)
+        let cancelledURL = URL(string: "https://meeting.example.test/calls/cancelled-room?psw=one")!
+        let otherURL = URL(string: "https://meeting.example.test/calls/active-room?psw=two")!
+
+        let cancelledLocal = CalendarMeeting(
+            id: "ev-cancelled",
+            seriesID: "ser-cancelled",
+            calendarID: "work",
+            calendarTitle: "Work",
+            title: "Синк ТБ и РМО",
+            start: start,
+            end: end,
+            links: [cancelledURL],
+            externalSeriesID: "ios-cancelled"
+        )
+        let activeLocal = CalendarMeeting(
+            id: "ev-active",
+            seriesID: "ser-active",
+            calendarID: "work",
+            calendarTitle: "Work",
+            title: "Текущие задачи",
+            start: start.addingTimeInterval(1800),
+            end: end.addingTimeInterval(1800),
+            links: [otherURL],
+            externalSeriesID: "ios-active"
+        )
+        let reader = Reader(events: [cancelledLocal, activeLocal])
+        let (store, _) = make(reader)
+        defer { store.setEnabled(false) }
+        store.foregrounded(allowAutomaticJoin: false)
+        try await ready(store)
+        XCTAssertEqual(store.upcoming.map(\.id), ["ev-cancelled", "ev-active"])
+
+        let tombstone = SyncedCalendarOccurrence(
+            occurrenceKey: "mac-cancelled|\(Int64(start.timeIntervalSince1970.rounded()))",
+            seriesKey: "mac-cancelled",
+            title: "Синк ТБ и РМО",
+            calendarTitle: "Work",
+            start: start,
+            end: end,
+            links: [cancelledURL],
+            invitation: cancelledURL,
+            engine: .guest,
+            sourceDevices: [:],
+            isDeleted: SyncValue(true, version: SyncVersion(counter: 5, device: "mac")),
+            updatedAt: now
+        )
+        store.applyRemoteSchedule([], deletedOccurrences: [tombstone], localDeviceID: "ios")
+        XCTAssertEqual(store.upcoming.map(\.id), ["ev-active"], "Remote tombstone must suppress matching stale local occurrence while keeping unrelated events")
+
+        // If the local meeting was rescheduled to a new time, the old tombstone no longer matches.
+        let rescheduled = CalendarMeeting(
+            id: "ev-cancelled",
+            seriesID: "ser-cancelled",
+            calendarID: "work",
+            calendarTitle: "Work",
+            title: "Синк ТБ и РМО",
+            start: start.addingTimeInterval(7200),
+            end: end.addingTimeInterval(7200),
+            links: [cancelledURL],
+            externalSeriesID: "ios-cancelled"
+        )
+        await reader.setEvents([rescheduled, activeLocal], delay: .zero)
+        store.refresh()
+        try await ready(store)
+        XCTAssertEqual(Set(store.upcoming.map(\.id)), ["ev-cancelled", "ev-active"])
+    }
+
+    func testVisibleWindowReceivesCalendarChangeNotificationsWhileBackgrounded() async throws {
+        let reader = Reader(events: [event()])
+        let (store, _) = make(reader)
+        defer { store.setEnabled(false) }
+        store.hasVisibleWindow = { true }
+        store.foregrounded(allowAutomaticJoin: false)
+        try await ready(store)
+        let before = await reader.selections.count
+
+        store.backgrounded()
+        store.calendarDidChange()
+        try await Task.sleep(for: .milliseconds(400))
+        try await ready(store)
+        let after = await reader.selections.count
+        XCTAssertEqual(after, before + 1)
+    }
 }
 
 @MainActor

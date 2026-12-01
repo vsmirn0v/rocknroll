@@ -442,7 +442,7 @@ struct NativeGuestApplication {
         if let workspace { workspace.populateWindowMenu(menu) } else { NativeDesktopWorkspace.addStandardWindowItems(menu) }
     }
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
-    func applicationDidBecomeActive(_ notification: Notification) { workspace?.library.foregrounded() }
+    func applicationDidBecomeActive(_ notification: Notification) { workspace?.foregrounded() }
     func applicationDidResignActive(_ notification: Notification) { workspace?.backgrounded() }
     func application(_ application: NSApplication, open urls: [URL]) {
         guard launched else { launchURLs = Array(urls.prefix(1)); return }

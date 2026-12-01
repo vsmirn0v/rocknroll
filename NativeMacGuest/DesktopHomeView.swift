@@ -267,6 +267,13 @@ struct NativeDesktopHomeView: View {
             }
         }
         .onChange(of: homeSnapshot.items.isEmpty) { if $0 { hoveringHomeMeetings = false } }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didResignActiveNotification)) { _ in
+            if hoveringHomeMeetings { hoveringHomeMeetings = false }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            hoveringHomeMeetings = false
+            refreshHome()
+        }
         .onDisappear { library.calendar.setScheduledUIBlocked(false); if editingName { library.sync.endNameEditing() } }
         .onReceive(library.objectWillChange) { _ in Task { @MainActor in refreshHome() } }
         .onChange(of: editingName) { value in

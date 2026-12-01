@@ -60,6 +60,7 @@ actor AppleCalendarReader: CalendarReading {
     }
     func read(selected: Set<String>, now: Date, knownOrigins: Set<String>, aliases: [String: URL]) -> CalendarSnapshot {
         guard access() == .allowed else { return .init(calendars: [], meetings: []) }
+        store.reset()
         let calendars = store.calendars(for: .event)
         let options = calendars.map { calendar in
             let components = calendar.cgColor?.components ?? []
@@ -86,6 +87,7 @@ actor AppleCalendarReader: CalendarReading {
     }
     func readRange(selected: Set<String>, interval: DateInterval, knownOrigins: Set<String>, aliases: [String: URL]) -> [CalendarMeeting] {
         guard access() == .allowed, interval.duration > 0 else { return [] }
+        store.reset()
         let chosen = store.calendars(for: .event).filter { selected.contains($0.calendarIdentifier) }
         guard !chosen.isEmpty else { return [] }
         return Array(mapEvents(in: interval, calendars: chosen, knownOrigins: knownOrigins, aliases: aliases).prefix(400))

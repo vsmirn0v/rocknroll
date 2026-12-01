@@ -956,6 +956,7 @@ public struct SyncedCalendarOccurrence: Codable, Equatable, Identifiable, Sendab
     public var requiresChoice: Bool
     public var invitationVersion: SyncVersion?
     public var sourceDevices: [String: Date]
+    public var sourceDeviceStates: [String: SyncValue<Bool>]?
     public var boundInvitation: SyncValue<URL?>?
     public var reminderOverride: SyncValue<ReminderOverride?>?
     public var skipped: SyncValue<Bool>?
@@ -971,7 +972,7 @@ public struct SyncedCalendarOccurrence: Codable, Equatable, Identifiable, Sendab
     private enum CodingKeys: String, CodingKey {
         case occurrenceKey, seriesKey, title, calendarTitle, start, end
         case originalOccurrenceStart, allDay, tentative, links, invitation
-        case engine, endpoint, requiresChoice, invitationVersion, sourceDevices, boundInvitation
+        case engine, endpoint, requiresChoice, invitationVersion, sourceDevices, sourceDeviceStates, boundInvitation
         case reminderOverride, skipped, snoozeUntil, snoozeScope
         case attendedDevices, linkedSessionID, isDeleted, updatedAt
     }
@@ -994,6 +995,9 @@ public struct SyncedCalendarOccurrence: Codable, Equatable, Identifiable, Sendab
         try container.encode(requiresChoice, forKey: .requiresChoice)
         try container.encodeIfPresent(invitationVersion, forKey: .invitationVersion)
         try container.encode(sourceDevices, forKey: .sourceDevices)
+        if let sourceDeviceStates, !sourceDeviceStates.isEmpty {
+            try container.encode(sourceDeviceStates, forKey: .sourceDeviceStates)
+        }
         try container.encodeIfPresent(boundInvitation, forKey: .boundInvitation)
         try container.encodeIfPresent(reminderOverride, forKey: .reminderOverride)
         try container.encodeIfPresent(skipped, forKey: .skipped)
@@ -1023,6 +1027,7 @@ public struct SyncedCalendarOccurrence: Codable, Equatable, Identifiable, Sendab
         requiresChoice: Bool = false,
         invitationVersion: SyncVersion? = nil,
         sourceDevices: [String: Date] = [:],
+        sourceDeviceStates: [String: SyncValue<Bool>]? = nil,
         boundInvitation: SyncValue<URL?>? = nil,
         reminderOverride: SyncValue<ReminderOverride?>? = nil,
         skipped: SyncValue<Bool>? = nil,
@@ -1049,6 +1054,7 @@ public struct SyncedCalendarOccurrence: Codable, Equatable, Identifiable, Sendab
         self.requiresChoice = requiresChoice
         self.invitationVersion = invitationVersion
         self.sourceDevices = sourceDevices
+        self.sourceDeviceStates = sourceDeviceStates?.isEmpty == true ? nil : sourceDeviceStates
         self.boundInvitation = boundInvitation
         self.reminderOverride = reminderOverride
         self.skipped = skipped
@@ -1063,6 +1069,7 @@ public struct SyncedCalendarOccurrence: Codable, Equatable, Identifiable, Sendab
     public var maximumCounter: Int64 {
         [
             invitationVersion?.counter,
+            sourceDeviceStates?.values.map(\.version.counter).max(),
             boundInvitation?.version.counter,
             reminderOverride?.version.counter,
             skipped?.version.counter,
@@ -1112,9 +1119,16 @@ public struct SyncedCalendarOccurrence: Codable, Equatable, Identifiable, Sendab
             result.invitationVersion = inviteSource.invitationVersion
         }
         result.originalOccurrenceStart = result.originalOccurrenceStart ?? (preferOtherMeta ? originalOccurrenceStart : other.originalOccurrenceStart)
+        var mergedDeviceStates = sourceDeviceStates ?? [:]
+        for (dev, state) in other.sourceDeviceStates ?? [:] {
+            mergedDeviceStates[dev] = mergedDeviceStates[dev]?.merging(state) ?? state
+        }
+        result.sourceDeviceStates = mergedDeviceStates.isEmpty ? nil : mergedDeviceStates
+
         let mergedDeleted = isDeleted.merging(other.isDeleted)
         result.isDeleted = mergedDeleted
         if mergedDeleted.value {
+            var sources: [String: Date]
             if isDeleted.value && other.isDeleted.value {
                 var intersection: [String: Date] = [:]
                 for (device, seen) in sourceDevices {
@@ -1122,15 +1136,27 @@ public struct SyncedCalendarOccurrence: Codable, Equatable, Identifiable, Sendab
                         intersection[device] = max(seen, otherSeen)
                     }
                 }
-                result.sourceDevices = intersection
+                sources = intersection
             } else {
-                result.sourceDevices = isDeleted.value ? sourceDevices : other.sourceDevices
+                sources = isDeleted.value ? sourceDevices : other.sourceDevices
             }
+            for (dev, state) in mergedDeviceStates where !state.value {
+                sources.removeValue(forKey: dev)
+            }
+            result.sourceDevices = sources
         } else {
             var sources = isDeleted.value ? [:] : sourceDevices
             if !other.isDeleted.value {
                 for (device, seen) in other.sourceDevices {
                     sources[device] = max(sources[device] ?? seen, seen)
+                }
+            }
+            for (dev, state) in mergedDeviceStates {
+                if !state.value {
+                    sources.removeValue(forKey: dev)
+                } else if sources[dev] == nil {
+                    sources[dev] = [sourceDevices[dev], other.sourceDevices[dev]].compactMap { $0 }.max()
+                        ?? max(updatedAt, other.updatedAt)
                 }
             }
             result.sourceDevices = sources
@@ -1184,9 +1210,18 @@ public struct SyncedCalendarOccurrence: Codable, Equatable, Identifiable, Sendab
         var result = base
         result.originalOccurrenceStart = result.originalOccurrenceStart ?? secondary.originalOccurrenceStart
 
+        var mergedDeviceStates = base.sourceDeviceStates ?? [:]
+        for (dev, secState) in secondary.sourceDeviceStates ?? [:] where secState.value {
+            mergedDeviceStates[dev] = mergedDeviceStates[dev]?.merging(secState) ?? secState
+        }
+        result.sourceDeviceStates = mergedDeviceStates.isEmpty ? nil : mergedDeviceStates
+
         var sources = base.sourceDevices
-        for (device, seen) in secondary.sourceDevices {
+        for (device, seen) in secondary.sourceDevices where mergedDeviceStates[device]?.value != false {
             sources[device] = max(sources[device] ?? seen, seen)
+        }
+        for (dev, state) in mergedDeviceStates where !state.value {
+            sources.removeValue(forKey: dev)
         }
         result.sourceDevices = sources
 

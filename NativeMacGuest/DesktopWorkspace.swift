@@ -412,6 +412,9 @@ import UserNotifications
         }
         library.sync.hasActiveMeeting = hasLiveMeetingCheck
         workspaceSync.hasActiveMeeting = hasLiveMeetingCheck
+        library.calendar.hasVisibleWindow = { [weak self] in
+            self?.window.map { $0.isVisible && !$0.isMiniaturized } ?? false
+        }
         library.sync.onSyncNow = { [weak self] in
             self?.workspaceSync.scheduleSync(delayMilliseconds: 150, localChanges: false)
         }
@@ -1803,6 +1806,16 @@ import UserNotifications
         meetings.first { continuationSessions[$0.sessionID] == session }
     }
     func activate() { library.foregrounded(); if meeting != nil { showMeeting() } else { show() } }
+    func foregrounded() {
+        library.foregrounded()
+        let hasLive = meetings.contains { model in
+            !meetingLeaves.keys.contains(model.sessionID) &&
+                [.connecting, .connected, .reconnecting].contains(model.snapshot.phase)
+        }
+        if !hasLive, (workspaceSync.lastSyncedAt.map { Date().timeIntervalSince($0) >= 60 } ?? true) {
+            workspaceSync.scheduleSync(delayMilliseconds: 250, localChanges: false)
+        }
+    }
     func backgrounded() { library.backgrounded() }
     func cloudNotification(_ userInfo: [AnyHashable: Any] = [:]) async {
         let subscription = CKNotification(fromRemoteNotificationDictionary: userInfo)?.subscriptionID
