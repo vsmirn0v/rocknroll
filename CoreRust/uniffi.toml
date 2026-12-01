@@ -1,0 +1,11 @@
+[bindings.cs]
+namespace = "RockNRoll.Core"
+cdylib_name = "rocknroll_core"
+
+[bindings.kotlin]
+package_name = "ru.glowsoft.rocknroll.core"
+cdylib_name = "rocknroll_core"
+
+[bindings.swift]
+module_name = "RockNRollCore"
+cdylib_name = "rocknroll_core"

@@ -1,0 +1,9 @@
+[package]
+name = "rock-voice-worker"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+rocknroll-media.workspace = true
+serde_json.workspace = true

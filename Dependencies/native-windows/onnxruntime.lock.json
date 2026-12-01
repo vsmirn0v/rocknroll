@@ -1,0 +1,24 @@
+{
+  "schemaVersion": 1,
+  "sherpaOnnxVersion": "2.0.1",
+  "onnxRuntime": {
+    "executionProviders": ["DirectML", "CUDA", "CPU"],
+    "sharedConsumers": [
+      "rocknroll-ai (sherpa-onnx VAD/ASR)",
+      "rock-voice-worker.exe (VoxCPM2 ort)"
+    ],
+    "modelCatalog": "NativeMacGuest/Attention/ListenModels.json"
+  },
+  "targets": {
+    "win-x64": {
+      "status": "pending-windows-pin",
+      "onnxruntimeDllSHA256": null,
+      "directmlDllSHA256": null
+    },
+    "win-arm64": {
+      "status": "pending-windows-pin",
+      "onnxruntimeDllSHA256": null,
+      "directmlDllSHA256": null
+    }
+  }
+}

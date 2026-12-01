@@ -1,0 +1,34 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net8.0-windows10.0.19041.0</TargetFramework>
+    <TargetPlatformMinVersion>10.0.19041.0</TargetPlatformMinVersion>
+    <RootNamespace>RockNRoll.WinUI</RootNamespace>
+    <ApplicationManifest>app.manifest</ApplicationManifest>
+    <Platforms>x64;ARM64</Platforms>
+    <RuntimeIdentifiers>win-x64;win-arm64</RuntimeIdentifiers>
+    <UseWinUI>true</UseWinUI>
+    <EnableMsixTooling>true</EnableMsixTooling>
+    <WindowsPackageType>None</WindowsPackageType>
+    <WindowsAppSDKSelfContained>true</WindowsAppSDKSelfContained>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <DefineConstants>$(DefineConstants);DISABLE_XAML_GENERATED_MAIN</DefineConstants>
+    <AssemblyName>RockNRoll</AssemblyName>
+    <CoreRustOutDir Condition="'$(CoreRustOutDir)' == ''">..\..\CoreRust\target\release</CoreRustOutDir>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Microsoft.WindowsAppSDK" Version="1.6.241114003" />
+    <PackageReference Include="Microsoft.Web.WebView2" Version="1.0.2903.40" />
+    <PackageReference Include="Velopack" Version="0.0.942" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <None Include="$(CoreRustOutDir)\rocknroll_core.dll" Link="rocknroll_core.dll" CopyToOutputDirectory="PreserveNewest" Condition="Exists('$(CoreRustOutDir)\rocknroll_core.dll')" />
+    <None Include="$(CoreRustOutDir)\rocknroll-mcp.exe" Link="rocknroll-mcp.exe" CopyToOutputDirectory="PreserveNewest" Condition="Exists('$(CoreRustOutDir)\rocknroll-mcp.exe')" />
+    <None Include="$(CoreRustOutDir)\rock-voice-worker.exe" Link="rock-voice-worker.exe" CopyToOutputDirectory="PreserveNewest" Condition="Exists('$(CoreRustOutDir)\rock-voice-worker.exe')" />
+    <None Include="..\RockNRoll.MediaBridge\bin\$(Platform)\$(Configuration)\RockNRoll.MediaBridge.dll" Link="RockNRoll.MediaBridge.dll" CopyToOutputDirectory="PreserveNewest" Condition="Exists('..\RockNRoll.MediaBridge\bin\$(Platform)\$(Configuration)\RockNRoll.MediaBridge.dll')" />
+  </ItemGroup>
+</Project>

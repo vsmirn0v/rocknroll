@@ -1,0 +1,509 @@
+using System.Runtime.InteropServices;
+using System.Text.Json;
+using uniffi.rocknroll_core;
+
+namespace RockNRoll.WinUI.Interop;
+
+public sealed record HistorySummaryDto(
+    string SessionId,
+    string Title,
+    string? Invitation,
+    long StartedAt,
+    long? EndedAt,
+    string State,
+    string NotePreview,
+    long NoteRevision)
+{
+    public override string ToString() =>
+        string.IsNullOrEmpty(NotePreview) ? Title : $"{Title} — {NotePreview}";
+}
+
+public sealed record ParticipantInputDto(
+    string Id,
+    string Name,
+    bool IsLocal,
+    bool Speaking,
+    bool HasVideo,
+    bool IsSharing);
+
+public sealed record ViewportPlanDto(
+    IReadOnlyList<string> SubscribedCameraIds,
+    IReadOnlyList<string> SubscribedShareIds);
+
+public sealed record SyncOutcomeDto(
+    string Status,
+    uint Uploaded,
+    uint Downloaded);
+
+public sealed record PowerSnapshotDto(
+    bool PluggedIn,
+    int BatteryPercent,
+    bool PowerSaver);
+
+public sealed record VideoFrameDto(
+    ulong Sequence,
+    string ParticipantId,
+    bool IsScreenShare,
+    uint Width,
+    uint Height,
+    uint YStride,
+    uint UStride,
+    uint VStride,
+    byte[] Y,
+    byte[] U,
+    byte[] V);
+
+public sealed record LiveParticipantDto(
+    string Id,
+    string Name,
+    bool Speaking,
+    bool HasVideo,
+    bool IsSharing);
+
+public static class StartupTimingLog
+{
+    private static readonly object LogLock = new();
+
+    public static string FormatEvent(string phase, long elapsedMs)
+    {
+        return JsonSerializer.Serialize(new
+        {
+            @event = "startup-timing",
+            phase,
+            ms = elapsedMs
+        });
+    }
+
+    public static void Record(string phase, long elapsedMs, string? logPath = null)
+    {
+        try
+        {
+            string targetPath = logPath ?? Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                "RockNRoll",
+                "startup.log");
+            string? dir = Path.GetDirectoryName(targetPath);
+            if (!string.IsNullOrEmpty(dir))
+            {
+                Directory.CreateDirectory(dir);
+            }
+            string line = $"{DateTimeOffset.Now:O} {FormatEvent(phase, elapsedMs)}{Environment.NewLine}";
+            lock (LogLock)
+            {
+                File.AppendAllText(targetPath, line);
+            }
+        }
+        catch
+        {
+            // Non-fatal if diagnostics directory is read-only.
+        }
+    }
+}
+
+/// <summary>
+/// Real interop facade bridging WinUI 3 (and cross-platform .NET tests)
+/// to UniFFI-generated RockNRollCore (`rocknroll_core`) and native Windows `RockNRoll.MediaBridge.dll`.
+/// </summary>
+public sealed class CoreBridge : IDisposable
+{
+    private readonly Lazy<MeetingEngineHandle> _engine = new(
+        () => new MeetingEngineHandle(),
+        LazyThreadSafetyMode.ExecutionAndPublication);
+    private LibraryHandle? _library;
+    private string _dbPath = string.Empty;
+
+    private MeetingEngineHandle Engine => _engine.Value;
+
+    public bool IsEngineInitialized => _engine.IsValueCreated;
+
+    public void WarmUpEngine()
+    {
+        _ = _engine.Value;
+    }
+
+    public void InitializeLibrary(string? overrideDataDir = null)
+    {
+        string localRoot = overrideDataDir
+            ?? Environment.GetEnvironmentVariable("ROCKNROLL_DATA_DIR")
+            ?? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "RockNRoll");
+        _dbPath = Path.Combine(localRoot, "MeetingLibrary", "library.sqlite3");
+        Directory.CreateDirectory(Path.GetDirectoryName(_dbPath)!);
+        _library?.Dispose();
+        _library = LibraryHandle.Open(_dbPath);
+    }
+
+    public string DatabasePath => _dbPath;
+
+    public bool IsLiveKitWebRtcEnabled => RocknrollCoreMethods.IsLivekitWebrtcEnabled();
+
+    public string JoinRockLive(string rawUrl, string displayName)
+    {
+        var dest = RocknrollCoreMethods.ParseJoinDestination(rawUrl, null);
+        string sessionId = Engine.JoinRockLive(dest.InvitationUrl, displayName);
+        _library?.CreateOrUpdateSession(
+            sessionId,
+            dest.RoomId,
+            dest.InvitationUrl,
+            TimeZoneInfo.Local.Id,
+            "active"
+        );
+        return sessionId;
+    }
+
+    public string JoinMuted(string rawUrl)
+    {
+        var dest = RocknrollCoreMethods.ParseJoinDestination(rawUrl, null);
+        string sessionId = Engine.JoinFresh(dest.InvitationUrl);
+        _library?.CreateOrUpdateSession(
+            sessionId,
+            dest.RoomId,
+            dest.InvitationUrl,
+            TimeZoneInfo.Local.Id,
+            "active"
+        );
+        return sessionId;
+    }
+
+    public bool SetMicrophone(string sessionId, bool enabled)
+    {
+        return Engine.SetMicrophone(sessionId, enabled);
+    }
+
+    public bool Reconnect(string sessionId, bool automatic)
+    {
+        return Engine.Reconnect(sessionId, automatic);
+    }
+
+    public void StartInstantLeave(string sessionId)
+    {
+        Engine.StartInstantLeave(sessionId);
+    }
+
+    public IReadOnlyList<string> VisibleSessionIds()
+    {
+        return Engine.VisibleSessionIds();
+    }
+
+    public IReadOnlyList<string> OrderParticipants(IReadOnlyList<ParticipantInputDto> participants)
+    {
+        var input = participants
+            .Select(p => new FfiParticipantInput(p.Id, p.Name, p.IsLocal, p.Speaking, p.HasVideo, p.IsSharing))
+            .ToArray();
+        return Engine.OrderParticipants(input);
+    }
+
+    public ViewportPlanDto ComputeVideoSubscriptions(
+        IReadOnlyList<string> orderedIds,
+        uint pageStart,
+        uint pageSize,
+        string? focusedShareId,
+        string? focusedCameraId,
+        IReadOnlyList<string> sharingIds)
+    {
+        var plan = Engine.ComputeVideoSubscriptions(
+            orderedIds.ToArray(),
+            pageStart,
+            pageSize,
+            focusedShareId,
+            focusedCameraId,
+            sharingIds.ToArray());
+        return new ViewportPlanDto(plan.SubscribedCameraIds, plan.SubscribedShareIds);
+    }
+
+    public long SaveNote(string sessionId, string markdown)
+    {
+        if (_library == null) throw new InvalidOperationException("Library not initialized.");
+        return _library.SaveNote(sessionId, markdown);
+    }
+
+    public string? GetNote(string sessionId)
+    {
+        if (_library == null) throw new InvalidOperationException("Library not initialized.");
+        return _library.GetNote(sessionId);
+    }
+
+    public IReadOnlyList<HistorySummaryDto> ListHistorySummaries(uint limit = 50)
+    {
+        if (_library == null) throw new InvalidOperationException("Library not initialized.");
+        return _library.ListHistorySummaries(limit)
+            .Select(h => new HistorySummaryDto(
+                h.SessionId,
+                h.Title,
+                h.Invitation,
+                h.StartedAt,
+                h.EndedAt,
+                h.State,
+                h.NotePreview,
+                h.NoteRevision))
+            .ToArray();
+    }
+
+    public string ExportObsidianNote(string sessionId, string vaultDir, string backupDir)
+    {
+        if (_library == null) throw new InvalidOperationException("Library not initialized.");
+        return _library.ExportObsidianNote(sessionId, vaultDir, backupDir);
+    }
+
+    public IReadOnlyList<(string Id, string SessionId, string Title, string Snippet)> Search(string query, uint limit = 20)
+    {
+        if (_library == null) throw new InvalidOperationException("Library not initialized.");
+        return _library.Search(query, limit)
+            .Select(h => (h.Id, h.SessionId, h.Title, h.Snippet))
+            .ToArray();
+    }
+
+    public SyncOutcomeDto RunFolderSyncOnce(string rootDir, string passphrase, bool activeCall, uint timeoutMs = 5000)
+    {
+        var outcome = RocknrollCoreMethods.RunFolderSyncOnce(rootDir, passphrase, activeCall, timeoutMs);
+        return new SyncOutcomeDto(outcome.Status, outcome.Uploaded, outcome.Downloaded);
+    }
+
+    public (string Engine, string InvitationUrl, string RoomId, uint MaxNameScalars) ParseDestination(
+        string rawUrl,
+        string? joinLinkHost = null)
+    {
+        var d = RocknrollCoreMethods.ParseJoinDestination(rawUrl, joinLinkHost);
+        return (d.Engine.ToString(), d.InvitationUrl, d.RoomId, d.DisplayNameMaxScalars);
+    }
+
+    public string DecodeGuestPassword(string encodedPsw)
+    {
+        return RocknrollCoreMethods.DecodeGuestPassword(encodedPsw);
+    }
+
+    public (string Markdown, bool HadConflict, string? ArchivedLoser) MergeNoteThreeWay(
+        string? baseMarkdown,
+        string localMarkdown,
+        ulong localLamport,
+        string localDeviceId,
+        string remoteMarkdown,
+        ulong remoteLamport,
+        string remoteDeviceId)
+    {
+        var res = RocknrollCoreMethods.MergeNoteThreeWay(
+            baseMarkdown,
+            localMarkdown,
+            localLamport,
+            localDeviceId,
+            remoteMarkdown,
+            remoteLamport,
+            remoteDeviceId
+        );
+        return (res.Markdown, res.HadConflict, res.ArchivedLoser);
+    }
+
+    public void Leave(string sessionId)
+    {
+        Engine.Leave(sessionId);
+    }
+
+    public VideoFrameDto? PollLatestVideoFrame(string sessionId, ulong afterSequence)
+    {
+        var f = Engine.PollLatestVideoFrame(sessionId, afterSequence);
+        return f == null
+            ? null
+            : new VideoFrameDto(
+                f.Sequence,
+                f.ParticipantId,
+                f.IsScreenShare,
+                f.Width,
+                f.Height,
+                f.YStride,
+                f.UStride,
+                f.VStride,
+                f.Y,
+                f.U,
+                f.V);
+    }
+
+    public IReadOnlyList<LiveParticipantDto> ListLiveParticipants(string sessionId)
+    {
+        return Engine.ListLiveParticipants(sessionId)
+            .Select(p => new LiveParticipantDto(p.Id, p.Name, p.Speaking, p.HasVideo, p.IsSharing))
+            .ToArray();
+    }
+
+    public void StartScreenShare(string sessionId, uint width, uint height)
+    {
+        Engine.StartScreenShare(sessionId, width, height);
+    }
+
+    public void PushScreenShareI420(
+        string sessionId,
+        byte[] y,
+        byte[] u,
+        byte[] v,
+        uint yStride,
+        uint uStride,
+        uint vStride,
+        uint width,
+        uint height)
+    {
+        Engine.PushScreenShareI420(sessionId, y, u, v, yStride, uStride, vStride, width, height);
+    }
+
+    public void StopScreenShare(string sessionId)
+    {
+        Engine.StopScreenShare(sessionId);
+    }
+
+    // Native Windows MediaBridge helpers
+    public static int MediaBridgeVersion() => MediaBridgeNative.rnr_media_bridge_version();
+
+    public static IntPtr CreateRenderer(IntPtr swapChainPanelNative) =>
+        MediaBridgeNative.rnr_renderer_create(swapChainPanelNative);
+
+    public static bool PresentI420Frame(
+        IntPtr renderer,
+        IntPtr y,
+        IntPtr u,
+        IntPtr v,
+        int yStride,
+        int uStride,
+        int vStride,
+        uint width,
+        uint height) =>
+        MediaBridgeNative.rnr_renderer_present_i420(renderer, y, u, v, yStride, uStride, vStride, width, height) != 0;
+
+    public static void DestroyRendererAsync(IntPtr renderer)
+    {
+        if (renderer != IntPtr.Zero)
+        {
+            MediaBridgeNative.rnr_renderer_destroy_async(renderer);
+        }
+    }
+
+    public static string EnumerateWasapiEndpointsJson(int flow)
+    {
+        char[] buf = new char[8192];
+        int len = MediaBridgeNative.rnr_wasapi_enumerate_json(flow, buf, buf.Length);
+        return len > 0 ? new string(buf, 0, len) : "[]";
+    }
+
+    public static PowerSnapshotDto? GetPowerStatus()
+    {
+        int ok = MediaBridgeNative.rnr_power_status(out int plugged, out int battery, out int saver);
+        return ok != 0 ? new PowerSnapshotDto(plugged != 0, battery, saver != 0) : null;
+    }
+
+    public static string ListCaptureSourcesJson()
+    {
+        char[] buf = new char[16384];
+        int len = MediaBridgeNative.rnr_wgc_list_sources_json(buf, buf.Length);
+        return len > 0 ? new string(buf, 0, len) : "[]";
+    }
+
+    public static bool ExcludeWindowFromCapture(IntPtr hwnd) =>
+        MediaBridgeNative.rnr_exclude_window_from_capture(hwnd) != 0;
+
+    public static int GetHidTelephonyDeviceCount() =>
+        MediaBridgeNative.rnr_hid_telephony_device_count();
+
+    public static IntPtr CreateScreenCapture(bool isWindow, IntPtr targetHandle) =>
+        MediaBridgeNative.rnr_wgc_capture_create(isWindow ? 1 : 0, targetHandle);
+
+    public static unsafe bool CaptureScreenFrameI420(
+        IntPtr captureHandle,
+        byte[] yBuf,
+        byte[] uBuf,
+        byte[] vBuf,
+        out uint width,
+        out uint height)
+    {
+        width = 0;
+        height = 0;
+        if (captureHandle == IntPtr.Zero) return false;
+        fixed (byte* py = yBuf)
+        fixed (byte* pu = uBuf)
+        fixed (byte* pv = vBuf)
+        {
+            return MediaBridgeNative.rnr_wgc_capture_frame_i420(
+                captureHandle,
+                (IntPtr)py,
+                yBuf.Length,
+                (IntPtr)pu,
+                uBuf.Length,
+                (IntPtr)pv,
+                vBuf.Length,
+                out width,
+                out height) != 0;
+        }
+    }
+
+    public static void DestroyScreenCapture(IntPtr captureHandle)
+    {
+        if (captureHandle != IntPtr.Zero)
+        {
+            MediaBridgeNative.rnr_wgc_capture_destroy(captureHandle);
+        }
+    }
+
+    public void Dispose()
+    {
+        _library?.Dispose();
+        if (_engine.IsValueCreated)
+        {
+            _engine.Value.Dispose();
+        }
+    }
+
+    internal static class MediaBridgeNative
+    {
+        [DllImport("RockNRoll.MediaBridge.dll", CallingConvention = CallingConvention.StdCall)]
+        internal static extern int rnr_media_bridge_version();
+
+        [DllImport("RockNRoll.MediaBridge.dll", CallingConvention = CallingConvention.StdCall)]
+        internal static extern IntPtr rnr_renderer_create(IntPtr swapChainPanelNative);
+
+        [DllImport("RockNRoll.MediaBridge.dll", CallingConvention = CallingConvention.StdCall)]
+        internal static extern int rnr_renderer_present_i420(
+            IntPtr handle,
+            IntPtr y,
+            IntPtr u,
+            IntPtr v,
+            int yStride,
+            int uStride,
+            int vStride,
+            uint width,
+            uint height);
+
+        [DllImport("RockNRoll.MediaBridge.dll", CallingConvention = CallingConvention.StdCall)]
+        internal static extern int rnr_renderer_resize(IntPtr handle, uint width, uint height);
+
+        [DllImport("RockNRoll.MediaBridge.dll", CallingConvention = CallingConvention.StdCall)]
+        internal static extern void rnr_renderer_destroy_async(IntPtr handle);
+
+        [DllImport("RockNRoll.MediaBridge.dll", CallingConvention = CallingConvention.StdCall, CharSet = CharSet.Unicode)]
+        internal static extern int rnr_wasapi_enumerate_json(int flow, [Out] char[] outBuf, int outBufChars);
+
+        [DllImport("RockNRoll.MediaBridge.dll", CallingConvention = CallingConvention.StdCall)]
+        internal static extern int rnr_power_status(out int outPluggedIn, out int outBatteryPercent, out int outPowerSaver);
+
+        [DllImport("RockNRoll.MediaBridge.dll", CallingConvention = CallingConvention.StdCall, CharSet = CharSet.Unicode)]
+        internal static extern int rnr_wgc_list_sources_json([Out] char[] outBuf, int outBufChars);
+
+        [DllImport("RockNRoll.MediaBridge.dll", CallingConvention = CallingConvention.StdCall)]
+        internal static extern int rnr_exclude_window_from_capture(IntPtr hwnd);
+
+        [DllImport("RockNRoll.MediaBridge.dll", CallingConvention = CallingConvention.StdCall)]
+        internal static extern int rnr_hid_telephony_device_count();
+
+        [DllImport("RockNRoll.MediaBridge.dll", CallingConvention = CallingConvention.StdCall)]
+        internal static extern IntPtr rnr_wgc_capture_create(int isWindow, IntPtr targetHandle);
+
+        [DllImport("RockNRoll.MediaBridge.dll", CallingConvention = CallingConvention.StdCall)]
+        internal static extern int rnr_wgc_capture_frame_i420(
+            IntPtr handle,
+            IntPtr yOut,
+            int yCap,
+            IntPtr uOut,
+            int uCap,
+            IntPtr vOut,
+            int vCap,
+            out uint outWidth,
+            out uint outHeight);
+
+        [DllImport("RockNRoll.MediaBridge.dll", CallingConvention = CallingConvention.StdCall)]
+        internal static extern void rnr_wgc_capture_destroy(IntPtr handle);
+    }
+}

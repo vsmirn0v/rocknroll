@@ -21,3 +21,8 @@ investigation/
 work/
 output/
 *.xcresult/
+CoreRust/target/
+NativeWindowsGuest/**/bin/
+NativeWindowsGuest/**/obj/
+NativeWindowsGuest/.vs/
+NativeWindowsGuest/**/*.user

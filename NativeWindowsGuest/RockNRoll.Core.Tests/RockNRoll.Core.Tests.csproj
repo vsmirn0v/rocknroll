@@ -1,0 +1,32 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net8.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <IsPackable>false</IsPackable>
+    <IsTestProject>true</IsTestProject>
+    <Platforms>x64;ARM64</Platforms>
+    <CoreRustOutDir Condition="'$(CoreRustOutDir)' == ''">..\..\CoreRust\target\release</CoreRustOutDir>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Microsoft.NET.Test.Sdk" Version="17.11.1" />
+    <PackageReference Include="xunit" Version="2.9.2" />
+    <PackageReference Include="xunit.runner.visualstudio" Version="2.8.2" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <Compile Include="..\RockNRoll.WinUI\Interop\Generated\rocknroll_core.cs" Link="Generated\rocknroll_core.cs" />
+    <Compile Include="..\RockNRoll.WinUI\Interop\CoreBridge.cs" Link="CoreBridge.cs" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <None Include="$(CoreRustOutDir)\librocknroll_core.dylib" CopyToOutputDirectory="PreserveNewest" Condition="Exists('$(CoreRustOutDir)\librocknroll_core.dylib')" />
+    <None Include="$(CoreRustOutDir)\librocknroll_core.so" CopyToOutputDirectory="PreserveNewest" Condition="Exists('$(CoreRustOutDir)\librocknroll_core.so')" />
+    <None Include="$(CoreRustOutDir)\rocknroll_core.dll" CopyToOutputDirectory="PreserveNewest" Condition="Exists('$(CoreRustOutDir)\rocknroll_core.dll')" />
+    <None Include="..\..\CoreRust\target\x86_64-pc-windows-msvc\release\rocknroll_core.dll" CopyToOutputDirectory="PreserveNewest" Condition="!Exists('$(CoreRustOutDir)\rocknroll_core.dll') And Exists('..\..\CoreRust\target\x86_64-pc-windows-msvc\release\rocknroll_core.dll')" />
+    <None Include="..\RockNRoll.MediaBridge\bin\ARM64\Release\RockNRoll.MediaBridge.dll" CopyToOutputDirectory="PreserveNewest" Condition="'$(Platform)' != 'x64' And Exists('..\RockNRoll.MediaBridge\bin\ARM64\Release\RockNRoll.MediaBridge.dll')" />
+    <None Include="..\RockNRoll.MediaBridge\bin\x64\Release\RockNRoll.MediaBridge.dll" CopyToOutputDirectory="PreserveNewest" Condition="'$(Platform)' == 'x64' And Exists('..\RockNRoll.MediaBridge\bin\x64\Release\RockNRoll.MediaBridge.dll')" />
+  </ItemGroup>
+</Project>

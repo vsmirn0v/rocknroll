@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Window
+    x:Class="RockNRoll.WinUI.FloatingPipWindow"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    Title="Rock'n'Roll PiP">
+    <Grid Background="#141418">
+        <Grid.RowDefinitions>
+            <RowDefinition Height="*" />
+            <RowDefinition Height="Auto" />
+        </Grid.RowDefinitions>
+        <SwapChainPanel x:Name="PipVideoPanel" Grid.Row="0" />
+        <StackPanel Grid.Row="1" Orientation="Horizontal" Spacing="8" Padding="10,8" Background="#202028">
+            <ToggleButton x:Name="PipMicToggle" Content="Mic: Off" Click="OnPipMicToggled" />
+            <Button Content="Return to Call" Click="OnReturnClicked" />
+        </StackPanel>
+    </Grid>
+</Window>

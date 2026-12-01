@@ -1,0 +1,27 @@
+[package]
+name = "rocknroll-ffi"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "rocknroll_core"
+crate-type = ["cdylib", "rlib"]
+
+[features]
+livekit-webrtc = ["rocknroll-media/livekit-webrtc", "rocknroll-providers/livekit-webrtc"]
+
+[dependencies]
+chrono.workspace = true
+rocknroll-domain.workspace = true
+rocknroll-library.workspace = true
+rocknroll-media.workspace = true
+rocknroll-providers.workspace = true
+rocknroll-sync.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+uniffi.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

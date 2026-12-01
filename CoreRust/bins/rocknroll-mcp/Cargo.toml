@@ -1,0 +1,13 @@
+[package]
+name = "rocknroll-mcp-bin"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "rocknroll-mcp"
+path = "src/main.rs"
+
+[dependencies]
+rocknroll-library.workspace = true
+rocknroll-mcp.workspace = true

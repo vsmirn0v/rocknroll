@@ -1,0 +1,21 @@
+[package]
+name = "rocknroll-providers"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+livekit-webrtc = ["rocknroll-media/livekit-webrtc", "dep:livekit", "dep:futures-util"]
+
+[dependencies]
+futures-util = { version = "0.3", optional = true }
+livekit = { workspace = true, optional = true }
+reqwest.workspace = true
+rocknroll-domain.workspace = true
+rocknroll-media.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+url.workspace = true
+uuid.workspace = true

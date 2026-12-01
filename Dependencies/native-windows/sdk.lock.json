@@ -1,0 +1,51 @@
+{
+  "schemaVersion": 1,
+  "upstream": {
+    "branch": "branch-heads/8103",
+    "commit": "95554e4a0c5c343fdc989387d9d0ce18e2a2294b",
+    "depsSHA256": "d060df2421433efe13a0ab4f227174676f0b07f3c10a4be13b81d8dbe761a86f",
+    "sourceArchiveSHA256": "2a719753e99c2c84f5c8365eccbc6cbe77dd19a8da68ab7758faf56c25309074"
+  },
+  "patches": [
+    "Experiments/WebRTCM157/win/desktop-audio-gate-win.patch",
+    "Experiments/WebRTCM157/win/screen-detail-budget-win.patch",
+    "Experiments/WebRTCM157/win/synthetic-audio-source-win.patch",
+    "Experiments/WebRTCM157/win/livekit-deps-win.patch",
+    "Experiments/WebRTCM157/win/build-sdk-26100-win.patch"
+  ],
+  "requiredExports": [
+    "lk_rtc_set_application_capture_muted",
+    "lk_rtc_application_capture_state",
+    "lk_rtc_unmute_application_capture_if_state"
+  ],
+  "targets": {
+    "win-x64": {
+      "status": "verified",
+      "archive": "LiveKitWebRTC-m157-win-x64.tar.gz",
+      "archivePath": "/Volumes/HQ/VMs/artifacts/webrtc-m157-win/LiveKitWebRTC-m157-win-x64.tar.gz",
+      "sha256": "ee5733f0540a6e97ecd3fb94acb1b163cd2a571bec884d6bfc1cc883199adfad",
+      "archiveBytes": 85414330,
+      "webrtcLibSha256": "bfebd85a758f3504b380d9969a670323b717cd90f20015c3847f7a0c47046814",
+      "webrtcLibBytes": 92079130,
+      "verifiedExports": [
+        "lk_rtc_set_application_capture_muted",
+        "lk_rtc_application_capture_state",
+        "lk_rtc_unmute_application_capture_if_state"
+      ]
+    },
+    "win-arm64": {
+      "status": "verified",
+      "archive": "LiveKitWebRTC-m157-win-arm64.tar.gz",
+      "archivePath": "/Volumes/HQ/VMs/artifacts/webrtc-m157-win/LiveKitWebRTC-m157-win-arm64.tar.gz",
+      "sha256": "2dd5d8d4c75f5dfb11b7c7d3f96bdc3a8bd9229b341d3f24ccf7b10e5f6457b8",
+      "archiveBytes": 82983574,
+      "webrtcLibSha256": "1d6c5f8da1d24bb9a3f40248fdf5b2db48992ac736b8b5f54f3a50b9df5d0106",
+      "webrtcLibBytes": 78922798,
+      "verifiedExports": [
+        "lk_rtc_set_application_capture_muted",
+        "lk_rtc_application_capture_state",
+        "lk_rtc_unmute_application_capture_if_state"
+      ]
+    }
+  }
+}
