@@ -22,8 +22,10 @@ public sealed partial class MainWindow : Window
     private IntPtr _primaryRenderer = IntPtr.Zero;
     private readonly DispatcherQueueTimer _toastTimer;
     private CancellationTokenSource? _notesDebounceCts;
+    private CancellationTokenSource? _historySearchCts;
     private CancellationTokenSource? _mediaPumpCts;
     private CancellationTokenSource? _shareCaptureCts;
+    private long _historySearchGeneration;
     private long _historySelectionGeneration;
     private bool _libraryReady;
 
@@ -700,20 +702,41 @@ public sealed partial class MainWindow : Window
     {
         if (!_libraryReady) return;
         string query = HistorySearchBox.Text.Trim();
-        _ = Task.Run(() =>
+        var prevCts = _historySearchCts;
+        var cts = new CancellationTokenSource();
+        _historySearchCts = cts;
+        prevCts?.Cancel();
+        prevCts?.Dispose();
+        CancellationToken token = cts.Token;
+        long gen = Interlocked.Increment(ref _historySearchGeneration);
+
+        _ = Task.Run(async () =>
         {
-            if (string.IsNullOrEmpty(query))
+            try
             {
-                var summaries = _core.ListHistorySummaries(40);
-                DispatcherQueue.TryEnqueue(() => PopulateHistory(summaries));
-            }
-            else
-            {
-                var hits = _core.Search(query, 30);
-                DispatcherQueue.TryEnqueue(() =>
+                if (string.IsNullOrEmpty(query))
                 {
-                    HistoryListView.ItemsSource = hits.Select(h => $"{h.Title} — {h.Snippet}").ToArray();
-                });
+                    var summaries = _core.ListHistorySummaries(40);
+                    DispatcherQueue.TryEnqueue(() =>
+                    {
+                        if (Interlocked.Read(ref _historySearchGeneration) != gen) return;
+                        PopulateHistory(summaries);
+                    });
+                }
+                else
+                {
+                    await Task.Delay(150, token);
+                    var hits = _core.Search(query, 30);
+                    DispatcherQueue.TryEnqueue(() =>
+                    {
+                        if (Interlocked.Read(ref _historySearchGeneration) != gen) return;
+                        HistoryListView.ItemsSource = hits.Select(h => $"{h.Title} — {h.Snippet}").ToArray();
+                    });
+                }
+            }
+            catch (OperationCanceledException)
+            {
+                // Coalesced by newer search input.
             }
         });
     }
@@ -852,6 +875,7 @@ public sealed partial class MainWindow : Window
         }
         else
         {
+            _historySearchCts?.Cancel();
             _mediaPumpCts?.Cancel();
             StopScreenShareLoop(null);
             IntPtr renderer = Interlocked.Exchange(ref _primaryRenderer, IntPtr.Zero);

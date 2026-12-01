@@ -2279,7 +2279,8 @@ final class IOSWorkspaceCoordinator: ObservableObject {
                     isGeneratingOutcome: generatingSessionIDs.contains(src.id) || outcome?.state == "pending",
                     hasFailedOutcomeWithInput: hasFailedWithInput,
                     hasSnapshots: hasSnapshots,
-                    hasExpertBlocks: hasExperts
+                    hasExpertBlocks: hasExperts,
+                    isGeneratingExpertBlock: generatingExpertSessionIDs.contains(src.id)
                 )
                 return MeetingContentMeaningfulness.isMeaningful(input) {
                     let sessionChunks = chunks(for: canonicalID)
@@ -2402,24 +2403,39 @@ final class IOSWorkspaceCoordinator: ObservableObject {
             return (hasAny, hasSpeech)
         }.value
 
+        var hasAnyNonEmptySource = false
+        var allNonEmptySourcesLocalOnly = true
+        var hasAnySpeechEvent = false
+
         for sid in canonicals {
             if chunkCheck.hasAnyByCanonical.contains(sid) {
-                guard chunkCheck.hasSpeechByCanonical.contains(sid) else { continue }
+                hasAnyNonEmptySource = true
+                if chunkCheck.hasSpeechByCanonical.contains(sid) {
+                    hasAnySpeechEvent = true
+                }
                 let startedAt = startedAtByCanonical[sid] ?? now
                 let agedOut = retentionInterval.map { now.timeIntervalSince(startedAt) > $0 } ?? (retention == .off)
-                if agedOut { return true }
+                if !agedOut {
+                    allNonEmptySourcesLocalOnly = false
+                }
                 continue
             }
             let local = (try? await store.loadTranscriptEvents(sessionID: sid)) ?? []
             if !local.isEmpty {
-                if local.contains(where: { $0.kind == "transcript" }) { return true }
+                hasAnyNonEmptySource = true
+                if local.contains(where: { $0.kind == "transcript" }) {
+                    hasAnySpeechEvent = true
+                }
                 continue
             }
             if let archived = await archiveStore.loadTranscript(sessionID: sid), !archived.isEmpty {
-                if archived.contains(where: { $0.kind == "transcript" }) { return true }
+                hasAnyNonEmptySource = true
+                if archived.contains(where: { $0.kind == "transcript" }) {
+                    hasAnySpeechEvent = true
+                }
             }
         }
-        return false
+        return hasAnyNonEmptySource && allNonEmptySourcesLocalOnly && hasAnySpeechEvent
     }
 
     func transcriptForDisplay(sessionID: UUID) async -> (events: [SyncedTranscriptEvent], isLocalArchiveOnly: Bool) {

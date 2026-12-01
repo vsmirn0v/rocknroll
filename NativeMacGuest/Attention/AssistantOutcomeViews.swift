@@ -479,6 +479,9 @@ struct MeetingHistoryView: View {
     @State private var showingAddExpertSummary = false
     @State private var expertBlocks: [SyncedMeetingExpertBlock] = []
     @State private var loadedExpertBlocksSessionID: UUID?
+    @State private var cachedExpertEvents: [SyncedTranscriptEvent] = []
+    @State private var cachedExpertEventsSessionID: UUID?
+    @State private var cachedExpertEventsKey = ""
     @Environment(\.locale) private var locale
 
     private struct OutcomeTaskSheetTarget: Identifiable {
@@ -1107,12 +1110,11 @@ struct MeetingHistoryView: View {
             .task(id: card.sessionID) {
                 await reloadExpertBlocks(for: card.sessionID)
             }
+            .task(id: expertEventsTaskKey(for: card)) {
+                await loadExpertEventsIfNeeded(for: card, base: base)
+            }
             .sheet(isPresented: $showingAddExpertSummary) {
-                let rawSourceIDs = base.groupedCards(for: card.sessionID).map(\.sessionID)
-                let sourceIDs = Array(Set(([card.sessionID] + rawSourceIDs).flatMap {
-                    workspace?.workspaceSync.relatedSnapshotSessionIDs(for: $0, includeHistoryGroup: true) ?? [$0]
-                }))
-                let events = combinedExpertEvents(for: card, sourceIDs: sourceIDs)
+                let events = cachedExpertEventsSessionID == card.sessionID ? cachedExpertEvents : []
                 ExpertSummaryGeneratorSheet(
                     attention: attention,
                     card: card,
@@ -1195,11 +1197,9 @@ struct MeetingHistoryView: View {
             }
             .padding([.top, .horizontal], 20)
 
-            let rawSourceIDs = base.groupedCards(for: card.sessionID).map(\.sessionID)
-            let sourceIDs = Array(Set(([card.sessionID] + rawSourceIDs).flatMap {
-                workspace?.workspaceSync.relatedSnapshotSessionIDs(for: $0, includeHistoryGroup: true) ?? [$0]
-            }))
-            let events = combinedExpertEvents(for: card, sourceIDs: sourceIDs)
+            let events = (primaryBlock != nil || !secondaryBlocks.isEmpty) && cachedExpertEventsSessionID == card.sessionID
+                ? cachedExpertEvents
+                : []
 
             if let primaryBlock {
                 ExpertBlockCardView(
@@ -1274,20 +1274,56 @@ struct MeetingHistoryView: View {
         loadedExpertBlocksSessionID = sessionID
     }
 
-    private func combinedExpertEvents(for card: MeetingLibraryCard, sourceIDs: [UUID]) -> [SyncedTranscriptEvent] {
-        var byID: [String: SyncedTranscriptEvent] = [:]
-        for event in MeetingWorkspaceJournal.syncedTranscriptEvents(from: conversation(card.sessionID)?.events ?? []) {
-            byID[event.id] = event
+    private func expertEventsTaskKey(for card: MeetingLibraryCard) -> String {
+        let activeCount = loadedExpertBlocksSessionID == card.sessionID
+            ? expertBlocks.reduce(into: 0) { count, block in
+                if !block.isDeleted.value { count += 1 }
+            }
+            : 0
+        guard activeCount > 0 || showingAddExpertSummary else { return "" }
+        let archiveCount = loadedArchiveID == card.sessionID ? archivedEvents.count : -1
+        return "\(card.sessionID.uuidString)-\(journal.sessionsRevision)-\(currentSyncTopologyRevision)-\(archiveCount)-\(showingAddExpertSummary)"
+    }
+
+    private func loadExpertEventsIfNeeded(for card: MeetingLibraryCard, base: HistoryViewCache.BaseSnapshot) async {
+        let key = expertEventsTaskKey(for: card)
+        guard !key.isEmpty else {
+            if cachedExpertEventsSessionID != card.sessionID {
+                cachedExpertEvents = []
+                cachedExpertEventsSessionID = nil
+                cachedExpertEventsKey = ""
+            }
+            return
         }
-        for event in (workspace?.workspaceSync.syncedTranscriptEvents(for: sourceIDs) ?? []) {
-            byID[event.id] = event
-        }
-        if loadedArchiveID == card.sessionID {
-            for event in archivedEvents {
+        guard cachedExpertEventsKey != key || cachedExpertEventsSessionID != card.sessionID else { return }
+
+        let targetSessionID = card.sessionID
+        let rawSourceIDs = base.groupedCards(for: targetSessionID).map(\.sessionID)
+        let sourceIDs = Array(Set(([targetSessionID] + rawSourceIDs).flatMap {
+            workspace?.workspaceSync.relatedSnapshotSessionIDs(for: $0, includeHistoryGroup: true) ?? [$0]
+        }))
+        let rawJournalEvents = conversation(targetSessionID)?.events ?? []
+        let syncedEvents = await workspace?.workspaceSync.syncedTranscriptEventsAsync(for: sourceIDs) ?? []
+        let archiveEvents = loadedArchiveID == targetSessionID ? archivedEvents : []
+
+        let combined = await Task.detached(priority: .userInitiated) {
+            var byID: [String: SyncedTranscriptEvent] = [:]
+            for event in MeetingWorkspaceJournal.syncedTranscriptEvents(from: rawJournalEvents) {
                 byID[event.id] = event
             }
-        }
-        return byID.values.sorted { ($0.occurredAt, $0.id) < ($1.occurredAt, $1.id) }
+            for event in syncedEvents {
+                byID[event.id] = event
+            }
+            for event in archiveEvents {
+                byID[event.id] = event
+            }
+            return byID.values.sorted { ($0.occurredAt, $0.id) < ($1.occurredAt, $1.id) }
+        }.value
+
+        guard !Task.isCancelled else { return }
+        cachedExpertEvents = combined
+        cachedExpertEventsSessionID = targetSessionID
+        cachedExpertEventsKey = key
     }
 
     @ViewBuilder private func historyOutcomeActions(

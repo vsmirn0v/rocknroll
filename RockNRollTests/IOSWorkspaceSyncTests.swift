@@ -1833,6 +1833,7 @@ final class IOSWorkspaceSyncTests: XCTestCase {
 
     func testInitialSyncOffloadsDigestsAndSkipsRedundantReuploadOnSecondPass() async throws {
         let f = try await makeCoordinator(isOnline: { true }, graceOverride: 0.05)
+        f.workspace.outcomeConfig.autoGenerateOnLeave = false
         let controllerID = UUID()
         let now = Date()
         let url = URL(string: "https://meet.example.com/offload-digest")!

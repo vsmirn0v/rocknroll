@@ -58,6 +58,7 @@ final class MacWorkspaceSyncCoordinator: ObservableObject {
     private(set) var replicaRevision: UInt64 = 0
     private var cachedVisibleCardIDs: (revision: UInt64, ids: Set<UUID>)?
     private var cachedHistoryMembers: (cardsRevision: UInt64, replicaRevision: UInt64, byRoot: [UUID: [UUID]])?
+    private var cachedRelatedSnapshotIndex: (cardsRevision: UInt64, replicaRevision: UInt64, byCanonical: [UUID: [UUID]], byRoot: [UUID: [UUID]])?
     private var started = false
     private var pendingSyncTask: Task<Void, Never>?
     private var pendingSyncAt: Date?
@@ -584,14 +585,43 @@ final class MacWorkspaceSyncCoordinator: ObservableObject {
         }
     }
 
+    private func relatedSnapshotIndex() -> (byCanonical: [UUID: [UUID]], byRoot: [UUID: [UUID]]) {
+        let cardsRev = meetingLibrary.cardsRevision
+        let repRev = replicaRevision
+        if let cached = cachedRelatedSnapshotIndex,
+           cached.cardsRevision == cardsRev,
+           cached.replicaRevision == repRev {
+            return (cached.byCanonical, cached.byRoot)
+        }
+        let visible = visibleCardIDs()
+        var byCanonical: [UUID: [UUID]] = [:]
+        var byRoot: [UUID: [UUID]] = [:]
+        for sid in replica.workspaceDoc.sessions.keys {
+            let sidCanonical = canonicalSessionID(sid)
+            byCanonical[sidCanonical, default: []].append(sid)
+            let sidRoot = replica.workspaceDoc.resolveHistorySessionID(for: sid, visibleIDs: visible) {
+                replica.historyGroups?[$0]
+            }
+            byRoot[sidRoot, default: []].append(sid)
+        }
+        cachedRelatedSnapshotIndex = (cardsRev, repRev, byCanonical, byRoot)
+        return (byCanonical, byRoot)
+    }
+
     func relatedSnapshotSessionIDs(for id: UUID, includeHistoryGroup: Bool = true) -> [UUID] {
         let canonical = canonicalSessionID(id)
         let root = includeHistoryGroup ? historySessionID(canonical) : canonical
+        let index = relatedSnapshotIndex()
         var ids: Set<UUID> = [id, canonical, root]
-        for sid in replica.workspaceDoc.sessions.keys {
-            let sidCanonical = canonicalSessionID(sid)
-            if sidCanonical == canonical || (includeHistoryGroup && (sidCanonical == root || historySessionID(sid) == root)) {
-                ids.insert(sid)
+        if let canonicalMatches = index.byCanonical[canonical] {
+            ids.formUnion(canonicalMatches)
+        }
+        if includeHistoryGroup {
+            if let rootCanonicalMatches = index.byCanonical[root] {
+                ids.formUnion(rootCanonicalMatches)
+            }
+            if let rootMatches = index.byRoot[root] {
+                ids.formUnion(rootMatches)
             }
         }
         return ids.sorted { $0.uuidString < $1.uuidString }
@@ -659,6 +689,21 @@ final class MacWorkspaceSyncCoordinator: ObservableObject {
             }
         }
         return byEventID.values.sorted { ($0.occurredAt, $0.id) < ($1.occurredAt, $1.id) }
+    }
+
+    func syncedTranscriptEventsAsync(for sessionIDs: [UUID]) async -> [SyncedTranscriptEvent] {
+        let canonicalIDs = Array(Set(sessionIDs.map { canonicalSessionID($0) }))
+        guard !canonicalIDs.isEmpty else { return [] }
+        let doc = replica.workspaceDoc
+        return await Task.detached(priority: .userInitiated) {
+            var byEventID: [String: SyncedTranscriptEvent] = [:]
+            for canonical in canonicalIDs {
+                for event in doc.mergedTranscript(for: canonical) {
+                    byEventID[event.id] = event
+                }
+            }
+            return byEventID.values.sorted { ($0.occurredAt, $0.id) < ($1.occurredAt, $1.id) }
+        }.value
     }
 
     func association(for id: UUID) -> MeetingCalendarAssociation? {

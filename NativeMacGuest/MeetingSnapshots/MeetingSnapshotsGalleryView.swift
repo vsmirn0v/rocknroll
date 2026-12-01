@@ -115,7 +115,14 @@ private struct MacSnapshotCard: View {
             let url = await MeetingSnapshotStore.shared.imageURL(for: record)
             let cgImage: CGImage? = await Task.detached(priority: .utility) {
                 guard let source = CGImageSourceCreateWithURL(url as CFURL, nil) else { return nil }
-                return CGImageSourceCreateImageAtIndex(source, 0, nil)
+                let options: [CFString: Any] = [
+                    kCGImageSourceShouldCache: false,
+                    kCGImageSourceCreateThumbnailFromImageAlways: true,
+                    kCGImageSourceThumbnailMaxPixelSize: 588,
+                    kCGImageSourceCreateThumbnailWithTransform: true
+                ]
+                return CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary)
+                    ?? CGImageSourceCreateImageAtIndex(source, 0, nil)
             }.value
             if let cgImage {
                 thumbnail = NSImage(cgImage: cgImage, size: NSSize(width: cgImage.width, height: cgImage.height))
