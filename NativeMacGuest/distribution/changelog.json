@@ -2,6 +2,16 @@
   "schemaVersion": 1,
   "mac": [
     {
+      "build": 179,
+      "version": "0.3.0",
+      "channel": "beta",
+      "date": "2026-12-02",
+      "commit": "cb3e1ed6",
+      "items": [
+        "Harden off-main-actor workspace sync merge, saved record digest hashing, serialized transcript archiving, and Obsidian vault name caching."
+      ]
+    },
+    {
       "build": 178,
       "version": "0.3.0",
       "channel": "beta",
