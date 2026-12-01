@@ -2,6 +2,16 @@
   "schemaVersion": 1,
   "mac": [
     {
+      "build": 174,
+      "version": "0.3.0",
+      "channel": "beta",
+      "date": "2026-12-01",
+      "commit": "5f11ca3b",
+      "items": [
+        "Keep the Mac UI smooth during mic and speech model preparation: skip proactive VoiceClone GPU warm-up when Apple Neural Engine is ready (with on-demand GPU failover), lower launch warm-up priority and stagger model initialization, move CoreAudio/IOKit hardware reads off the main actor, lengthen foreground microphone grace period with a short settle delay, and coalesce local model status updates."
+      ]
+    },
+    {
       "build": 173,
       "version": "0.3.0",
       "channel": "beta",
@@ -1053,6 +1063,17 @@
     }
   ],
   "ios": [
+    {
+      "build": 181,
+      "version": "0.2.0",
+      "channel": "beta",
+      "date": "2026-12-01",
+      "commit": "5f11ca3b",
+      "items": [
+        "Keep the iOS UI responsive during foreground wake-word, dictation, and push-to-talk transitions by moving AVAudioSession and AVAudioEngine setup/teardown off the main actor and debouncing audio route and lifecycle refreshes.",
+        "Reduce live microphone session churn with a longer foreground audio grace window and short startup settle delay."
+      ]
+    },
     {
       "build": 180,
       "version": "0.2.0",
