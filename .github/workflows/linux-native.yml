@@ -47,7 +47,7 @@ jobs:
         run: |
           dotnet tool install -g vpk
           NFPM_VER="2.41.1"
-          NFPM_ARCH="${{ matrix.deb_arch }}"
+          if [ "${{ matrix.deb_arch }}" = "amd64" ]; then NFPM_ARCH="x86_64"; else NFPM_ARCH="arm64"; fi
           curl -fsSL "https://github.com/goreleaser/nfpm/releases/download/v${NFPM_VER}/nfpm_${NFPM_VER}_Linux_${NFPM_ARCH}.tar.gz" \
             | sudo tar -xz -C /usr/local/bin nfpm
 

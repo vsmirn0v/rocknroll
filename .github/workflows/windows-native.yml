@@ -112,11 +112,11 @@ jobs:
           --self-contained true -o dist/publish-${{ matrix.rid }} --nologo
 
       - name: Optional Authenticode sign binaries
-        if: ${{ secrets.WIN_SIGN_CERT_SHA1 != '' }}
         shell: pwsh
         env:
           WIN_SIGN_CERT_SHA1: ${{ secrets.WIN_SIGN_CERT_SHA1 }}
         run: |
+          if ([string]::IsNullOrWhiteSpace($env:WIN_SIGN_CERT_SHA1)) { exit 0 }
           signtool sign /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 /sha1 $env:WIN_SIGN_CERT_SHA1 dist/publish-${{ matrix.rid }}/RockNRoll.exe
 
       - name: Pack Velopack release
@@ -127,11 +127,11 @@ jobs:
           --outputDir dist/velopack-${{ matrix.rid }}
 
       - name: Optional Authenticode sign setup installer
-        if: ${{ secrets.WIN_SIGN_CERT_SHA1 != '' }}
         shell: pwsh
         env:
           WIN_SIGN_CERT_SHA1: ${{ secrets.WIN_SIGN_CERT_SHA1 }}
         run: |
+          if ([string]::IsNullOrWhiteSpace($env:WIN_SIGN_CERT_SHA1)) { exit 0 }
           signtool sign /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 /sha1 $env:WIN_SIGN_CERT_SHA1 dist/velopack-${{ matrix.rid }}/RockNRoll-stable-${{ matrix.rid }}-Setup.exe
 
       - name: Run WebRTC M157 & distribution contract tests
