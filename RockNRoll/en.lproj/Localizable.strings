@@ -4890,3 +4890,14 @@
 "Uses an INT8 quantized Core ML encoder for fast, accurate transcription." = "Uses an INT8 quantized Core ML encoder for fast, accurate transcription.";
 "~4× faster offline Neural Engine transcription for Russian & English (%@)." = "~4× faster offline Neural Engine transcription for Russian & English (%@).";
 "Applies when using Apple On-Device Speech. GigaAM v4 detects Russian and English automatically (v3 is Russian-only)." = "Applies when using Apple On-Device Speech. GigaAM v4 detects Russian and English automatically (v3 is Russian-only).";
+"Transcribed on this iPhone" = "Transcribed on this iPhone";
+"Presenter Mode" = "Presenter Mode";
+"Transcription paused" = "Transcription paused";
+"Broadcast screen" = "Broadcast screen";
+"Camera + slides" = "Camera + slides";
+"Unpin presenter" = "Unpin presenter";
+"Pin presenter" = "Pin presenter";
+"Live transcript" = "Live transcript";
+"Jitsi Meet" = "Jitsi Meet";
+"Could not detect Jitsi Meet configuration on %@." = "Could not detect Jitsi Meet configuration on %@.";
+"Jitsi server rejected these credentials." = "Jitsi server rejected these credentials.";

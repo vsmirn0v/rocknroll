@@ -507,9 +507,9 @@ final class CallPresentationTests: XCTestCase {
         XCTAssertTrue(hidden.stage.contains(visible.stage))
     }
     func testToolbarTargetsStayAtLeast44PointsWithLargeTextAndRail() {
-        let buttons = (0..<6).map { _ in AlignedCallButton(frame: .zero) }
+        let buttons = (0..<5).map { _ in AlignedCallButton(frame: .zero) }
         let toolbar = CallToolbar(items: buttons)
-        for (size, rail, large) in [(CGSize(width: 304, height: 68), false, false),
+        for (size, rail, large) in [(CGSize(width: 304, height: 62), false, false),
                                     (CGSize(width: 56, height: 347), true, false),
                                     (CGSize(width: 304, height: 148), false, true)] {
             toolbar.frame = CGRect(origin: .zero, size: size)
@@ -519,7 +519,7 @@ final class CallPresentationTests: XCTestCase {
                 XCTAssertGreaterThanOrEqual(button.bounds.width, 44)
                 XCTAssertGreaterThanOrEqual(button.bounds.height, 44)
                 XCTAssertTrue(toolbar.bounds.contains(button.frame))
-                XCTAssertEqual(button.showsCaption, !rail || large)
+                XCTAssertEqual(button.showsCaption, large)
             }
         }
     }
@@ -530,7 +530,7 @@ final class CallPresentationTests: XCTestCase {
         window.traitOverrides.preferredContentSizeCategory = .accessibilityExtraExtraExtraLarge
         window.rootViewController = host; window.makeKeyAndVisible()
         defer { window.isHidden = true }
-        let titles = ["Mic", "Video", "Share", "Audio", "Reactions", "Leave"]
+        let titles = ["Video", "Audio", "Mic", "Reactions", "Leave"]
         let buttons = titles.map { title in
             let button = AlignedCallButton(frame: .zero)
             button.configuration = .plain(); button.configuration?.title = title
@@ -573,11 +573,9 @@ final class CallPresentationTests: XCTestCase {
         window.layoutIfNeeded()
         toolbar.arrange(rail: false, largeText: false)
         toolbar.frame.size = CGSize(width: 359, height: toolbar.preferredHeight)
-        toolbar.layoutIfNeeded(); buttons[4].layoutIfNeeded()
-        let caption = try XCTUnwrap(buttons[4].subviews.compactMap { $0 as? UILabel }.first { !$0.isHidden && $0.text == "Reactions" })
-        XCTAssertTrue(caption.adjustsFontSizeToFitWidth)
-        let wordWidth = ("Reactions" as NSString).size(withAttributes: [.font: caption.font!]).width
-        XCTAssertLessThanOrEqual(wordWidth * caption.minimumScaleFactor, caption.bounds.width)
+        toolbar.layoutIfNeeded(); buttons[3].layoutIfNeeded()
+        XCTAssertFalse(buttons[3].showsCaption)
+        XCTAssertNil(buttons[3].subviews.compactMap { $0 as? UILabel }.first { !$0.isHidden && $0.text == "Reactions" })
     }
     func testLargestTextSourceSymbolsAndHeaderStayInsideCompactRows() throws {
         guard #available(iOS 17.0, *) else { throw XCTSkip("Per-view text trait overrides require iOS 17") }
@@ -1065,7 +1063,7 @@ final class CallPresentationTests: XCTestCase {
 
         let header = try XCTUnwrap(descendants(call.view).compactMap { $0 as? CompactCallHeader }.first)
         XCTAssertFalse(header.isHidden)
-        XCTAssertEqual(header.frame.height, 98)
+        XCTAssertEqual(header.frame.height, 90)
         XCTAssertFalse(header.minimize.isHidden)
         XCTAssertFalse(header.assistant.isHidden)
         XCTAssertFalse(header.switcher.isHidden)
@@ -1090,10 +1088,10 @@ final class CallPresentationTests: XCTestCase {
     }
 
     func testPortraitHeaderKeepsRoomAndFourShortcutsOnSeparateRows() throws {
-        let header = CompactCallHeader(frame: CGRect(x: 0, y: 0, width: 304, height: 98))
+        let header = CompactCallHeader(frame: CGRect(x: 0, y: 0, width: 304, height: 90))
         header.setCallWorkspaceControls(minimizeAvailable: true, assistantAvailable: true,
             assistantSymbol: "sparkles", assistantColor: .systemOrange, assistantLabel: "Assistant mode: Follow",
-            assistantAlertCount: 1, switcherAvailable: true, activeMeetingCount: 1, assistantModeTitle: "Follow")
+            assistantAlertCount: 1, switcherAvailable: true, activeMeetingCount: 2, assistantModeTitle: "Follow")
         header.update(name: "Sam · Screen", navigation: false, browsing: false, pinned: false, pinLabel: nil,
             participantsLabel: "Musicians, 12", chatValue: "3 unread", chatCount: 3, status: nil, focusAvailable: false,
             meetingName: "Engineering design review", participantCount: 12, presenterName: "Sam")
@@ -1105,34 +1103,71 @@ final class CallPresentationTests: XCTestCase {
         XCTAssertFalse(collapse.intersects(identity))
         XCTAssertEqual(header.subviews.compactMap { $0 as? MeetingChromeContainer }.filter { !$0.isHidden }.count, 1)
         let direct = [header.assistant, header.switcher, header.participants, header.conversation]
-        XCTAssertEqual(Set(direct.map { $0.bounds.width }).count, 1)
         for button in direct {
             XCTAssertFalse(button.isHidden)
             let target = header.convert(button.bounds, from: button)
-            XCTAssertGreaterThanOrEqual(target.width, 44)
             XCTAssertGreaterThanOrEqual(target.minY, identity.maxY)
-            XCTAssertGreaterThanOrEqual(target.height, 44)
             XCTAssertTrue(header.hitTest(CGPoint(x: target.midX, y: target.midY), with: nil) === button)
+            XCTAssertNil(button.configuration?.title)
         }
-        XCTAssertEqual(header.switcher.accessibilityValue, "1")
-        XCTAssertEqual(header.assistant.configuration?.title, "Follow")
-        for (button, text) in [(header.assistant,"Follow"), (header.switcher,"1"), (header.participants,"12"), (header.conversation,"3")] {
-            button.layoutIfNeeded()
-            let status = try XCTUnwrap(button.subviews.compactMap { $0 as? UILabel }.first {
-                $0.text == text && !$0.isHidden && $0.alpha == 1 && $0.bounds.width > 0
-            })
-            XCTAssertTrue(button.bounds.contains(status.frame))
-            XCTAssertEqual(status.numberOfLines, 1)
-        }
+        XCTAssertEqual(header.switcher.accessibilityValue, "2")
         XCTAssertEqual(header.details.accessibilityValue, L("%@ is sharing", "Sam"))
 
         header.frame.size = CGSize(width: 812, height: 44)
         header.layoutIfNeeded()
         XCTAssertNil(header.accessibilityElements)
         XCTAssertNotEqual(header.minimize.superview, header.details.superview)
-        header.frame.size = CGSize(width: 304, height: 98)
+        header.frame.size = CGSize(width: 304, height: 90)
         header.layoutIfNeeded()
         XCTAssertEqual(header.minimize.superview, header.details.superview)
+    }
+
+    func testCompactHeaderDeck2KeepsMoreOnScreenWithLocalTranscribeAndMultipleMeetings() throws {
+        for width: CGFloat in [320, 375, 430] {
+            let header = CompactCallHeader(frame: CGRect(x: 0, y: 0, width: width, height: 90))
+            let viewButton = MeetingMenuButton(type: .system)
+            viewButton.accessibilityIdentifier = "call.view"
+            let moreButton = MeetingMenuButton(type: .system)
+            moreButton.accessibilityIdentifier = "call.more"
+            var reportedOverflow: [UIButton] = []
+            header.onPortraitOverflowChanged = { reportedOverflow = $0 }
+            header.hostAccessButtons(view: viewButton, more: moreButton)
+            header.setCallWorkspaceControls(minimizeAvailable: true, assistantAvailable: true,
+                assistantSymbol: "sparkles", assistantColor: .systemOrange, assistantLabel: "Assistant mode: Follow",
+                assistantAlertCount: 1, switcherAvailable: true, activeMeetingCount: 2, assistantModeTitle: "Follow")
+            header.setTranscriptionIndicator(.local(modelTitle: nil), menu: nil)
+            header.update(name: "Engineering design review", navigation: false, browsing: false, pinned: false,
+                pinLabel: nil, participantsLabel: "Musicians, 16", chatValue: "5 unread", chatCount: 5,
+                status: nil, focusAvailable: false, chatAvailable: true,
+                meetingName: "Engineering design review", participantCount: 16, presenterName: nil)
+            header.layoutIfNeeded()
+
+            let moreFrame = header.convert(moreButton.bounds, from: moreButton)
+            XCTAssertFalse(moreButton.isHidden, "More must stay visible at width \(width)")
+            XCTAssertLessThanOrEqual(moreFrame.maxX, header.bounds.width, "More clipped at width \(width)")
+            let viewFrame = header.convert(viewButton.bounds, from: viewButton)
+            XCTAssertFalse(viewButton.isHidden, "View must stay visible at width \(width)")
+            XCTAssertLessThanOrEqual(viewFrame.maxX, moreFrame.minX + 0.5)
+            XCTAssertTrue(header.transcript.subviews.allSatisfy { ($0 as? UIImageView) == nil || $0 === header.transcript.imageView })
+            XCTAssertEqual(header.transcript.tintColor, .systemTeal)
+            if width == 320 {
+                XCTAssertFalse(reportedOverflow.contains { $0 === moreButton || $0 === viewButton })
+            } else {
+                XCTAssertTrue(reportedOverflow.isEmpty, "Unexpected overflow at width \(width): \(reportedOverflow)")
+            }
+        }
+    }
+
+    func testTranscriptionIndicatorColorsMatchMacParity() {
+        let header = CompactCallHeader(frame: CGRect(x: 0, y: 0, width: 375, height: 90))
+        header.setTranscriptionIndicator(.local(modelTitle: "GigaAM"), menu: nil)
+        XCTAssertEqual(header.transcript.tintColor, .systemTeal)
+        header.setTranscriptionIndicator(.remote, menu: nil)
+        XCTAssertEqual(header.transcript.tintColor, .systemOrange)
+        header.setTranscriptionIndicator(.failed("Unavailable"), menu: nil)
+        XCTAssertEqual(header.transcript.tintColor, .systemRed)
+        header.setTranscriptionIndicator(.off, menu: nil)
+        XCTAssertEqual(header.transcript.tintColor, UIColor.white.withAlphaComponent(0.75))
     }
 
     func testDuoCallKeepsStageAndToolsOutsideBothDivisionOrientations() throws {

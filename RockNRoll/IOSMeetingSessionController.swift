@@ -358,6 +358,12 @@ final class IOSMeetingSessionController: ObservableObject, CallEngine, Identifia
         localTranscriber.onSegmentsChanged = { [weak self] _ in
             self?.syncCatchUpTranscript()
         }
+        localTranscriber.$state
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in
+                self?.syncTranscriptionIndicator()
+            }
+            .store(in: &audioSubscriptions)
         configureStudio()
         videoDemand.onChange = { [weak self] in self?.updateVideoDemand() }
         observeWorkspaceAudio(workspaceAudio)
@@ -466,6 +472,11 @@ final class IOSMeetingSessionController: ObservableObject, CallEngine, Identifia
         if let output = workspaceAudio?.audio.output { view.setAudioOutput(output) }
         view.workspace.openVoiceReply = { [weak self] in self?.presentVoiceReplySheet() }
         view.workspace.openTranscriptionSettings = { [weak self] in self?.presentTranscriptionSettingsSheet() }
+        view.workspace.toggleLocalTranscriptionPause = { [weak self] in
+            guard let self else { return }
+            let running = self.localTranscriber.state.isRunning
+            self.catchUp.onSetTranscriptionEnabled?(!running)
+        }
         view.workspace.openNotes = { [weak self] in self?.onOpenNotes?() }
         view.workspace.openBoard = { [weak self] in self?.onOpenBoard?() }
         view.setHeld(quiet || isHeld)
@@ -483,6 +494,7 @@ final class IOSMeetingSessionController: ObservableObject, CallEngine, Identifia
         }
 
         callView = view
+        syncTranscriptionIndicator()
         return view
     }
 
@@ -2054,6 +2066,43 @@ final class IOSMeetingSessionController: ObservableObject, CallEngine, Identifia
             catchUp.transcriptUnavailableReason = nil
         }
         emitWorkspaceEvents()
+        syncTranscriptionIndicator()
+    }
+
+    private func syncTranscriptionIndicator() {
+        guard !leaving else { return }
+        let state: IOSTranscriptionIndicatorState
+        switch localTranscriber.state {
+        case .active(let model):
+            state = .local(modelTitle: model.title)
+        case .starting:
+            state = .local(modelTitle: nil)
+        case .unavailable(let reason):
+            state = providerTranscriptActive ? .remote : .failed(reason)
+        case .paused:
+            state = providerTranscriptActive ? .remote : .paused
+        case .off:
+            state = providerTranscriptActive ? .remote : .off
+        }
+        let running = localTranscriber.state.isRunning
+        var actions: [UIAction] = [
+            UIAction(
+                title: running ? L("Stop transcription") : L("Start transcription"),
+                image: UIImage(systemName: running ? "stop.circle" : "captions.bubble")
+            ) { [weak self] _ in
+                self?.catchUp.onSetTranscriptionEnabled?(!running)
+            }
+        ]
+        if callView?.workspace.openTranscriptionSettings != nil {
+            actions.append(UIAction(
+                title: L("Transcription & voice"),
+                image: UIImage(systemName: "gearshape")
+            ) { [weak self] _ in
+                self?.callView?.workspace.openTranscriptionSettings?()
+            })
+        }
+        let menu = UIMenu(children: actions)
+        callView?.setTranscriptionIndicator(state, menu: menu)
     }
 
     private func emitWorkspaceEvents() {

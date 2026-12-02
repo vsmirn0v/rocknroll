@@ -1771,7 +1771,26 @@ async fn probe_hardware_async(data_dir: PathBuf) -> HardwareStatus {
 }
 
 async fn resolve_join_async(raw: String, display_name: String) -> Result<ResolvedJoin, String> {
-    let dest = JoinDestination::parse(&raw, None).map_err(|e| e.to_string())?;
+    let dest = match JoinDestination::parse(&raw, None) {
+        Ok(parsed) => parsed,
+        Err(parse_err) => {
+            if let Ok(jitsi_target) = JitsiTarget::parse(&raw) {
+                let svc = JitsiBootstrapService::new();
+                if let Ok(prepared) = svc.prepare(&jitsi_target, &display_name).await {
+                    let canonical = prepared.target.invitation_url.to_string();
+                    let label = format!("Jitsi: {}", jitsi_target.room_id);
+                    return Ok(ResolvedJoin {
+                        dest: JoinDestination::Jitsi(jitsi_target),
+                        canonical_url: canonical,
+                        livekit_creds: None,
+                        jitsi_prepared: Some(prepared),
+                        label_override: Some(label),
+                    });
+                }
+            }
+            return Err(parse_err.to_string());
+        }
+    };
     let (canonical, creds_opt, label_override) = match &dest {
         JoinDestination::Jam(j) => {
             let service = JamService::new();

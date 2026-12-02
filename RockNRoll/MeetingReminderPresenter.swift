@@ -133,7 +133,7 @@ import UIKit
         let access = host.access, toolbar = host.toolbar
         let safe = parent.bounds.inset(by: parent.safeAreaInsets).insetBy(dx: 12, dy: 8)
         guard safe.width > 0, safe.height > 0 else { return false }
-        let controls = access.map { parent.convert($0.bounds, from: $0) } ?? CGRect(x: safe.maxX, y: safe.maxY - 48, width: 0, height: 48)
+        let controls = (access?.isHidden == false) ? parent.convert(access!.bounds, from: access!) : .zero
         let primary = toolbar.map { parent.convert($0.bounds, from: $0) } ?? controls
         let large = parent.traitCollection.preferredContentSizeCategory.isAccessibilityCategory
         let areas = MeetingReminderGeometry.freeAreas(in: safe, controls: [controls, primary])
@@ -151,15 +151,18 @@ import UIKit
         else { expanded = false }
         let chipSize = chip.sizeThatFits(CGSize(width: safe.width, height: 48))
         let chipWidth = max(100, chipSize.width + 12)
-        let candidate = CGRect(x: safe.minX, y: controls.midY - 24, width: chipWidth, height: 48)
-        let fits = safe.contains(candidate) && !large && !candidate.intersects(controls) &&
+        let chipAnchor = controls.isEmpty ? primary : controls
+        let chipY = controls.isEmpty ? primary.minY - 56 : controls.midY - 24
+        let candidate = CGRect(x: safe.minX, y: chipY, width: chipWidth, height: 48)
+        let fits = safe.contains(candidate) && !large && (controls.isEmpty || !candidate.intersects(controls)) &&
             (toolbar == nil || !candidate.intersects(primary))
+        let moreVisible = access?.isHidden == false || (access?.hostsViewAndMoreInHeader == true && toolbar?.isHidden == false)
         chip.frame = candidate
         card.isHidden = !expanded || placement == nil
-        chip.isHidden = expanded || !fits || access?.isHidden == true
+        chip.isHidden = expanded || !fits || !moreVisible
         let badge = !expanded && !fits && !events.isEmpty ? events.count : 0
         access?.setReminderBadge(badge)
-        return !card.isHidden || !chip.isHidden || (badge > 0 && access?.isHidden == false)
+        return !card.isHidden || !chip.isHidden || (badge > 0 && moreVisible)
     }
     func backgrounded() { expanded = false; cancelCollapse() }
     private func cancelCollapse() { collapseTask?.cancel(); collapseTask = nil }

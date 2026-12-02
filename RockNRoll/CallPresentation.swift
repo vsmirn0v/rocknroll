@@ -49,6 +49,14 @@ struct CallFold: Equatable {
     }
 }
 
+enum IOSTranscriptionIndicatorState: Equatable {
+    case off
+    case paused
+    case local(modelTitle: String?)
+    case remote
+    case failed(String?)
+}
+
 /// Geometry belongs to the visible call window, independently of media providers.
 struct CallPresentationGeometry {
     static let singleRowWidth: CGFloat = 520
@@ -115,7 +123,7 @@ struct CallPresentationGeometry {
             let width = max(0, safe.width - railWidth - 8)
             header = CGRect(x: compactHeader ? safe.minX : safe.minX + max(0, (width - 440) / 2), y: safe.minY,
                             width: compactHeader ? width : min(440, width),
-                            height: compactHeader ? (adaptiveHeader && width < Self.singleRowWidth ? 98 : 44) : headerHeight)
+                            height: compactHeader ? (adaptiveHeader && width < Self.singleRowWidth ? 90 : 44) : headerHeight)
             stage = CGRect(x: safe.minX, y: header.maxY + 6, width: width,
                            height: max(0, safe.maxY - header.maxY - 6))
         } else {
@@ -124,7 +132,7 @@ struct CallPresentationGeometry {
                              width: width, height: toolbarHeight)
             header = CGRect(x: floating ? safe.minX : safe.midX - min(440, safe.width) / 2, y: safe.minY,
                             width: floating ? safe.width : min(440, safe.width),
-                            height: compactHeader ? (adaptiveHeader && safe.width < Self.singleRowWidth ? 98 : 44) : headerHeight)
+                            height: compactHeader ? (adaptiveHeader && safe.width < Self.singleRowWidth ? 90 : 44) : headerHeight)
             stage = CGRect(x: safe.minX, y: header.maxY + 6, width: safe.width,
                            height: max(0, toolbar.minY - header.maxY - 14))
         }
@@ -149,6 +157,13 @@ enum MeetingControlMetrics {
 class MeetingMenuButton: UIButton {
     var onMenuVisibilityChanged: ((Bool) -> Void)?
     var boundedSymbolSide: CGFloat? { didSet { setNeedsLayout() } }
+    var minimumHitSize: CGSize = .zero
+    override func point(inside point: CGPoint, with event: UIEvent?) -> Bool {
+        guard minimumHitSize != .zero else { return super.point(inside: point, with: event) }
+        let dx = min(0, (bounds.width - minimumHitSize.width) / 2)
+        let dy = min(0, (bounds.height - minimumHitSize.height) / 2)
+        return bounds.insetBy(dx: dx, dy: dy).contains(point)
+    }
     override func layoutSubviews() {
         super.layoutSubviews()
         guard let side = boundedSymbolSide, let image = imageView else { return }
@@ -173,15 +188,32 @@ class MeetingMenuButton: UIButton {
     }
 }
 
-/// All captioned actions share an optical icon center and a caption baseline.
+/// All call actions share an optical icon center, optional stateful circle backdrop, and accessibility caption baseline.
 final class AlignedCallButton: MeetingMenuButton {
-    var showsCaption = true { didSet { if oldValue != showsCaption { setNeedsLayout() } } }
+    enum CircleStyle: Equatable {
+        case none
+        case neutral
+        case activeLight
+        case activeAccent
+        case mutedAlert
+        case activeTinted
+        case destructiveFilled
+    }
+
+    var showsCaption = false { didSet { if oldValue != showsCaption { setNeedsLayout() } } }
+    var circleStyle: CircleStyle = .none { didSet { if oldValue != circleStyle { setNeedsLayout() } } }
+    var isHeroCenter = false { didSet { if oldValue != isHeroCenter { setNeedsLayout() } } }
+    private let circleBackdrop = UIView()
     private let symbolView = UIImageView()
     private let caption = UILabel()
     private var symbolContent: UIView?
 
     override init(frame: CGRect) {
         super.init(frame: frame)
+        circleBackdrop.isUserInteractionEnabled = false
+        circleBackdrop.isAccessibilityElement = false
+        circleBackdrop.layer.cornerCurve = .continuous
+        circleBackdrop.isHidden = true
         symbolView.contentMode = .scaleAspectFit
         symbolView.isUserInteractionEnabled = false
         caption.textAlignment = .center
@@ -191,7 +223,7 @@ final class AlignedCallButton: MeetingMenuButton {
         caption.minimumScaleFactor = 0.75
         caption.allowsDefaultTighteningForTruncation = true
         caption.isUserInteractionEnabled = false
-        addSubview(symbolView); addSubview(caption)
+        addSubview(circleBackdrop); addSubview(symbolView); addSubview(caption)
     }
     required init?(coder: NSCoder) { nil }
     /// Custom icons use the same optical slot as ordinary SF Symbols.
@@ -202,18 +234,35 @@ final class AlignedCallButton: MeetingMenuButton {
         if let content { content.isUserInteractionEnabled = false; addSubview(content) }
         setNeedsLayout()
     }
-    override var intrinsicContentSize: CGSize { CGSize(width: 44, height: 60) }
+    override var intrinsicContentSize: CGSize { CGSize(width: 44, height: 54) }
     override func layoutSubviews() {
         super.layoutSubviews()
         imageView?.isHidden = true; titleLabel?.isHidden = true
         let font = MeetingControlMetrics.captionFont(for: traitCollection)
         caption.font = font
         caption.text = configuration?.title
-        let color = configuration?.baseForegroundColor ?? tintColor ?? .white
-        caption.textColor = color; symbolView.tintColor = color
-        caption.alpha = isEnabled ? 1 : 0.4; symbolView.alpha = caption.alpha
+        let effectiveForeground: UIColor
+        switch circleStyle {
+        case .none:
+            effectiveForeground = configuration?.baseForegroundColor ?? tintColor ?? .white
+        case .neutral:
+            effectiveForeground = UIColor.white.withAlphaComponent(0.88)
+        case .activeLight:
+            effectiveForeground = .black
+        case .activeAccent:
+            effectiveForeground = UIColor(red: 1, green: 0.60, blue: 0.33, alpha: 1)
+        case .mutedAlert:
+            effectiveForeground = UIColor(red: 1, green: 0.41, blue: 0.38, alpha: 1)
+        case .activeTinted, .destructiveFilled:
+            effectiveForeground = .white
+        }
+        caption.textColor = circleStyle == .none ? effectiveForeground : (configuration?.baseForegroundColor ?? .white)
+        symbolView.tintColor = effectiveForeground
+        let alpha: CGFloat = isEnabled ? 1 : 0.4
+        caption.alpha = alpha; symbolView.alpha = alpha
         caption.isHidden = !showsCaption
-        symbolView.image = configuration?.image?.withConfiguration(UIImage.SymbolConfiguration(pointSize: 22, weight: .medium))
+        let pointSize: CGFloat = (!showsCaption && isHeroCenter) ? 24 : 22
+        symbolView.image = configuration?.image?.withConfiguration(UIImage.SymbolConfiguration(pointSize: pointSize, weight: .medium))
         let textHeight = caption.sizeThatFits(CGSize(width: max(1, bounds.width - 2), height: .greatestFiniteMagnitude)).height
         let captionHeight = max(17, min(ceil(textHeight), max(17, bounds.height - 34)))
         let groupHeight: CGFloat = showsCaption ? 26 + 4 + captionHeight : 26
@@ -221,14 +270,53 @@ final class AlignedCallButton: MeetingMenuButton {
         symbolView.frame = CGRect(x: bounds.midX - 13, y: top, width: 26, height: 26)
         symbolView.isHidden = symbolContent != nil
         symbolContent?.frame = symbolView.frame
-        symbolContent?.alpha = caption.alpha
+        symbolContent?.alpha = alpha
         caption.frame = CGRect(x: 1, y: top + 30, width: max(0, bounds.width - 2), height: captionHeight)
+
+        let showCircle = !showsCaption && circleStyle != .none
+        circleBackdrop.isHidden = !showCircle
+        if showCircle {
+            let maxSide = min(bounds.width, bounds.height)
+            let desiredSide: CGFloat = isHeroCenter ? 52 : 44
+            let side = min(maxSide, desiredSide)
+            circleBackdrop.frame = CGRect(x: bounds.midX - side / 2, y: bounds.midY - side / 2, width: side, height: side)
+            circleBackdrop.layer.cornerRadius = side / 2
+            circleBackdrop.alpha = alpha
+            switch circleStyle {
+            case .none:
+                break
+            case .neutral:
+                circleBackdrop.backgroundColor = UIColor.white.withAlphaComponent(0.09)
+                circleBackdrop.layer.borderWidth = 1
+                circleBackdrop.layer.borderColor = UIColor.white.withAlphaComponent(0.08).cgColor
+            case .activeLight:
+                circleBackdrop.backgroundColor = .white
+                circleBackdrop.layer.borderWidth = 0
+                circleBackdrop.layer.borderColor = nil
+            case .activeAccent:
+                circleBackdrop.backgroundColor = UIColor(red: 1, green: 0.60, blue: 0.33, alpha: 0.22)
+                circleBackdrop.layer.borderWidth = 1.5
+                circleBackdrop.layer.borderColor = UIColor(red: 1, green: 0.60, blue: 0.33, alpha: 0.72).cgColor
+            case .mutedAlert:
+                circleBackdrop.backgroundColor = UIColor.systemRed.withAlphaComponent(0.22)
+                circleBackdrop.layer.borderWidth = 1.5
+                circleBackdrop.layer.borderColor = UIColor.systemRed.withAlphaComponent(0.55).cgColor
+            case .activeTinted:
+                circleBackdrop.backgroundColor = UIColor.white.withAlphaComponent(0.20)
+                circleBackdrop.layer.borderWidth = 1
+                circleBackdrop.layer.borderColor = UIColor.white.withAlphaComponent(0.25).cgColor
+            case .destructiveFilled:
+                circleBackdrop.backgroundColor = .systemRed
+                circleBackdrop.layer.borderWidth = 0
+                circleBackdrop.layer.borderColor = nil
+            }
+        }
     }
 }
 
 final class CallToolbar: UIView {
-    private let surface = MeetingChromeContainer(radius: 28)
-    private let endSurface = MeetingChromeContainer(radius: 28)
+    private let surface = MeetingChromeContainer(radius: 30)
+    private let endSurface = MeetingChromeContainer(radius: 30)
     private let leaveDivider = UIView()
     private let shareDivider = UIView()
     private var shareRowHeight: CGFloat = 0
@@ -239,7 +327,7 @@ final class CallToolbar: UIView {
     var largeText = false { didSet { if oldValue != largeText { setNeedsLayout() } } }
     var preferredHeight: CGFloat {
         let font = MeetingControlMetrics.captionFont(for: traitCollection)
-        return largeText ? CGFloat((items.count + 1) / 2) * max(64, ceil(font.lineHeight) + 40) + 10 : 68
+        return largeText ? CGFloat((items.count + 1) / 2) * max(64, ceil(font.lineHeight) + 40) + 10 : 62
     }
     init(items: [UIView]) {
         self.items = items
@@ -260,40 +348,34 @@ final class CallToolbar: UIView {
         surface.contentView.addSubview(shareDivider)
         items.forEach { $0.translatesAutoresizingMaskIntoConstraints = true; surface.contentView.addSubview($0) }
         accessibilityElements = items
-        layer.cornerRadius = 28
+        layer.cornerRadius = 30
         accessibilityIdentifier = "Meeting toolbar"
     }
     required init?(coder: NSCoder) { nil }
     /// Supplemental tools use MeetingAccessControls, outside the primary sequence.
-    convenience init(share: UIView, camera: UIView, audio: UIView, microphone: UIView,
+    convenience init(camera: UIView, audio: UIView, microphone: UIView,
                      reactions: UIView, leave: UIView) {
-        self.init(items: [share, camera, audio, microphone, reactions, leave])
+        self.init(items: [camera, audio, microphone, reactions, leave])
     }
     func arrange(rail: Bool, largeText: Bool) { self.rail = rail; self.largeText = largeText }
     func placeAccessControls(_ access: MeetingAccessControls, geometry: MeetingAccessGeometry, in host: UIView) {
-        access.sharesToolbarSurface = geometry.combinedShareDock
-        let height = geometry.combinedShareDock ? geometry.access.height : 0
-        if shareRowHeight != height {
-            shareRowHeight = height
-            shareDivider.isHidden = height == 0
-            accessibilityElements = height > 0 ? [access] + items : items
+        access.sharesToolbarSurface = false
+        if shareRowHeight != 0 {
+            shareRowHeight = 0
+            shareDivider.isHidden = true
+            accessibilityElements = items
             setNeedsLayout()
         }
-        if geometry.combinedShareDock {
-            if access.superview !== surface.contentView { surface.contentView.addSubview(access) }
-            access.frame = CGRect(origin: .zero, size: geometry.access.size)
-            access.setNeedsLayout()
-        } else {
-            if access.superview !== host { host.insertSubview(access, aboveSubview: self) }
-            access.frame = geometry.access
-        }
+        if access.superview !== host { host.insertSubview(access, aboveSubview: self) }
+        access.frame = geometry.access
     }
     override func layoutSubviews() {
         super.layoutSubviews()
         let isRTL = effectiveUserInterfaceLayoutDirection == .rightToLeft
         let separated = separatesLast && !rail && !largeText && items.count > 1
         endSurface.isHidden = !separated
-        leaveDivider.isHidden = separated || largeText || items.count < 2
+        let destructiveCircle = (items.last as? AlignedCallButton)?.circleStyle == .destructiveFilled
+        leaveDivider.isHidden = separated || largeText || items.count < 2 || destructiveCircle || items.count == 5
         if separated {
             let ltrEnd = CGRect(x: bounds.maxX - 54, y: 0, width: 54, height: bounds.height)
             let ltrSurface = CGRect(x: 0, y: 0, width: ltrEnd.minX - 8 - inlineAccessWidth, height: bounds.height)
@@ -301,14 +383,14 @@ final class CallToolbar: UIView {
             surface.frame = mirroredHorizontallyIfRTL(ltrSurface, within: bounds)
             endSurface.frame = end
             surface.layoutIfNeeded(); endSurface.layoutIfNeeded()
-            let area = surface.frame.insetBy(dx: 4, dy: 5)
+            let area = surface.frame.insetBy(dx: 4, dy: 4)
             let width = area.width / CGFloat(items.count - 1)
             for (index, item) in items.enumerated() {
-                setCaptions(in: item, visible: true)
+                setCaptions(in: item, visible: false)
                 let isLast = index == items.count - 1
                 let rect: CGRect
                 if isLast {
-                    rect = end.insetBy(dx: 4, dy: 5)
+                    rect = end.insetBy(dx: 4, dy: 4)
                 } else {
                     let x = isRTL
                         ? area.maxX - CGFloat(index + 1) * width
@@ -320,23 +402,25 @@ final class CallToolbar: UIView {
             return
         }
         surface.frame = bounds; surface.layoutIfNeeded()
-        shareDivider.frame = CGRect(x: 12, y: shareRowHeight, width: max(0, bounds.width - 24), height: 1)
+        shareDivider.frame = .zero
         let columns = rail ? (largeText ? 2 : 1) : largeText ? 2 : items.count
         let rows = (items.count + columns - 1) / columns
-        let area = bounds.inset(by: UIEdgeInsets(top: shareRowHeight + 5, left: 4, bottom: 5, right: 4))
+        let area = bounds.inset(by: UIEdgeInsets(top: 4, left: 6, bottom: 4, right: 6))
         let extent = rail ? area.height : area.width
-        let gap: CGFloat = !largeText && items.count > 1 && extent >= CGFloat(items.count) * 44 + 6 ? 6 : 0
+        let usesGap = !leaveDivider.isHidden && !largeText && items.count > 1 && extent >= CGFloat(items.count) * 44 + 6
+        let gap: CGFloat = usesGap ? 6 : 0
         let width = (area.width - (rail ? 0 : gap)) / CGFloat(columns)
         let height = (area.height - (rail ? gap : 0)) / CGFloat(rows)
         for (index, item) in items.enumerated() {
-            setCaptions(in: item, visible: !rail || largeText)
+            setCaptions(in: item, visible: largeText)
             let last = index == items.count - 1
+            let insetX: CGFloat = (rail || width <= 46) ? 0 : 1
             let ltrRect = CGRect(
                 x: area.minX + CGFloat(index % columns) * width + (last && !rail ? gap : 0),
                 y: area.minY + CGFloat(index / columns) * height + (last && rail ? gap : 0),
                 width: width,
                 height: height
-            ).insetBy(dx: 1, dy: 0)
+            ).insetBy(dx: insetX, dy: 0)
             let rect = rail ? ltrRect : mirroredHorizontallyIfRTL(ltrRect, within: area)
             place(item, in: surface, frame: rect)
         }
@@ -377,12 +461,28 @@ final class CallToolbar: UIView {
 /// A stable floating row for meeting identity and actions at every window size.
 /// The same button keeps its action and accessibility identity as the call resizes.
 final class MeetingHeaderShortcut: MeetingMenuButton {
+    private let pillBackground = UIView()
     private let symbol = UIImageView()
     private let value = UILabel()
+    private let valuePill = UIView()
     private let caption = UILabel()
+    private var pillMode = false
+    private var badgeStyle = false
+    private var pillFill: UIColor = UIColor.white.withAlphaComponent(0.09)
+    private var pillBorder: UIColor? = UIColor.white.withAlphaComponent(0.08)
 
     override init(frame: CGRect) {
         super.init(frame: frame)
+        pillBackground.layer.cornerCurve = .continuous
+        pillBackground.isUserInteractionEnabled = false
+        pillBackground.isAccessibilityElement = false
+        pillBackground.isHidden = true
+        addSubview(pillBackground)
+        valuePill.layer.cornerCurve = .continuous
+        valuePill.isUserInteractionEnabled = false
+        valuePill.isAccessibilityElement = false
+        valuePill.isHidden = true
+        addSubview(valuePill)
         symbol.contentMode = .scaleAspectFit
         for label in [value, caption] {
             label.adjustsFontSizeToFitWidth = true
@@ -398,38 +498,98 @@ final class MeetingHeaderShortcut: MeetingMenuButton {
     }
     required init?(coder: NSCoder) { nil }
 
-    func setPortraitCaption(_ title: String?, value text: String? = nil) {
-        guard caption.text != title || value.text != text else { return }
-        caption.text = title
+    func setPortraitPill(value text: String? = nil, fill: UIColor? = nil, border: UIColor? = nil, badgeStyle: Bool = false) {
+        let nextFill = fill ?? UIColor.white.withAlphaComponent(0.09)
+        let nextBorder = border ?? (fill == nil ? UIColor.white.withAlphaComponent(0.08) : nil)
+        guard !pillMode || caption.text != nil || value.text != text || pillFill != nextFill ||
+                pillBorder != nextBorder || self.badgeStyle != badgeStyle else { return }
+        pillMode = true
+        caption.text = nil
         value.text = text
+        pillFill = nextFill
+        pillBorder = nextBorder
+        self.badgeStyle = badgeStyle
         setNeedsLayout()
+    }
+
+    func clearPortraitMode() {
+        guard pillMode || caption.text != nil || value.text != nil else { return }
+        pillMode = false
+        caption.text = nil
+        value.text = nil
+        badgeStyle = false
+        setNeedsLayout()
+    }
+
+    func fittingPillWidth() -> CGFloat {
+        let symbolW: CGFloat = 16
+        guard let text = value.text, !text.isEmpty else { return 36 }
+        let font = UIFont.monospacedDigitSystemFont(ofSize: 12, weight: .semibold)
+        let textW = ceil((text as NSString).size(withAttributes: [.font: font]).width)
+        let badgeExtra: CGFloat = badgeStyle ? 10 : 0
+        return max(44, ceil(14 + symbolW + 5 + textW + badgeExtra))
+    }
+
+    override func point(inside point: CGPoint, with event: UIEvent?) -> Bool {
+        let dx = min(0, (bounds.width - 44) / 2)
+        let dy = min(0, (bounds.height - 44) / 2)
+        return bounds.insetBy(dx: dx, dy: dy).contains(point)
     }
 
     override func layoutSubviews() {
         super.layoutSubviews()
-        let portrait = caption.text != nil
-        imageView?.isHidden = portrait
-        titleLabel?.isHidden = portrait
-        symbol.isHidden = !portrait
-        caption.isHidden = !portrait
-        value.isHidden = !portrait || value.text == nil
-        guard portrait else { return }
-        let font = MeetingControlMetrics.captionFont(for: traitCollection)
-        caption.font = font
-        value.font = UIFont.monospacedDigitSystemFont(ofSize: font.pointSize, weight: .medium)
-        symbol.image = configuration?.image?.withConfiguration(UIImage.SymbolConfiguration(pointSize: 18, weight: .medium))
-        symbol.tintColor = configuration?.baseForegroundColor ?? .label
-        caption.textColor = .secondaryLabel
-        value.textColor = .label
-        let gap: CGFloat = value.isHidden ? 0 : 4
-        let width = value.isHidden ? 0 : min(ceil(value.intrinsicContentSize.width), max(0, bounds.width - 24 - gap))
-        let left = floor((bounds.width - 18 - gap - width) / 2)
+        imageView?.isHidden = pillMode
+        titleLabel?.isHidden = pillMode
+        caption.isHidden = true
+        pillBackground.isHidden = !pillMode
+        symbol.isHidden = !pillMode
+        value.isHidden = !pillMode || value.text == nil
+        valuePill.isHidden = !pillMode || !badgeStyle || value.text == nil
+        guard pillMode else { return }
+
+        let pillHeight: CGFloat = min(30, max(24, bounds.height - 8))
+        let pillFrame = CGRect(x: 0, y: floor((bounds.height - pillHeight) / 2), width: bounds.width, height: pillHeight)
+        pillBackground.frame = pillFrame
+        pillBackground.layer.cornerRadius = pillHeight / 2
+        pillBackground.backgroundColor = pillFill
+        pillBackground.layer.borderWidth = pillBorder == nil ? 0 : 1
+        pillBackground.layer.borderColor = pillBorder?.cgColor
+
+        let fg = configuration?.baseForegroundColor ?? .label
+        symbol.image = configuration?.image?.withConfiguration(UIImage.SymbolConfiguration(pointSize: 15, weight: .medium))
+        symbol.tintColor = fg
+
+        let font = UIFont.monospacedDigitSystemFont(ofSize: 12, weight: .semibold)
+        value.font = font
+        value.textColor = badgeStyle ? .black : fg
+
+        let symbolSide: CGFloat = 16
+        let hasValue = !value.isHidden
+        let gap: CGFloat = hasValue ? 5 : 0
+        let rawTextW = hasValue ? ceil(value.intrinsicContentSize.width) : 0
+        let badgePad: CGFloat = badgeStyle && hasValue ? 8 : 0
+        let maxTextW = max(0, pillFrame.width - 12 - symbolSide - gap - badgePad)
+        let textW = min(rawTextW, maxTextW)
+        let totalW = symbolSide + gap + textW + badgePad
+        let startX = floor(pillFrame.midX - totalW / 2)
         let mirrored = effectiveUserInterfaceLayoutDirection == .rightToLeft
-        let textHeight = min(21, ceil(font.lineHeight))
-        let top = floor((bounds.height - 20 - 2 - textHeight) / 2)
-        symbol.frame = CGRect(x: mirrored ? left + width + gap : left, y: top, width: 18, height: 20)
-        value.frame = CGRect(x: mirrored ? left : left + 18 + gap, y: top, width: width, height: 20)
-        caption.frame = CGRect(x: 2, y: top + 22, width: max(0, bounds.width - 4), height: textHeight)
+
+        let symbolX = mirrored ? startX + textW + badgePad + gap : startX
+        symbol.frame = CGRect(x: symbolX, y: floor(pillFrame.midY - symbolSide / 2), width: symbolSide, height: symbolSide)
+
+        if hasValue {
+            let valueX = mirrored ? startX : startX + symbolSide + gap
+            let badgeW = textW + badgePad
+            if badgeStyle {
+                let badgeH: CGFloat = 17
+                valuePill.frame = CGRect(x: valueX, y: floor(pillFrame.midY - badgeH / 2), width: badgeW, height: badgeH)
+                valuePill.layer.cornerRadius = badgeH / 2
+                valuePill.backgroundColor = .white
+                value.frame = valuePill.frame
+            } else {
+                value.frame = CGRect(x: valueX, y: floor(pillFrame.midY - 9), width: textW, height: 18)
+            }
+        }
     }
 }
 
@@ -446,12 +606,17 @@ final class CompactCallHeader: UIView {
     let participants = MeetingHeaderShortcut(type: .system)
     let missed = MeetingMenuButton(type: .system)
     let conversation = MeetingHeaderShortcut(type: .system)
+    let transcript = MeetingMenuButton(type: .system)
     let focus = MeetingMenuButton(type: .system)
     private let overflow = MeetingMenuButton(type: .system)
+    weak var hostedViewButton: UIButton?
+    weak var hostedMoreButton: UIButton?
+    var onPortraitOverflowChanged: (([UIButton]) -> Void)?
     var onMenuVisibilityChanged: ((Bool) -> Void)? {
         didSet {
             layoutButton.onMenuVisibilityChanged = onMenuVisibilityChanged
             overflow.onMenuVisibilityChanged = onMenuVisibilityChanged
+            transcript.onMenuVisibilityChanged = onMenuVisibilityChanged
         }
     }
     private let assistantBadge = UILabel()
@@ -459,10 +624,15 @@ final class CompactCallHeader: UIView {
     private let participantsBadge = UILabel()
     private let chatBadge = UILabel()
     private let missedBadge = UILabel()
+    private let transcriptPill = UIView()
+    private let transcriptDot = UIView()
+    private let hostedViewPill = UIView()
+    private let hostedMorePill = UIView()
     private let sourceLabel = UILabel()
     private let secondaryLabel = UILabel()
     private let privacyIcon = UIImageView()
-    private let speakerIndicator = ActiveSpeakerIndicator(font: .systemFont(ofSize: 15, weight: .medium))
+    private let chevronIcon = UIImageView()
+    private let speakerIndicator = ActiveSpeakerIndicator(font: .systemFont(ofSize: 13, weight: .medium))
     private let minimizeSurface = MeetingChromeContainer(radius: 22)
     private let identitySurface = MeetingChromeContainer(radius: 22)
     private let actionsSurface = MeetingChromeContainer(radius: 22)
@@ -474,6 +644,7 @@ final class CompactCallHeader: UIView {
     private var callStatus: String?
     private var privacySymbol: String?
     private var privacyDescription: String?
+    private var transcriptionState: IOSTranscriptionIndicatorState = .off
     private struct Identity: Equatable {
         let title: String
         let subtitle: String?
@@ -507,6 +678,9 @@ final class CompactCallHeader: UIView {
     private var switcherAvailable = false
     private var assistantAlertCount = 0
     private var activeMeetingCount = 0
+    private var assistantColor: UIColor = .label
+    private var assistantIsActive = false
+    private var portraitOverflowCache: [ObjectIdentifier] = []
     private struct OverflowItem: Equatable {
         let button: ObjectIdentifier
         let title: String
@@ -515,7 +689,7 @@ final class CompactCallHeader: UIView {
     }
     private var overflowItems: [OverflowItem] = []
     private var actions: [UIButton] {
-        [assistant, switcher, layoutButton, previous, automatic, nextStream, pin, participants, missed, conversation, focus]
+        [assistant, switcher, layoutButton, previous, automatic, nextStream, pin, participants, missed, conversation, transcript, focus]
     }
 
     override init(frame: CGRect) {
@@ -569,6 +743,33 @@ final class CompactCallHeader: UIView {
         privacyIcon.isUserInteractionEnabled = false
         privacyIcon.isAccessibilityElement = false
         details.addSubview(privacyIcon)
+        chevronIcon.image = UIImage(systemName: "chevron.right", withConfiguration: UIImage.SymbolConfiguration(pointSize: 11, weight: .semibold))
+        chevronIcon.tintColor = .tertiaryLabel
+        chevronIcon.contentMode = .scaleAspectFit
+        chevronIcon.isUserInteractionEnabled = false
+        chevronIcon.isAccessibilityElement = false
+        details.addSubview(chevronIcon)
+        for view in [hostedViewPill, hostedMorePill] {
+            view.backgroundColor = UIColor.white.withAlphaComponent(0.09)
+            view.layer.cornerCurve = .continuous
+            view.layer.borderWidth = 1
+            view.layer.borderColor = UIColor.white.withAlphaComponent(0.08).cgColor
+            view.isUserInteractionEnabled = false
+            view.isAccessibilityElement = false
+            view.isHidden = true
+            identitySurface.contentView.addSubview(view)
+        }
+        transcriptPill.isUserInteractionEnabled = false
+        transcriptPill.isAccessibilityElement = false
+        transcriptPill.layer.cornerCurve = .continuous
+        transcriptPill.isHidden = true
+        transcript.addSubview(transcriptPill)
+        transcriptDot.isUserInteractionEnabled = false
+        transcriptDot.isAccessibilityElement = false
+        transcriptDot.layer.cornerRadius = 3
+        transcriptDot.clipsToBounds = true
+        transcriptDot.isHidden = true
+        transcript.addSubview(transcriptDot)
         for (button, symbol, label) in [
             (assistant, "sparkles", L("Assistant mode")),
             (switcher, "rectangle.stack.badge.plus", L("Meetings & join another")),
@@ -580,6 +781,7 @@ final class CompactCallHeader: UIView {
             (participants, "person.2.fill", L("Musicians")),
             (missed, "clock.arrow.circlepath", L("Catch up")),
             (conversation, "bubble.left", L("Chat")),
+            (transcript, "captions.bubble", L("Live text")),
             (focus, "arrow.up.left.and.arrow.down.right", L("Hide controls"))
         ] {
             button.configuration = .plain()
@@ -589,6 +791,11 @@ final class CompactCallHeader: UIView {
             button.accessibilityLabel = label
             actionsSurface.contentView.addSubview(button)
         }
+        transcript.accessibilityIdentifier = "call.transcript"
+        transcript.showsLargeContentViewer = true
+        transcript.largeContentTitle = L("Live text")
+        transcript.largeContentImage = UIImage(systemName: "captions.bubble")
+        transcript.minimumHitSize = CGSize(width: 44, height: 44)
         assistant.accessibilityIdentifier = "call.assistant"
         assistant.showsLargeContentViewer = true
         assistant.largeContentTitle = L("Assistant mode")
@@ -621,6 +828,7 @@ final class CompactCallHeader: UIView {
             badge.isHidden = true
             button.addSubview(badge)
         }
+        chatBadge.backgroundColor = .white
         for badge in [switcherBadge, participantsBadge] {
             badge.textColor = .label
             badge.backgroundColor = .tertiarySystemGroupedBackground
@@ -635,6 +843,88 @@ final class CompactCallHeader: UIView {
         }
     }
     required init?(coder: NSCoder) { nil }
+
+    func hostAccessButtons(view viewButton: UIButton?, more moreButton: UIButton?) {
+        if hostedViewButton !== viewButton {
+            if hostedViewButton?.superview === identitySurface.contentView { hostedViewButton?.removeFromSuperview() }
+            hostedViewButton = viewButton
+        }
+        if hostedMoreButton !== moreButton {
+            if hostedMoreButton?.superview === identitySurface.contentView { hostedMoreButton?.removeFromSuperview() }
+            hostedMoreButton = moreButton
+        }
+        setNeedsLayout()
+    }
+
+    func setTranscriptionIndicator(_ state: IOSTranscriptionIndicatorState, menu: UIMenu? = nil) {
+        transcriptionState = state
+        transcript.menu = menu
+        let differentiate = UIAccessibility.shouldDifferentiateWithoutColor
+        let symbol: String
+        let tint: UIColor
+        let fill: UIColor
+        let border: UIColor?
+        let label: String
+        let value: String?
+        let showsDot: Bool
+
+        switch state {
+        case .local(let modelTitle):
+            symbol = differentiate ? "iphone" : "captions.bubble.fill"
+            tint = .systemTeal
+            fill = UIColor.systemTeal.withAlphaComponent(0.22)
+            border = UIColor.systemTeal.withAlphaComponent(0.55)
+            label = L("Live text")
+            value = modelTitle.map { L("Transcribed on this iPhone") + " · \($0)" } ?? L("Transcribed on this iPhone")
+            showsDot = true
+        case .remote:
+            symbol = "captions.bubble.fill"
+            tint = .systemOrange
+            fill = UIColor.systemOrange.withAlphaComponent(0.22)
+            border = UIColor.systemOrange.withAlphaComponent(0.55)
+            label = L("Live text")
+            value = L("Service transcript")
+            showsDot = true
+        case .failed(let reason):
+            symbol = "exclamationmark.triangle.fill"
+            tint = .systemRed
+            fill = UIColor.systemRed.withAlphaComponent(0.22)
+            border = UIColor.systemRed.withAlphaComponent(0.55)
+            label = L("Live text")
+            value = reason ?? L("Transcription stopped")
+            showsDot = false
+        case .paused:
+            symbol = "captions.bubble"
+            tint = UIColor.white.withAlphaComponent(0.72)
+            fill = UIColor.white.withAlphaComponent(0.09)
+            border = UIColor.white.withAlphaComponent(0.08)
+            label = L("Live text")
+            value = L("Transcription paused")
+            showsDot = false
+        case .off:
+            symbol = "captions.bubble"
+            tint = UIColor.white.withAlphaComponent(0.75)
+            fill = UIColor.white.withAlphaComponent(0.09)
+            border = UIColor.white.withAlphaComponent(0.08)
+            label = L("Live text")
+            value = nil
+            showsDot = false
+        }
+
+        transcript.configuration?.image = UIImage(systemName: symbol)
+        transcript.configuration?.baseForegroundColor = tint
+        transcript.tintColor = tint
+        transcript.accessibilityLabel = label
+        transcript.accessibilityValue = value
+        transcript.largeContentTitle = value ?? label
+        transcript.largeContentImage = UIImage(systemName: symbol)
+        transcriptPill.backgroundColor = fill
+        transcriptPill.layer.borderWidth = border == nil ? 0 : 1
+        transcriptPill.layer.borderColor = border?.cgColor
+        transcriptDot.backgroundColor = tint
+        transcriptDot.isHidden = !showsDot
+        setNeedsLayout()
+    }
 
     func setLayout(mode: ConferenceCore.MeetingLayoutMode, available: Bool,
                    choose: @escaping (ConferenceCore.MeetingLayoutMode) -> Void,
@@ -680,35 +970,26 @@ final class CompactCallHeader: UIView {
             switcherAvailable: switcherAvailable,
             activeMeetingCount: activeMeetingCount
         )
-        guard renderedWorkspace != nextState || assistant.configuration?.title != assistantModeTitle else { return }
+        guard renderedWorkspace != nextState else { return }
         renderedWorkspace = nextState
         self.minimizeAvailable = minimizeAvailable
         self.assistantAvailable = assistantAvailable
         self.switcherAvailable = switcherAvailable
         self.assistantAlertCount = assistantAlertCount
         self.activeMeetingCount = activeMeetingCount
+        self.assistantColor = assistantColor
+        self.assistantIsActive = assistantColor != .label || assistantAlertCount > 0 || (assistantModeTitle?.isEmpty == false && assistantSymbol != "sparkles")
 
         assistant.configuration?.image = UIImage(systemName: assistantSymbol)
         assistant.configuration?.baseForegroundColor = assistantColor
+        assistant.configuration?.title = nil
         assistant.accessibilityLabel = assistantLabel
-        assistant.accessibilityValue = assistantAlertCount > 0 ? "\(assistantAlertCount)" : nil
+        assistant.accessibilityValue = [assistantModeTitle, assistantAlertCount > 0 ? "\(assistantAlertCount)" : nil].compactMap { $0 }.joined(separator: ", ")
+        if assistant.accessibilityValue?.isEmpty == true { assistant.accessibilityValue = nil }
         assistant.largeContentTitle = assistantLabel
         assistant.largeContentImage = UIImage(systemName: assistantSymbol)
         assistantBadge.text = assistantAlertCount > 99 ? "99+" : String(assistantAlertCount)
         assistantBadge.isHidden = assistantAlertCount == 0
-        assistant.configuration?.title = assistantModeTitle
-        assistant.configuration?.imagePlacement = .top
-        assistant.configuration?.imagePadding = 1
-        assistant.configuration?.contentInsets = .zero
-        assistant.configuration?.preferredSymbolConfigurationForImage = .init(pointSize: 16, weight: .medium)
-        assistant.configuration?.titleTextAttributesTransformer = .init { attributes in
-            var value = attributes
-            value.font = UIFontMetrics(forTextStyle: .caption2).scaledFont(
-                for: .systemFont(ofSize: 11, weight: .medium),
-                maximumPointSize: 15
-            )
-            return value
-        }
 
         let switcherSymbol = activeMeetingCount > 1 ? "rectangle.stack.fill" : activeMeetingCount == 1 ? "rectangle" : "rectangle.stack.badge.plus"
         let switcherLabel = activeMeetingCount > 1 ? L("Active meetings") : L("Meetings & join another")
@@ -758,7 +1039,7 @@ final class CompactCallHeader: UIView {
         participantsBadge.text = participantCount.map { $0 > 99 ? "99+" : String($0) }
         participantsBadge.isHidden = participantCount == nil
         conversation.configuration?.image = UIImage(systemName: chatValue == nil ? "bubble.left" : "bubble.left.fill")
-        conversation.configuration?.baseForegroundColor = chatValue == nil ? .label : .systemOrange
+        conversation.configuration?.baseForegroundColor = chatValue == nil ? .label : .white
         conversation.accessibilityValue = chatValue
         conversation.isHidden = !chatAvailable
         chatBadge.text = chatCount > 99 ? "99+" : String(chatCount)
@@ -791,9 +1072,14 @@ final class CompactCallHeader: UIView {
         secondaryLabel.isHidden = visible != nil || fallbackSubtitle == nil
         details.configuration?.title = nil
         details.configuration?.image = nil
-        privacyIcon.image = UIImage(systemName: privacySymbol ?? "info.circle")
-        privacyIcon.tintColor = privacySymbol == "record.circle" ? .systemRed : privacySymbol == nil ? .lightGray : .systemOrange
-        privacyIcon.isHidden = false
+        let showsPrivacyBadge = privacySymbol != nil && privacySymbol != "info.circle"
+        if showsPrivacyBadge, let privacySymbol {
+            privacyIcon.image = UIImage(systemName: privacySymbol == "record.circle" ? "record.circle.fill" : privacySymbol)
+            privacyIcon.tintColor = privacySymbol == "record.circle" ? .systemRed : .systemOrange
+            privacyIcon.isHidden = false
+        } else {
+            privacyIcon.isHidden = true
+        }
         details.configuration?.baseForegroundColor = callStatus == nil ? .label : .systemOrange
         details.accessibilityValue = [visible?.accessibilityLabel ?? fallbackSubtitle, privacyDescription].compactMap { $0 }.joined(separator: ", ")
         setNeedsLayout()
@@ -802,7 +1088,7 @@ final class CompactCallHeader: UIView {
         super.layoutSubviews()
         let showMinimize = minimizeAvailable && !disclosureOnly && bounds.width >= 156
         let splitAcrossFold = actionRowOffset > 0
-        let portrait = bounds.height >= 94 && division == nil && !splitAcrossFold && !disclosureOnly
+        let portrait = bounds.height >= 80 && division == nil && !splitAcrossFold && !disclosureOnly
         let available = disclosureOnly ? [] : actions.filter {
             $0 === layoutButton ? layoutAvailable : availableActions.contains(ObjectIdentifier($0))
         }
@@ -816,10 +1102,19 @@ final class CompactCallHeader: UIView {
             }
             if !portrait {
                 accessibilityElements = nil
-                for button in [assistant, switcher, participants, conversation] { button.setPortraitCaption(nil) }
+                transcriptPill.isHidden = true
+                hostedViewPill.isHidden = true
+                hostedMorePill.isHidden = true
+                transcript.boundedSymbolSide = 22
+                for button in [assistant, switcher, participants, conversation] { button.clearPortraitMode() }
+                if !portraitOverflowCache.isEmpty {
+                    portraitOverflowCache = []
+                    onPortraitOverflowChanged?([])
+                }
             }
         }
         rowDivider.isHidden = !portrait
+        chevronIcon.isHidden = !portrait
         minimize.isHidden = !showMinimize
         if portrait {
             layoutPortrait(available: available, showMinimize: showMinimize)
@@ -840,7 +1135,7 @@ final class CompactCallHeader: UIView {
         let actionWidth = division.map { rtl ? $0.minX - 8 : bounds.maxX - $0.maxX - 8 } ?? (bounds.width - reserved)
         let capacity = max(1, Int(max(0, actionWidth) / 44))
         let needsOverflow = available.count > capacity || !showsIdentity || (minimizeAvailable && !disclosureOnly && !showMinimize)
-        let priority: [UIButton] = [assistant, switcher, participants, conversation, focus, missed, layoutButton, pin, previous, automatic, nextStream]
+        let priority: [UIButton] = [assistant, switcher, participants, conversation, transcript, focus, missed, layoutButton, pin, previous, automatic, nextStream]
         let availableIDs = Set(available.map(ObjectIdentifier.init))
         let direct = Set(priority.filter { availableIDs.contains(ObjectIdentifier($0)) }
             .prefix(needsOverflow ? max(0, capacity - 1) : capacity).map(ObjectIdentifier.init))
@@ -884,9 +1179,10 @@ final class CompactCallHeader: UIView {
         actionsSurface.frame = CGRect(x: rtl ? 2 : start - 2, y: actionRowOffset, width: surfaceWidth, height: 44)
         actionsSurface.layoutIfNeeded()
         layoutIdentity(
-            textX: rtl ? 40 : 40,
-            rightInset: rtl ? 14 : 14,
-            iconX: rtl ? max(14, details.bounds.width - 32) : 14
+            textX: (privacyIcon.isHidden || rtl) ? 12 : 36,
+            rightInset: (privacyIcon.isHidden || !rtl) ? 12 : 36,
+            iconX: rtl ? max(14, details.bounds.width - 32) : 14,
+            chevronX: nil
         )
         let orderedVisible = rtl ? Array(visible.reversed()) : visible
         for (index, button) in orderedVisible.enumerated() {
@@ -906,45 +1202,192 @@ final class CompactCallHeader: UIView {
         identitySurface.frame = bounds
         identitySurface.layoutIfNeeded()
 
-        let shortcuts = [assistant, switcher, participants, conversation].filter { available.contains($0) }
-        let extra = available.filter { button in !shortcuts.contains(where: { $0 === button }) }
-        for button in actions { button.isHidden = !shortcuts.contains(where: { $0 === button }) }
-        overflow.isHidden = extra.isEmpty
-        if !extra.isEmpty { updateOverflow(extra) }
         let rtl = effectiveUserInterfaceLayoutDirection == .rightToLeft
-        let topHeight: CGFloat = 48
+        let topHeight: CGFloat = 44
         let leading: CGFloat = showMinimize ? 48 : 8
-        let trailing: CGFloat = extra.isEmpty ? 8 : 48
-        minimize.frame = CGRect(x: rtl ? bounds.width - 48 : 4, y: 2, width: 44, height: 44)
-        overflow.frame = CGRect(x: rtl ? 4 : bounds.width - 48, y: 2, width: 44, height: 44)
+        let hasStandaloneOverflow = hostedMoreButton == nil
+        let topTrailing: CGFloat = 8
+
+        minimize.frame = CGRect(x: rtl ? bounds.width - 48 : 4, y: 1, width: 44, height: 42)
         details.isHidden = false
-        details.frame = CGRect(x: rtl ? trailing : leading, y: 2,
-            width: max(0, bounds.width - leading - trailing), height: 44)
-        layoutIdentity(textX: rtl ? 25 : 4, rightInset: rtl ? 4 : 25, iconX: rtl ? 2 : details.bounds.width - 20)
+        details.frame = CGRect(x: rtl ? topTrailing : leading, y: 1,
+            width: max(0, bounds.width - leading - topTrailing), height: 42)
+        let trailingIconReserve: CGFloat = privacyIcon.isHidden ? 20 : 40
+        layoutIdentity(
+            textX: rtl ? trailingIconReserve : 4,
+            rightInset: rtl ? 4 : trailingIconReserve,
+            iconX: rtl ? 18 : max(4, details.bounds.width - 36),
+            chevronX: rtl ? 4 : max(4, details.bounds.width - 14)
+        )
         rowDivider.frame = CGRect(x: 12, y: topHeight, width: max(0, bounds.width - 24),
             height: 1 / max(1, traitCollection.displayScale))
 
-        let assistantCaption = assistantAlertCount > 0 ? L("Assistant") + " · " + (assistantBadge.text ?? "") : L("Assistant")
-        assistant.setPortraitCaption(assistantCaption, value: assistant.configuration?.title)
-        switcher.setPortraitCaption(L("Meetings"), value: switcherBadge.isHidden ? nil : switcherBadge.text)
-        participants.setPortraitCaption(L("Participants"), value: participantsBadge.isHidden ? nil : participantsBadge.text)
-        conversation.setPortraitCaption(L("Chat"), value: chatBadge.isHidden ? nil : chatBadge.text)
-        let width = (bounds.width - 8) / CGFloat(max(1, shortcuts.count))
-        for (index, button) in shortcuts.enumerated() {
-            let column = rtl ? shortcuts.count - 1 - index : index
-            button.frame = CGRect(x: 4 + CGFloat(column) * width, y: topHeight + 1,
-                width: width, height: bounds.height - topHeight - 2)
+        // Configure Deck 2 captionless pills.
+        let astFill: UIColor? = assistantIsActive ? assistantColor.withAlphaComponent(0.22) : nil
+        let astBorder: UIColor? = assistantIsActive ? assistantColor.withAlphaComponent(0.55) : nil
+        assistant.setPortraitPill(value: assistantAlertCount > 0 ? assistantBadge.text : nil, fill: astFill, border: astBorder)
+
+        let showSwitcher = available.contains(switcher) && activeMeetingCount > 1
+        switcher.setPortraitPill(
+            value: "\(activeMeetingCount)",
+            fill: UIColor(red: 1, green: 0.60, blue: 0.33, alpha: 0.20),
+            border: UIColor(red: 1, green: 0.60, blue: 0.33, alpha: 0.45)
+        )
+        switcher.configuration?.baseForegroundColor = UIColor(red: 1, green: 0.60, blue: 0.33, alpha: 1)
+
+        participants.setPortraitPill(value: participantsBadge.isHidden ? nil : participantsBadge.text)
+        conversation.setPortraitPill(
+            value: chatBadge.isHidden ? nil : chatBadge.text,
+            badgeStyle: !chatBadge.isHidden
+        )
+
+        transcript.boundedSymbolSide = 16
+        transcriptPill.isHidden = !available.contains(transcript)
+
+        // Mount hostedViewButton & hostedMoreButton into identitySurface.contentView when provided.
+        if let hostedViewButton, hostedViewButton.superview !== identitySurface.contentView {
+            identitySurface.contentView.addSubview(hostedViewButton)
         }
-        accessibilityElements = ([minimize, details, overflow] + shortcuts).filter { !$0.isHidden }
+        if let hostedMoreButton, hostedMoreButton.superview !== identitySurface.contentView {
+            identitySurface.contentView.addSubview(hostedMoreButton)
+        }
+
+        // Priority allocation for Deck 2: reserve More trailing-first so it never clips off-screen.
+        let deckY = topHeight + 1
+        let deckHeight = max(44, bounds.height - deckY - 1)
+        let sideInset: CGFloat = 6
+        let gap: CGFloat = 4
+        let innerWidth = max(0, bounds.width - sideInset * 2)
+
+        var candidates: [(button: UIButton, width: CGFloat, isTrailing: Bool, priority: Int)] = []
+
+        if let hostedViewButton {
+            hostedViewButton.configuration?.title = nil
+            (hostedViewButton as? MeetingMenuButton)?.boundedSymbolSide = 17
+            candidates.append((hostedViewButton, 40, true, 0))
+        }
+        if available.contains(transcript) {
+            candidates.append((transcript, 38, false, 1))
+        }
+        if available.contains(conversation) {
+            candidates.append((conversation, conversation.fittingPillWidth(), false, 2))
+        }
+        if available.contains(participants) {
+            candidates.append((participants, participants.fittingPillWidth(), false, 3))
+        }
+        if available.contains(assistant) {
+            candidates.append((assistant, assistant.fittingPillWidth(), false, 4))
+        }
+        if showSwitcher {
+            candidates.append((switcher, max(44, switcher.fittingPillWidth()), false, 5))
+        }
+
+        let totalCandidateWidth = candidates.enumerated().reduce(CGFloat(0)) { sum, pair in
+            sum + pair.element.width + (pair.offset > 0 ? gap : 0)
+        }
+        let needsStandaloneOverflow = hostedMoreButton == nil && hasStandaloneOverflow && totalCandidateWidth > innerWidth
+        let trailingMore: UIButton? = hostedMoreButton ?? (needsStandaloneOverflow ? overflow : nil)
+        let moreWidth: CGFloat = 44
+        if let hostedMoreButton {
+            hostedMoreButton.isHidden = false
+            hostedMoreButton.configuration?.title = nil
+            (hostedMoreButton as? MeetingMenuButton)?.boundedSymbolSide = 17
+        }
+        overflow.isHidden = !needsStandaloneOverflow
+
+        var remaining = max(0, innerWidth - (trailingMore != nil ? (moreWidth + gap) : 0))
+
+        var fitted = Set<ObjectIdentifier>()
+        for entry in candidates.sorted(by: { $0.priority < $1.priority }) {
+            let needed = entry.width + (fitted.isEmpty ? 0 : gap)
+            if needed <= remaining {
+                fitted.insert(ObjectIdentifier(entry.button))
+                remaining -= needed
+            }
+        }
+
+        let leadingOrder: [UIButton] = [assistant, switcher, participants, conversation, transcript]
+        let visibleLeading = leadingOrder.filter { fitted.contains(ObjectIdentifier($0)) }
+        let showHostedView = hostedViewButton.map { fitted.contains(ObjectIdentifier($0)) } ?? false
+
+        for button in actions {
+            button.isHidden = !fitted.contains(ObjectIdentifier(button))
+        }
+        hostedViewButton?.isHidden = !showHostedView
+
+        let overflowed = available.filter { button in
+            if button === layoutButton || button === previous || button === automatic || button === nextStream || button === pin || button === focus || button === missed {
+                return false
+            }
+            if button === switcher && !showSwitcher { return false }
+            return button.isHidden
+        }
+        let overflowIDs = overflowed.map(ObjectIdentifier.init)
+        if portraitOverflowCache != overflowIDs {
+            portraitOverflowCache = overflowIDs
+            onPortraitOverflowChanged?(overflowed)
+        }
+        if hostedMoreButton == nil {
+            overflow.isHidden = overflowed.isEmpty
+            if !overflowed.isEmpty { updateOverflow(overflowed) }
+        }
+
+        // Lay out leading pills from leading edge.
+        var cursorX: CGFloat = rtl ? (bounds.width - sideInset) : sideInset
+        for entry in visibleLeading {
+            let w = candidates.first(where: { $0.button === entry })?.width ?? 38
+            let x = rtl ? cursorX - w : cursorX
+            entry.frame = CGRect(x: x, y: deckY, width: w, height: deckHeight)
+            if entry === transcript {
+                let pillH: CGFloat = min(30, max(24, deckHeight - 8))
+                let pillFrame = CGRect(x: 0, y: floor((deckHeight - pillH) / 2), width: w, height: pillH)
+                transcriptPill.frame = pillFrame
+                transcriptPill.layer.cornerRadius = pillH / 2
+                transcript.sendSubviewToBack(transcriptPill)
+                transcriptDot.frame = CGRect(x: rtl ? 4 : w - 10, y: pillFrame.minY + 4, width: 6, height: 6)
+            }
+            cursorX = rtl ? (x - gap) : (x + w + gap)
+        }
+
+        // Lay out pinned trailing buttons ([hostedViewButton] + [hostedMoreButton]).
+        let pillH: CGFloat = min(30, max(24, deckHeight - 8))
+        let pillY = floor(deckY + (deckHeight - pillH) / 2)
+        if let trailingMore, !trailingMore.isHidden {
+            let moreX = rtl ? sideInset : bounds.width - sideInset - moreWidth
+            trailingMore.frame = CGRect(x: moreX, y: deckY, width: moreWidth, height: deckHeight)
+            hostedMorePill.isHidden = hostedMoreButton == nil
+            hostedMorePill.frame = CGRect(x: moreX + 3, y: pillY, width: moreWidth - 6, height: pillH)
+            hostedMorePill.layer.cornerRadius = pillH / 2
+            identitySurface.contentView.insertSubview(hostedMorePill, belowSubview: trailingMore)
+        } else {
+            hostedMorePill.isHidden = true
+        }
+        if let hostedViewButton, showHostedView {
+            let viewW: CGFloat = 40
+            let viewX = rtl ? (sideInset + moreWidth + gap) : (bounds.width - sideInset - moreWidth - gap - viewW)
+            hostedViewButton.frame = CGRect(x: viewX, y: deckY, width: viewW, height: deckHeight)
+            hostedViewPill.isHidden = false
+            hostedViewPill.frame = CGRect(x: viewX + 1, y: pillY, width: viewW - 2, height: pillH)
+            hostedViewPill.layer.cornerRadius = pillH / 2
+            identitySurface.contentView.insertSubview(hostedViewPill, belowSubview: hostedViewButton)
+        } else {
+            hostedViewPill.isHidden = true
+        }
+
+        let extraTrailing: [UIView] = [hostedViewButton, trailingMore].compactMap { $0 }.filter { !$0.isHidden }
+        accessibilityElements = ([minimize, details] + visibleLeading + extraTrailing).filter { !$0.isHidden }
     }
 
-    private func layoutIdentity(textX: CGFloat, rightInset: CGFloat, iconX: CGFloat) {
+    private func layoutIdentity(textX: CGFloat, rightInset: CGFloat, iconX: CGFloat, chevronX: CGFloat?) {
         let textWidth = max(0, details.bounds.width - textX - rightInset)
         let twoLines = !speakerIndicator.isHidden || !secondaryLabel.isHidden
-        sourceLabel.font = UIFontMetrics(forTextStyle: .callout).scaledFont(for: .systemFont(ofSize: 15, weight: .semibold), maximumPointSize: 20)
-        sourceLabel.frame = CGRect(x: textX, y: twoLines ? 2 : 8, width: textWidth, height: twoLines ? 20 : 28)
-        privacyIcon.frame = CGRect(x: iconX, y: 12, width: 18, height: 20)
-        speakerIndicator.frame = CGRect(x: textX, y: 23, width: textWidth, height: 20)
+        sourceLabel.font = UIFontMetrics(forTextStyle: .callout).scaledFont(for: .systemFont(ofSize: 14, weight: .semibold), maximumPointSize: 19)
+        sourceLabel.frame = CGRect(x: textX, y: twoLines ? 2 : 7, width: textWidth, height: twoLines ? 19 : 28)
+        privacyIcon.frame = CGRect(x: iconX, y: chevronX == nil ? 13 : 12, width: 18, height: 18)
+        if let chevronX {
+            chevronIcon.frame = CGRect(x: chevronX, y: 14, width: 10, height: 14)
+        }
+        speakerIndicator.frame = CGRect(x: textX, y: 21, width: textWidth, height: 18)
         secondaryLabel.frame = speakerIndicator.frame
     }
     private func updateOverflow(_ buttons: [UIButton]) {

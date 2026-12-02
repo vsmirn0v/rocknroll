@@ -154,6 +154,81 @@ struct MeetingActionRows: View {
     }
 }
 
+struct MeetingShareHeroConfig {
+    let sharing: Bool
+    let shareEnabled: Bool
+    let shareSubtitle: String
+    let presenterAvailable: Bool
+    let presenterRunning: Bool
+    let shareAction: () -> Void
+    let presenterAction: () -> Void
+}
+
+private struct MeetingShareHeroRow: View {
+    let config: MeetingShareHeroConfig
+
+    var body: some View {
+        HStack(spacing: 10) {
+            card(title: config.sharing ? L("Stop sharing") : L("Share screen"),
+                 subtitle: config.shareSubtitle,
+                 systemImage: config.sharing ? "stop.circle.fill" : "rectangle.inset.filled.and.person.filled",
+                 active: config.sharing,
+                 destructive: config.sharing,
+                 enabled: config.shareEnabled,
+                 identifier: "meeting.hero.share",
+                 action: config.shareAction)
+            if config.presenterAvailable {
+                card(title: L("Presenter Mode"),
+                     subtitle: config.presenterRunning ? L("Active") : L("Camera + slides"),
+                     systemImage: "person.crop.rectangle",
+                     active: config.presenterRunning,
+                     destructive: false,
+                     enabled: true,
+                     identifier: "meeting.hero.presenter",
+                     action: config.presenterAction)
+            }
+        }
+        .listRowInsets(EdgeInsets(top: 6, leading: 0, bottom: 6, trailing: 0))
+        .listRowBackground(Color.clear)
+    }
+
+    private func card(title: String, subtitle: String, systemImage: String,
+                      active: Bool, destructive: Bool, enabled: Bool,
+                      identifier: String, action: @escaping () -> Void) -> some View {
+        let tint: Color = destructive ? .red : (active ? Color(red: 1, green: 0.60, blue: 0.33) : .white)
+        let fill: Color = destructive ? Color.red.opacity(0.22) : (active ? Color(red: 1, green: 0.60, blue: 0.33).opacity(0.22) : Color.white.opacity(0.08))
+        return Button(action: action) {
+            VStack(alignment: .leading, spacing: 6) {
+                Image(systemName: systemImage)
+                    .font(.system(size: 18, weight: .semibold))
+                    .foregroundStyle(tint)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(title)
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(.white)
+                        .lineLimit(1)
+                    if !subtitle.isEmpty {
+                        Text(subtitle)
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
+                }
+            }
+            .frame(maxWidth: .infinity, minHeight: 74, alignment: .leading)
+            .padding(.horizontal, 12)
+            .padding(.vertical, 10)
+            .background(fill, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .strokeBorder(active || destructive ? tint.opacity(0.45) : Color.white.opacity(0.10), lineWidth: 0.8))
+        }
+        .buttonStyle(.plain)
+        .disabled(!enabled)
+        .opacity(enabled ? 1 : 0.45)
+        .accessibilityIdentifier(identifier)
+    }
+}
+
 private struct MeetingActionsContent: View {
     @ObservedObject var model: MeetingReactionsModel
     let menu: UIMenu?
@@ -161,19 +236,24 @@ private struct MeetingActionsContent: View {
     let select: (MeetingReaction) -> Void
     let perform: (UIAction) -> Void
     let openChat: (() -> Void)?
+    let shareHero: MeetingShareHeroConfig?
     @State private var showsMore: Bool
     @State private var navigationID = UUID()
     init(model: MeetingReactionsModel, menu: UIMenu?, startsWithMore: Bool,
          close: @escaping () -> Void, select: @escaping (MeetingReaction) -> Void,
-         perform: @escaping (UIAction) -> Void, openChat: (() -> Void)?) {
+         perform: @escaping (UIAction) -> Void, openChat: (() -> Void)?,
+         shareHero: MeetingShareHeroConfig?) {
         self.model = model; self.menu = menu; self.close = close; self.select = select
-        self.perform = perform; self.openChat = openChat
+        self.perform = perform; self.openChat = openChat; self.shareHero = shareHero
         _showsMore = State(initialValue: startsWithMore)
     }
     var body: some View {
         NavigationStack {
             List {
                 if showsMore {
+                    if let shareHero {
+                        Section { MeetingShareHeroRow(config: shareHero) }
+                    }
                     if let menu { MeetingActionRows(elements: menu.children, perform: perform) }
                 } else {
                     Section { ReactionPalette(model: model, select: select) }
@@ -246,10 +326,32 @@ final class MeetingActionsController: UIHostingController<AnyView>, UIPopoverPre
     private var isCurrent: () -> Bool = { true }
     private weak var invokingAnchor: UIView?
     private weak var panelOwner: MeetingPanelOwner?
-    init(model: MeetingReactionsModel?, menu: UIMenu?, startsWithMore: Bool = false, openChat: (() -> Void)? = nil) {
+    init(model: MeetingReactionsModel?, menu: UIMenu?, startsWithMore: Bool = false, openChat: (() -> Void)? = nil, shareHero: MeetingShareHeroConfig? = nil) {
         let model = model ?? MeetingReactionsModel()
         self.model = model
         super.init(rootView: AnyView(EmptyView()))
+        weak let weakSelf = self
+        weak let weakModel = model
+        let runDismissed: (@escaping () -> Void) -> () -> Void = { action in
+            {
+                guard let self = weakSelf, let model = weakModel else { return }
+                let generation = model.generation
+                self.dismissAndPerform {
+                    guard model.generation == generation else { return }
+                    action()
+                }
+            }
+        }
+        let wrappedHero = shareHero.map { hero in
+            MeetingShareHeroConfig(
+                sharing: hero.sharing,
+                shareEnabled: hero.shareEnabled,
+                shareSubtitle: hero.shareSubtitle,
+                presenterAvailable: hero.presenterAvailable,
+                presenterRunning: hero.presenterRunning,
+                shareAction: runDismissed(hero.shareAction),
+                presenterAction: runDismissed(hero.presenterAction))
+        }
         rootView = AnyView(MeetingActionsContent(model: model, menu: menu, startsWithMore: startsWithMore,
             close: { [weak self] in self?.dismiss(animated: true) },
             select: { [weak model] kind in
@@ -265,16 +367,7 @@ final class MeetingActionsController: UIHostingController<AnyView>, UIPopoverPre
                     let button = UIButton(primaryAction: action)
                     button.sendActions(for: .touchUpInside)
                 }
-            }, openChat: openChat.map { callback in
-                { [weak self, weak model] in
-                    guard let self, let model else { return }
-                    let generation = model.generation
-                    self.dismissAndPerform {
-                        guard model.generation == generation else { return }
-                        callback()
-                    }
-                }
-            }))
+            }, openChat: openChat.map(runDismissed), shareHero: wrappedHero))
         #if DEBUG
         if ProcessInfo.processInfo.environment["CONFERENCE_TEST_REACTIONS_COMPACT_WIDTH"] == "320" {
             rootView = AnyView(rootView.frame(width: 320).accessibilityElement(children: .contain)
@@ -307,8 +400,8 @@ final class MeetingActionsController: UIHostingController<AnyView>, UIPopoverPre
     }
     func adaptivePresentationStyle(for controller: UIPresentationController) -> UIModalPresentationStyle { .none }
 
-    static func show(model: MeetingReactionsModel?, menu: UIMenu?, from anchor: UIView, startsWithMore: Bool = false, openChat: (() -> Void)? = nil, owner: MeetingPanelOwner? = nil, onVisibilityChanged: ((Bool) -> Void)? = nil) {
-        let controller = MeetingActionsController(model: model, menu: menu, startsWithMore: startsWithMore, openChat: openChat)
+    static func show(model: MeetingReactionsModel?, menu: UIMenu?, from anchor: UIView, startsWithMore: Bool = false, openChat: (() -> Void)? = nil, shareHero: MeetingShareHeroConfig? = nil, owner: MeetingPanelOwner? = nil, onVisibilityChanged: ((Bool) -> Void)? = nil) {
+        let controller = MeetingActionsController(model: model, menu: menu, startsWithMore: startsWithMore, openChat: openChat, shareHero: shareHero)
         present(controller, from: anchor, owner: owner, onVisibilityChanged: onVisibilityChanged)
     }
 

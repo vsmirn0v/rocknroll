@@ -294,7 +294,20 @@ public sealed partial class MainWindow : Window
             string modeNote;
             try
             {
-                var parsed = _core.ParseDestination(rawUrl, null);
+                (string Engine, string InvitationUrl, string RoomId, uint MaxNameScalars) parsed;
+                try
+                {
+                    parsed = _core.ParseDestination(rawUrl, null);
+                }
+                catch
+                {
+                    var jitsiFallback = _core.DetectJitsiDestination(rawUrl);
+                    if (!jitsiFallback.HasValue)
+                    {
+                        throw;
+                    }
+                    parsed = jitsiFallback.Value;
+                }
                 if (parsed.Engine == "Guest")
                 {
                     var jitsi = _core.DetectJitsiDestination(parsed.InvitationUrl);
@@ -321,7 +334,7 @@ public sealed partial class MainWindow : Window
                 {
                     try
                     {
-                        sessionId = _core.JoinJitsiLive(parsed.InvitationUrl, displayName);
+                        sessionId = _core.JoinJitsiLive(parsed.InvitationUrl, displayName, parsed.RoomId);
                         modeNote = "Connected live muted via Jitsi XMPP/Jingle";
                     }
                     catch (Exception jitsiEx)

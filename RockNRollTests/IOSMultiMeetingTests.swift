@@ -89,6 +89,7 @@ final class IOSMultiMeetingTests: XCTestCase {
             case .community: capabilities = .rock()
             case .telemost: capabilities = .telemost
             case .trueconf: capabilities = .trueconf
+            case .jitsi: capabilities = .jitsi
             }
             self.sessionSnapshot = MeetingSessionSnapshot(phase: .idle, capabilities: capabilities)
         }

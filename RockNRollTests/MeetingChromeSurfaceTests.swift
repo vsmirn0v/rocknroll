@@ -117,11 +117,12 @@ final class MeetingChromeSurfaceTests: XCTestCase {
                 let hit = toolbar.hitTest(CGPoint(x: frame.midX, y: frame.midY), with: nil)
                 XCTAssertTrue(hit === button || hit?.isDescendant(of: button) == true,
                     "Every primary target must remain reachable through the glass content hierarchy")
-                XCTAssertEqual(button.showsCaption, !geometry.rail || large)
+                let largeCaption = large
+                XCTAssertEqual(button.showsCaption, largeCaption)
                 button.layoutIfNeeded()
                 let symbol = button.subviews.compactMap { $0 as? UIImageView }.first { $0.bounds.size == CGSize(width: 26, height: 26) }
                 XCTAssertNotNil(symbol, "The existing 26-point optical symbol slot must remain")
-                XCTAssertEqual(button.configuration?.title, ["Mic", "Video", "Share", "Audio", "Reactions", "Leave"][index])
+                XCTAssertEqual(button.configuration?.title, ["Video", "Audio", "Mic", "Reactions", "Leave"][index])
                 XCTAssertEqual(button.configuration?.baseForegroundColor, .white)
             }
             let surfaces = descendants(toolbar).compactMap { $0 as? MeetingChromeContainer }.filter { !$0.isHidden }
@@ -199,25 +200,16 @@ final class MeetingChromeSurfaceTests: XCTestCase {
         let root = try XCTUnwrap(native.view)
         let toolbar = try XCTUnwrap(descendants(root).compactMap { $0 as? CallToolbar }.first)
         let items = toolbar.accessibilityElements?.compactMap { $0 as? UIView } ?? []
-        XCTAssertEqual(items.count, 6)
-        let route = items[2]
-        let artwork = try XCTUnwrap(route.subviews.compactMap { $0 as? AlignedCallButton }.first)
-        XCTAssertEqual(artwork.backgroundColor?.cgColor.alpha ?? 0, 0)
-        XCTAssertFalse(artwork.isUserInteractionEnabled)
-        XCTAssertTrue(artwork.accessibilityElementsHidden)
-        XCTAssertTrue(route.subviews.contains { $0.layer.mask?.opacity == 0 })
+        XCTAssertEqual(items.count, 5)
+        let audioButton = try XCTUnwrap(items.first { $0.accessibilityIdentifier == "call.output" } as? AlignedCallButton)
+        XCTAssertEqual(audioButton.accessibilityLabel, L("Audio"))
         var expectsLegacy = true
         if #available(iOS 27.0, *) { expectsLegacy = false }
         let broadcast = try XCTUnwrap(descendants(native.view).compactMap { $0 as? RPSystemBroadcastPickerView }.first)
         XCTAssertEqual(!broadcast.isHidden, expectsLegacy)
         if expectsLegacy {
             XCTAssertEqual(broadcast.layer.mask?.opacity, 0)
-            let artwork = try XCTUnwrap(broadcast.superview?.subviews.compactMap { $0 as? AlignedCallButton }.last)
-            XCTAssertEqual(artwork.backgroundColor?.cgColor.alpha ?? 0, 0)
-        } else {
-            let share = try XCTUnwrap(broadcast.superview?.subviews.compactMap { $0 as? AlignedCallButton }
-                .first { !$0.isHidden && $0.isUserInteractionEnabled })
-            XCTAssertEqual(share.accessibilityLabel, L("Share screen"))
+            XCTAssertFalse(broadcast.isUserInteractionEnabled)
         }
     }
 
@@ -251,7 +243,7 @@ final class MeetingChromeSurfaceTests: XCTestCase {
     }
 
     private func actions() -> [AlignedCallButton] {
-        ["Mic", "Video", "Share", "Audio", "Reactions", "Leave"].map { title in
+        ["Video", "Audio", "Mic", "Reactions", "Leave"].map { title in
             let button = AlignedCallButton(frame: .zero)
             button.configuration = .plain()
             button.configuration?.title = title

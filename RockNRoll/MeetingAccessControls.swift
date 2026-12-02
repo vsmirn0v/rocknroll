@@ -52,19 +52,23 @@ final class MeetingPanelOwner {
     }
 }
 
-/// Single retained glass surface; changes to the view label never move More.
+/// Single retained glass surface; contextual stream tools detach into a compact icon-only pill.
 final class MeetingAccessControls: UIView {
-    let viewButton = UIButton(type: .system)
-    let moreButton = UIButton(type: .system)
+    let viewButton: UIButton = MeetingMenuButton(type: .system)
+    let moreButton: UIButton = MeetingMenuButton(type: .system)
     let scaleButton = UIButton(type: .system)
     let pinButton = UIButton(type: .system)
     private let controls = UIView()
     var sharesToolbarSurface = false {
         didSet {
             guard sharesToolbarSurface != oldValue else { return }
-            surface.isHidden = sharesToolbarSurface
-            (sharesToolbarSurface ? self : surface.contentView).addSubview(controls)
-            if !sharesToolbarSurface { controls.accessibilityElements = nil }
+            setNeedsLayout()
+        }
+    }
+    var hostsViewAndMoreInHeader = false {
+        didSet {
+            guard hostsViewAndMoreInHeader != oldValue else { return }
+            if !hostsViewAndMoreInHeader { reclaimViewAndMoreButtons() }
             setNeedsLayout()
         }
     }
@@ -73,9 +77,8 @@ final class MeetingAccessControls: UIView {
             guard oldValue !== textButton else { return }
             oldValue?.removeFromSuperview()
             if let textButton {
-                textButton.configuration?.imagePadding = 6
+                textButton.configuration?.title = nil
                 textButton.configuration?.contentInsets = NSDirectionalEdgeInsets(top: 4, leading: 6, bottom: 4, trailing: 6)
-                textButton.configuration?.titleTextAttributesTransformer = scaleButton.configuration?.titleTextAttributesTransformer
                 controls.addSubview(textButton)
             }
             setNeedsLayout()
@@ -86,9 +89,8 @@ final class MeetingAccessControls: UIView {
             guard oldValue !== snapButton else { return }
             oldValue?.removeFromSuperview()
             if let snapButton {
-                snapButton.configuration?.imagePadding = 6
+                snapButton.configuration?.title = nil
                 snapButton.configuration?.contentInsets = NSDirectionalEdgeInsets(top: 4, leading: 6, bottom: 4, trailing: 6)
-                snapButton.configuration?.titleTextAttributesTransformer = scaleButton.configuration?.titleTextAttributesTransformer
                 controls.addSubview(snapButton)
             }
             setNeedsLayout()
@@ -98,8 +100,7 @@ final class MeetingAccessControls: UIView {
     private var snapWidth: CGFloat { snapButton?.isHidden == false ? 44 : 0 }
     private var textWidth: CGFloat { textButton?.isHidden == false ? 44 : 0 }
     private var scaleWidth: CGFloat { scaleButton.isHidden ? 0 : 44 }
-    private let viewSizingButton = UIButton(type: .system)
-    private var measuredViewWidth: CGFloat?
+    private var pinWidth: CGFloat { pinButton.isHidden ? 0 : 44 }
     private let reminderIndicator = UIView()
     let reminderHost = MeetingReminderHost()
     private var reminderBadgeCount = 0
@@ -114,30 +115,29 @@ final class MeetingAccessControls: UIView {
         reminderIndicator.isHidden = count == 0
         moreButton.accessibilityValue = count > 0 ? L("%d meeting reminders", count) : nil
     }
-    private let surface = MeetingChromeContainer()
+    private let surface = MeetingChromeContainer(radius: 22)
     private let divider = UIView()
     private var renderedState: MeetingViewState?
-    private var font: UIFont {
-        UIFontMetrics(forTextStyle: .callout).scaledFont(for: .systemFont(ofSize: 15, weight: .medium), maximumPointSize: 24,
-            compatibleWith: traitCollection)
-    }
-    private var viewWidth: CGFloat {
-        if let measuredViewWidth { return measuredViewWidth }
-        var configuration = viewButton.configuration
-        configuration?.title = L("View") + " ▾"
-        var width: CGFloat = 88
-        for symbol in MeetingLayoutMode.allCases.map(\.symbol) + ConferenceDisplayMode.allCases.map(\.symbol) {
-            configuration?.image = UIImage(systemName: symbol)
-            viewSizingButton.configuration = configuration
-            width = max(width, ceil(viewSizingButton.sizeThatFits(CGSize(width: CGFloat.greatestFiniteMagnitude, height: 48)).width))
+
+    func reclaimViewAndMoreButtons() {
+        for button in [viewButton, moreButton] {
+            if button.superview !== controls {
+                controls.addSubview(button)
+            }
+            button.isHidden = false
+            (button as? MeetingMenuButton)?.boundedSymbolSide = nil
         }
-        measuredViewWidth = width
-        return width
     }
+
     func fittingSize(availableWidth: CGFloat) -> CGSize {
         if capturedTextMode { return CGSize(width: 264, height: 48) }
-        let extras = snapWidth + textWidth + scaleWidth
-        return CGSize(width: min(max(88 + extras, availableWidth), viewWidth + 44 + extras), height: 48)
+        if hostsViewAndMoreInHeader {
+            let count = [snapButton, textButton, scaleButton, pinButton].compactMap { $0 }.filter { !$0.isHidden }.count
+            guard count > 0 else { return .zero }
+            return CGSize(width: min(availableWidth, CGFloat(count) * 44 + 8), height: 44)
+        }
+        let extras = snapWidth + textWidth + scaleWidth + pinWidth
+        return CGSize(width: min(max(88 + extras, availableWidth), 88 + extras), height: 48)
     }
     override init(frame: CGRect) {
         super.init(frame: frame)
@@ -147,31 +147,25 @@ final class MeetingAccessControls: UIView {
         divider.backgroundColor = .separator
         controls.addSubview(divider)
         divider.isUserInteractionEnabled = false
-        for button in [viewButton, moreButton, scaleButton, pinButton, viewSizingButton] {
+        for button in [viewButton, moreButton, scaleButton, pinButton] {
             button.configuration = .plain()
             button.configuration?.baseForegroundColor = .label
-            button.configuration?.imagePadding = 6
-            button.configuration?.contentInsets = NSDirectionalEdgeInsets(top: 4, leading: 8, bottom: 4, trailing: 8)
-            button.configuration?.titleLineBreakMode = .byTruncatingTail
+            button.configuration?.imagePadding = 0
+            button.configuration?.contentInsets = NSDirectionalEdgeInsets(top: 4, leading: 6, bottom: 4, trailing: 6)
             button.configuration?.preferredSymbolConfigurationForImage = UIImage.SymbolConfiguration(pointSize: 17, weight: .medium)
             button.imageView?.adjustsImageSizeForAccessibilityContentSizeCategory = false
-            button.configuration?.titleTextAttributesTransformer = UIConfigurationTextAttributesTransformer { [weak self] attributes in
-                var attributes = attributes
-                attributes.font = self?.font
-                return attributes
-            }
+            button.showsLargeContentViewer = true
             controls.addSubview(button)
         }
-        viewSizingButton.isHidden = true
         scaleButton.isHidden = true
         pinButton.isHidden = true
         pinButton.accessibilityIdentifier = "call.share.pin"
-        viewSizingButton.isUserInteractionEnabled = false
-        viewSizingButton.isAccessibilityElement = false
         viewButton.accessibilityIdentifier = "call.view"
         moreButton.accessibilityIdentifier = "call.more"
         moreButton.configuration?.image = UIImage(systemName: "ellipsis")
         moreButton.accessibilityLabel = L("More")
+        moreButton.largeContentTitle = L("More")
+        moreButton.largeContentImage = UIImage(systemName: "ellipsis")
         reminderIndicator.backgroundColor = .systemOrange
         reminderIndicator.layer.cornerRadius = 3
         reminderIndicator.isHidden = true
@@ -199,11 +193,11 @@ final class MeetingAccessControls: UIView {
     private var scaleZoomed = false
     func configureScale(zoomed: Bool, available: Bool) {
         SharedScreenScale.configure(scaleButton, zoomed: zoomed, available: available)
+        scaleButton.configuration?.baseForegroundColor = zoomed ? .systemOrange : .label
         if zoomed != scaleZoomed { scaleZoomed = zoomed; setNeedsLayout() }
     }
     override func traitCollectionDidChange(_ previousTraitCollection: UITraitCollection?) {
         super.traitCollectionDidChange(previousTraitCollection)
-        measuredViewWidth = nil
         setNeedsLayout(); superview?.setNeedsLayout()
     }
     func update(_ state: MeetingViewState) {
@@ -213,6 +207,8 @@ final class MeetingAccessControls: UIView {
         viewButton.accessibilityLabel = L("View: %@", state.title)
         viewButton.accessibilityValue = L("Layout: %@", state.display == .all ? state.selectedLayout.title : state.layout.title)
         viewButton.accessibilityHint = L("Choose layout and incoming video")
+        viewButton.largeContentTitle = viewButton.accessibilityLabel
+        viewButton.largeContentImage = UIImage(systemName: state.symbol)
         setNeedsLayout()
     }
     override func layoutSubviews() {
@@ -220,21 +216,35 @@ final class MeetingAccessControls: UIView {
         surface.frame = bounds
         surface.layoutIfNeeded()
         controls.frame = bounds
-        divider.isHidden = sharesToolbarSurface
-        if sharesToolbarSurface {
-            layoutShareTools()
-            return
-        }
         if snapButton?.configuration?.title != nil { snapButton?.configuration?.title = nil }
         if textButton?.configuration?.title != nil { textButton?.configuration?.title = nil }
         if scaleButton.configuration?.title != nil { scaleButton.configuration?.title = nil }
+        if pinButton.configuration?.title != nil { pinButton.configuration?.title = nil }
+        if viewButton.configuration?.title != nil { viewButton.configuration?.title = nil }
+
         let rtl = effectiveUserInterfaceLayoutDirection == .rightToLeft
-        let leading = snapWidth + textWidth + scaleWidth
+        if hostsViewAndMoreInHeader {
+            divider.isHidden = true
+            let shareButtons = [snapButton, textButton, scaleButton, pinButton].compactMap { $0 }.filter { !$0.isHidden }
+            let ordered = rtl ? Array(shareButtons.reversed()) : shareButtons
+            let inset = floor(max(0, (bounds.width - CGFloat(ordered.count) * 44) / 2))
+            for (index, button) in ordered.enumerated() {
+                button.frame = CGRect(x: inset + CGFloat(index) * 44, y: 0, width: 44, height: bounds.height)
+            }
+            controls.accessibilityElements = ordered
+            return
+        }
+
+        reclaimViewAndMoreButtons()
+        divider.isHidden = false
+        controls.accessibilityElements = nil
+        let leading = snapWidth + textWidth + scaleWidth + pinWidth
         let viewW = max(44, bounds.width - 44 - leading)
         if rtl {
             moreButton.frame = CGRect(x: 0, y: 0, width: 44, height: bounds.height)
             viewButton.frame = CGRect(x: 44, y: 0, width: viewW, height: bounds.height)
-            scaleButton.frame = CGRect(x: viewButton.frame.maxX, y: 0, width: scaleWidth, height: bounds.height)
+            pinButton.frame = CGRect(x: viewButton.frame.maxX, y: 0, width: pinWidth, height: bounds.height)
+            scaleButton.frame = CGRect(x: pinButton.frame.maxX, y: 0, width: scaleWidth, height: bounds.height)
             textButton?.frame = CGRect(x: scaleButton.frame.maxX, y: 0, width: textWidth, height: bounds.height)
             snapButton?.frame = CGRect(x: scaleButton.frame.maxX + textWidth, y: 0, width: snapWidth, height: bounds.height)
             divider.frame = CGRect(x: 44, y: 10, width: 1, height: max(0, bounds.height - 20))
@@ -243,44 +253,12 @@ final class MeetingAccessControls: UIView {
             snapButton?.frame = CGRect(x: 0, y: 0, width: snapWidth, height: bounds.height)
             textButton?.frame = CGRect(x: snapWidth, y: 0, width: textWidth, height: bounds.height)
             scaleButton.frame = CGRect(x: snapWidth + textWidth, y: 0, width: scaleWidth, height: bounds.height)
+            pinButton.frame = CGRect(x: snapWidth + textWidth + scaleWidth, y: 0, width: pinWidth, height: bounds.height)
             viewButton.frame = CGRect(x: leading, y: 0, width: viewW, height: bounds.height)
             moreButton.frame = CGRect(x: viewButton.frame.maxX, y: 0, width: 44, height: bounds.height)
             divider.frame = CGRect(x: viewButton.frame.maxX, y: 10, width: 1, height: max(0, bounds.height - 20))
             reminderIndicator.frame = CGRect(x: 31, y: 10, width: 6, height: 6)
         }
-        let title = viewButton.bounds.width >= viewWidth ? L("View") + " ▾" : nil
-        if viewButton.configuration?.title != title { viewButton.configuration?.title = title }
-    }
-
-    private func layoutShareTools() {
-        let buttons = [snapButton, textButton, scaleButton, pinButton, viewButton, moreButton].compactMap { $0 }.filter { !$0.isHidden }
-        let inset: CGFloat = 4
-        var widths = Dictionary(uniqueKeysWithValues: buttons.map { (ObjectIdentifier($0), CGFloat(44)) })
-        var spare = max(0, bounds.width - 2 * inset - CGFloat(buttons.count) * 44)
-        // Keep at least a 44 pt target for each command. Drop captions that
-        // would truncate on narrow phones or at larger Dynamic Type sizes.
-        for (button, caption) in [(viewButton, L("View") + " ▾"), (scaleButton, scaleZoomed ? L("Fit") : L("Fill")), (textButton, L("Text"))] {
-            guard let button, !button.isHidden else { continue }
-            let textWidth = ceil((caption as NSString).size(withAttributes: [.font: font]).width)
-            let desiredWidth = max(44, textWidth + 42)
-            let extra = desiredWidth - 44
-            let title = extra <= spare ? caption : nil
-            if title != nil {
-                widths[ObjectIdentifier(button)] = desiredWidth
-                spare -= extra
-            }
-            if button.configuration?.title != title { button.configuration?.title = title }
-        }
-        var x = inset
-        let margin = spare / CGFloat(buttons.count)
-        for button in buttons {
-            let width = widths[ObjectIdentifier(button), default: 44] + margin
-            let leading = effectiveUserInterfaceLayoutDirection == .rightToLeft ? bounds.maxX - x - width : x
-            button.frame = CGRect(x: leading, y: 0, width: width, height: bounds.height)
-            x += width
-        }
-        controls.accessibilityElements = buttons
-        reminderIndicator.frame = CGRect(x: moreButton.bounds.midX + 9, y: 10, width: 6, height: 6)
     }
 }
 
@@ -293,6 +271,7 @@ struct MeetingAccessGeometry {
     let stage: CGRect
     let inline: Bool
     let combinedShareDock: Bool
+    let detachedSharePill: Bool
     static func availableAccessWidth(base: CallPresentationGeometry, gallery: Bool) -> CGFloat {
         let width = gallery || base.rail ? base.stage.width : base.toolbar.width
         return max(88, width - (gallery ? 160 : 0))
@@ -300,13 +279,20 @@ struct MeetingAccessGeometry {
     init(base: CallPresentationGeometry, bounds: CGRect, insets: UIEdgeInsets, accessSize: CGSize, largeText: Bool,
          gallery: Bool = false, focusedShare: Bool = false, isRightToLeft: Bool = false) {
         let safe = CallPresentationGeometry.safeContentRect(bounds: bounds, insets: insets)
-        combinedShareDock = focusedShare && !gallery && base.fold == nil && bounds.height > bounds.width &&
+        combinedShareDock = false
+        detachedSharePill = focusedShare && !gallery && base.fold == nil && bounds.height > bounds.width &&
             safe.width >= 228 && safe.width < CallPresentationGeometry.singleRowWidth
-        inline = !combinedShareDock && base.fold == nil && !gallery && !base.rail && !largeText && accessSize.height <= 48 && safe.width >= 360 + accessSize.width + 8
-        if combinedShareDock {
-            access = CGRect(x: base.toolbar.minX, y: base.toolbar.minY - accessSize.height,
-                width: base.toolbar.width, height: accessSize.height)
-            toolbar = base.toolbar.union(access)
+        inline = !detachedSharePill && accessSize != .zero && base.fold == nil && !gallery && !base.rail && !largeText && accessSize.height <= 48 && safe.width >= 360 + accessSize.width + 8
+        if accessSize == .zero && !gallery && base.fold == nil {
+            toolbar = base.toolbar
+            access = .zero
+            pagination = .zero
+            stage = base.stage
+        } else if detachedSharePill {
+            toolbar = base.toolbar
+            let width = min(accessSize.width, safe.width)
+            access = CGRect(x: floor(safe.midX - width / 2), y: base.toolbar.minY - accessSize.height - 8,
+                width: width, height: accessSize.height)
             pagination = .zero
             stage = CGRect(x: base.stage.minX, y: base.stage.minY, width: base.stage.width,
                 height: max(0, access.minY - base.stage.minY - 8))

@@ -73,6 +73,11 @@ final class ConversationPanelViewController: UIViewController, UITextViewDelegat
     private let mode = UISegmentedControl(items: [L("Chat"), L("Live text"), L("Catch up")])
     private let messageList = UIScrollView()
     private let messageRows = UIStackView()
+    private let transcriptContainer = UIStackView()
+    private let transcriptStatusBanner = UIView()
+    private let transcriptStatusDot = UIView()
+    private let transcriptStatusLabel = UILabel()
+    private let transcriptStatusAction = UIButton(type: .system)
     private let transcript = UITextView()
     private let content = UIView()
     private let composer = UITextView()
@@ -360,6 +365,12 @@ final class ConversationPanelViewController: UIViewController, UITextViewDelegat
                                           speaker: speaker, held: held)
                 }
                 .store(in: &subscriptions)
+            call.$transcriptionIndicator
+                .receive(on: DispatchQueue.main)
+                .sink { [weak self] state in
+                    self?.updateTranscriptionStatusBanner(state)
+                }
+                .store(in: &subscriptions)
         }
         NotificationCenter.default.publisher(for: UIResponder.keyboardWillShowNotification)
             .receive(on: DispatchQueue.main)
@@ -482,6 +493,102 @@ final class ConversationPanelViewController: UIViewController, UITextViewDelegat
         }
     }
 
+    private func configureTranscriptStatusBanner() {
+        transcriptStatusBanner.layer.cornerRadius = 12
+        transcriptStatusBanner.layer.borderWidth = 0.8
+        transcriptStatusBanner.isHidden = true
+        transcriptStatusBanner.accessibilityIdentifier = "transcript.status-banner"
+
+        transcriptStatusDot.layer.cornerRadius = 4
+        transcriptStatusDot.translatesAutoresizingMaskIntoConstraints = false
+        NSLayoutConstraint.activate([
+            transcriptStatusDot.widthAnchor.constraint(equalToConstant: 8),
+            transcriptStatusDot.heightAnchor.constraint(equalToConstant: 8)
+        ])
+
+        transcriptStatusLabel.font = .preferredFont(forTextStyle: .footnote)
+        transcriptStatusLabel.adjustsFontForContentSizeCategory = true
+        transcriptStatusLabel.numberOfLines = 1
+        transcriptStatusLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+
+        var actionConfig = UIButton.Configuration.filled()
+        actionConfig.cornerStyle = .capsule
+        actionConfig.contentInsets = NSDirectionalEdgeInsets(top: 3, leading: 10, bottom: 3, trailing: 10)
+        actionConfig.titleTextAttributesTransformer = UIConfigurationTextAttributesTransformer { attributes in
+            var result = attributes
+            result.font = .systemFont(ofSize: 12, weight: .semibold)
+            return result
+        }
+        transcriptStatusAction.configuration = actionConfig
+        transcriptStatusAction.accessibilityIdentifier = "transcript.status-action"
+        transcriptStatusAction.setContentHuggingPriority(.required, for: .horizontal)
+        transcriptStatusAction.addAction(UIAction { [weak self] _ in
+            self?.call?.toggleLocalTranscriptionPause?()
+        }, for: .touchUpInside)
+
+        let row = UIStackView(arrangedSubviews: [transcriptStatusDot, transcriptStatusLabel, transcriptStatusAction])
+        row.axis = .horizontal
+        row.alignment = .center
+        row.spacing = 8
+        row.translatesAutoresizingMaskIntoConstraints = false
+        transcriptStatusBanner.addSubview(row)
+        NSLayoutConstraint.activate([
+            transcriptStatusBanner.heightAnchor.constraint(greaterThanOrEqualToConstant: 34),
+            row.leadingAnchor.constraint(equalTo: transcriptStatusBanner.leadingAnchor, constant: 12),
+            row.trailingAnchor.constraint(equalTo: transcriptStatusBanner.trailingAnchor, constant: -8),
+            row.topAnchor.constraint(equalTo: transcriptStatusBanner.topAnchor, constant: 5),
+            row.bottomAnchor.constraint(equalTo: transcriptStatusBanner.bottomAnchor, constant: -5)
+        ])
+
+        updateTranscriptionStatusBanner(call?.transcriptionIndicator ?? .off)
+    }
+
+    private func updateTranscriptionStatusBanner(_ state: IOSTranscriptionIndicatorState) {
+        let canToggle = call?.toggleLocalTranscriptionPause != nil
+        switch state {
+        case .local:
+            transcriptStatusBanner.isHidden = false
+            transcriptStatusDot.backgroundColor = .systemTeal
+            transcriptStatusLabel.text = L("Transcribed on this iPhone")
+            transcriptStatusLabel.textColor = .systemTeal
+            transcriptStatusBanner.backgroundColor = UIColor.systemTeal.withAlphaComponent(0.16)
+            transcriptStatusBanner.layer.borderColor = UIColor.systemTeal.withAlphaComponent(0.40).cgColor
+            transcriptStatusAction.isHidden = !canToggle
+            transcriptStatusAction.configuration?.title = L("Stop")
+            transcriptStatusAction.configuration?.baseBackgroundColor = UIColor.systemTeal.withAlphaComponent(0.24)
+            transcriptStatusAction.configuration?.baseForegroundColor = .systemTeal
+        case .remote:
+            transcriptStatusBanner.isHidden = false
+            transcriptStatusDot.backgroundColor = .systemOrange
+            transcriptStatusLabel.text = L("Live transcript")
+            transcriptStatusLabel.textColor = .systemOrange
+            transcriptStatusBanner.backgroundColor = UIColor.systemOrange.withAlphaComponent(0.16)
+            transcriptStatusBanner.layer.borderColor = UIColor.systemOrange.withAlphaComponent(0.40).cgColor
+            transcriptStatusAction.isHidden = true
+        case .failed:
+            transcriptStatusBanner.isHidden = false
+            transcriptStatusDot.backgroundColor = .systemRed
+            transcriptStatusLabel.text = L("Transcription stopped")
+            transcriptStatusLabel.textColor = .systemRed
+            transcriptStatusBanner.backgroundColor = UIColor.systemRed.withAlphaComponent(0.16)
+            transcriptStatusBanner.layer.borderColor = UIColor.systemRed.withAlphaComponent(0.40).cgColor
+            transcriptStatusAction.isHidden = true
+        case .paused:
+            transcriptStatusBanner.isHidden = false
+            transcriptStatusDot.backgroundColor = .secondaryLabel
+            transcriptStatusLabel.text = L("Transcription paused")
+            transcriptStatusLabel.textColor = .white
+            transcriptStatusBanner.backgroundColor = UIColor.white.withAlphaComponent(0.08)
+            transcriptStatusBanner.layer.borderColor = UIColor.white.withAlphaComponent(0.16).cgColor
+            transcriptStatusAction.isHidden = !canToggle
+            transcriptStatusAction.configuration?.title = L("Resume")
+            transcriptStatusAction.configuration?.baseBackgroundColor = UIColor.white.withAlphaComponent(0.16)
+            transcriptStatusAction.configuration?.baseForegroundColor = .white
+        case .off:
+            transcriptStatusBanner.isHidden = true
+        }
+    }
+
     private func buildHeader() {
         addControlBackground(to: header, cornerRadius: 20, fallbackColor: dark)
         let title = UILabel()
@@ -522,7 +629,12 @@ final class ConversationPanelViewController: UIViewController, UITextViewDelegat
     }
 
     private func buildContent() {
-        for child in [messageList, transcript] {
+        transcriptContainer.axis = .vertical
+        transcriptContainer.spacing = 6
+        configureTranscriptStatusBanner()
+        transcriptContainer.addArrangedSubview(transcriptStatusBanner)
+        transcriptContainer.addArrangedSubview(transcript)
+        for child in [messageList, transcriptContainer] {
             child.translatesAutoresizingMaskIntoConstraints = false
             content.addSubview(child)
             NSLayoutConstraint.activate([
@@ -861,7 +973,7 @@ final class ConversationPanelViewController: UIViewController, UITextViewDelegat
         activityTools.isHidden = selected != .chat || !chat.reactionHistoryAvailable
         updateTranscriptTools()
         messageList.isHidden = selected != .chat
-        transcript.isHidden = selected != .liveText
+        transcriptContainer.isHidden = selected != .liveText
         catchUpHost.view.isHidden = selected != .catchUp
         footer.isHidden = selected != .chat || activityFilter == .reactions
         if selected != .chat { composer.resignFirstResponder() }

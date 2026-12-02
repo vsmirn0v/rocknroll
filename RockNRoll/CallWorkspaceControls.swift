@@ -18,8 +18,10 @@ final class CallWorkspaceControls: ObservableObject {
     @Published var meetingVolume = 1.0
     @Published var assistantMode: IOSMeetingAssistantMode = .off
     @Published var assistantPaused = false
+    @Published var transcriptionIndicator: IOSTranscriptionIndicatorState = .off
 
     var invitationURL: URL?
+    var toggleLocalTranscriptionPause: (() -> Void)?
     var roomIdentifier: String?
     var meetingTitle: String?
     var onInvitationCopied: (() -> Void)?

@@ -573,8 +573,8 @@ final class MeetingPresentationUITests: XCTestCase {
         }
     }
     private func assertControls(_ app: XCUIApplication, language: String) {
-        let labels = language == "ru" ? ["Включить микрофон", "Включить видео", "Транслировать экран", "call.reactions", "Выйти"] :
-            ["Unmute microphone", "Start video", "Share screen", "call.reactions", "Leave"]
+        let labels = language == "ru" ? ["Включить микрофон", "Включить видео", "call.output", "call.reactions", "Выйти"] :
+            ["Unmute microphone", "Start video", "call.output", "call.reactions", "Leave"]
         let window = app.windows.firstMatch.frame
         for label in labels {
             let button = app.buttons[label]
@@ -592,7 +592,7 @@ final class MeetingPresentationUITests: XCTestCase {
         XCTAssertTrue(window.contains(toolbar.frame), "The entire control rail must remain inside the window")
         let header = app.otherElements["Compact meeting header"]
         XCTAssertTrue(header.exists)
-        XCTAssertTrue([44, 98].contains(header.frame.height))
+        XCTAssertTrue([44, 90].contains(header.frame.height))
         let reactions = app.buttons["call.reactions"]
         XCTAssertEqual(reactions.label, language == "ru" ? "Реакции" : "Reactions", "The full action name must remain accessible")
         let source = app.buttons["Shared stream selector"]

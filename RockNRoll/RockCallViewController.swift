@@ -195,6 +195,16 @@ final class RockCallViewController: UIViewController, UIScrollViewDelegate, UICo
         reactionOverlay.show(reaction, from: name)
     }
     private var actionsMenu: UIMenu?
+    private let stagePresenterChip = UIButton(type: .system)
+    private let localPresentingBanner = UIView()
+    private let localPresentingDot = UIView()
+    private let localPresentingLabel = UILabel()
+    private let localPresentingStudioButton = UIButton(type: .system)
+    private let localPresentingStopButton = UIButton(type: .system)
+    private var portraitOverflowButtons: [UIButton] = []
+    private var presenterObserver: AnyCancellable?
+    private var transcriptionIndicatorState: IOSTranscriptionIndicatorState = .off
+    private var transcriptionMenu: UIMenu?
     private let shareOffer = UIButton(type: .system)
     private let copiedLinkToast = UIView()
     private let copiedLinkToastLabel = UILabel()
@@ -329,8 +339,9 @@ final class RockCallViewController: UIViewController, UIScrollViewDelegate, UICo
     var sharingAvailable = true {
         didSet {
             share.isEnabled = sharingAvailable || isSharingScreen
-            sharePicker.isUserInteractionEnabled = sharingAvailable
+            sharePicker.isUserInteractionEnabled = false
             studio?.screenSharingAvailable = supportsSharing && sharingAvailable
+            configureMoreMenu()
         }
     }
     var sharePreview: LocalSharePreview { localSharePreview }
@@ -548,6 +559,17 @@ final class RockCallViewController: UIViewController, UIScrollViewDelegate, UICo
                                  (compactHeader.conversation, conversationButton)] {
             button.addAction(UIAction { [weak action] _ in action?.sendActions(for: .touchUpInside) }, for: .touchUpInside)
         }
+        compactHeader.transcript.addAction(UIAction { [weak self] _ in
+            self?.openConversation(.liveText)
+        }, for: .touchUpInside)
+        compactHeader.onPortraitOverflowChanged = { [weak self] overflow in
+            guard let self else { return }
+            let nextIDs = overflow.map { $0.accessibilityIdentifier ?? "" }
+            let currentIDs = self.portraitOverflowButtons.map { $0.accessibilityIdentifier ?? "" }
+            guard nextIDs != currentIDs else { return }
+            self.portraitOverflowButtons = overflow
+            self.configureMoreMenu()
+        }
         compactHeader.focus.addAction(UIAction { [weak self] _ in
             self?.focus.hide()
         }, for: .touchUpInside)
@@ -607,24 +629,33 @@ final class RockCallViewController: UIViewController, UIScrollViewDelegate, UICo
         let gallery = effectiveLayoutMode == .grid && displayMode != .audioOnly
         let sharedKey = currentPrimaryKey.flatMap { streamPinTargets[$0]?.isScreenShare == true ? $0 : nil }
         let sharing = effectiveLayoutMode == .speaker && currentPrimaryTarget?.isScreenShare == true
+        let hostAccessInHeader = geometry.compactHeader && !large && !geometry.rail && geometry.fold == nil &&
+            view.bounds.width < CallPresentationGeometry.singleRowWidth && textCapture == nil && !gallery
+        accessControls.hostsViewAndMoreInHeader = hostAccessInHeader
+        if hostAccessInHeader {
+            compactHeader.hostAccessButtons(view: accessControls.viewButton, more: accessControls.moreButton)
+        } else {
+            compactHeader.hostAccessButtons(view: nil, more: nil)
+            accessControls.reclaimViewAndMoreButtons()
+        }
         selectTextButton.isHidden = sharedKey == nil || effectiveLayoutMode != .speaker || focus.hidden || textCapture != nil
         snapButton.isHidden = focus.hidden || textCapture != nil || snapshotController.availableTargets().isEmpty
         accessControls.snapButton = snapButton
         accessControls.scaleButton.isHidden = selectTextButton.isHidden || primaryZoom == nil
         accessControls.textButton = selectTextButton
         accessControls.capturedTextMode = textCapture != nil
+        let pin = currentPrimaryKey.flatMap { videoTiles[$0]?.pin }
+        accessControls.setSharePin(from: (sharing && !gallery && textCapture == nil) ? pin : nil)
         let accessWidth = MeetingAccessGeometry.availableAccessWidth(base: geometry, gallery: gallery)
         let access = MeetingAccessGeometry(base: geometry, bounds: view.bounds, insets: view.safeAreaInsets,
             accessSize: accessControls.fittingSize(availableWidth: accessWidth), largeText: large, gallery: gallery,
             focusedShare: sharing && textCapture == nil,
             isRightToLeft: view.effectiveUserInterfaceLayoutDirection == .rightToLeft)
-        let pin = currentPrimaryKey.flatMap { videoTiles[$0]?.pin }
-        accessControls.setSharePin(from: access.combinedShareDock ? pin : nil)
         toolbar.frame = access.toolbar
         toolbar.separatesLast = access.inline
         toolbar.inlineAccessWidth = access.inline ? access.access.width + 8 : 0
         toolbar.placeAccessControls(accessControls, geometry: access, in: view)
-        accessControls.isHidden = focus.hidden
+        accessControls.isHidden = focus.hidden || access.access.isEmpty
         focus.onReminderChange = { [weak self] in self?.reminderHost.changed() }
         reminderHost.bind(surface: view, access: accessControls, toolbar: toolbar,
             blocked: { [weak self] in self?.focus.menuVisible != false },
@@ -762,13 +793,14 @@ final class RockCallViewController: UIViewController, UIScrollViewDelegate, UICo
             return CGRect(x: fold.first.maxX - geometry.header.minX, y: 0,
                 width: fold.second.minX - fold.first.maxX, height: geometry.header.height)
         }
+        let presenterChipVisible = !focus.hidden && sharing && !gallery && textCapture == nil && primaryName != nil
         compactHeader.isHidden = focus.hidden || !geometry.compactHeader
         let sourceName = (primaryName ?? titleLabel.text ?? L("Jam")) +
             (currentPrimaryTarget?.isScreenShare == true ? L(" · Screen") : "")
         compactHeader.update(name: isHeld || mediaStatus != nil ? statusLabel.text ?? L("Jam") :
             effectiveLayoutMode == .grid ? titleLabel.text ?? L("Jam") : sourceName,
             navigation: false, browsing: browsedStream != nil, pinned: pinnedStream != nil,
-            pinLabel: access.combinedShareDock ? nil : pin?.accessibilityLabel, participantsLabel: participantsButton.accessibilityLabel,
+            pinLabel: access.detachedSharePill ? nil : pin?.accessibilityLabel, participantsLabel: participantsButton.accessibilityLabel,
             chatValue: chat.unreadCount > 0 ? conversationButton.accessibilityLabel : nil,
             chatCount: chat.unreadCount, missedCount: store.timeline.unreadCount,
             status: isHeld || mediaStatus != nil ? statusLabel.text : nil,
@@ -782,6 +814,7 @@ final class RockCallViewController: UIViewController, UIScrollViewDelegate, UICo
         statusLabel.isHidden = focus.hidden || geometry.compactHeader
         statusLabel.frame = CGRect(x: geometry.header.minX, y: geometry.header.maxY - statusHeight,
             width: geometry.header.width, height: statusHeight)
+        var topOverlayY = (geometry.compactHeader ? compactHeader.frame.maxY : header.frame.maxY) + 8
         let hideCompactTalkHere = focus.hidden || !geometry.compactHeader || isTalkRoom || activeMeetingsForSwitcher.count <= 1 || textCapture != nil
         compactTalkHereButton.isHidden = hideCompactTalkHere
         if !hideCompactTalkHere {
@@ -789,11 +822,48 @@ final class RockCallViewController: UIViewController, UIScrollViewDelegate, UICo
             let talkWidth = min(max(110, ceil(talkSize.width)), max(110, stage.width - 16))
             compactTalkHereButton.frame = CGRect(
                 x: floor(stage.midX - talkWidth / 2),
-                y: geometry.header.maxY + 8,
+                y: topOverlayY,
                 width: talkWidth,
                 height: 44
             )
             view.bringSubviewToFront(compactTalkHereButton)
+            topOverlayY = compactTalkHereButton.frame.maxY + 6
+        }
+        let presenterRunning = studio?.presenter.running == true
+        let showPresentingBanner = !focus.hidden && textCapture == nil && (isSharingScreen || presenterRunning)
+        localPresentingBanner.isHidden = !showPresentingBanner
+        if showPresentingBanner {
+            localPresentingLabel.text = presenterRunning ? L("Presenter Mode") : L("Sharing screen")
+            localPresentingStudioButton.isHidden = studio == nil
+            let maxWidth = max(180, stage.width - 24)
+            let fitting = localPresentingBanner.systemLayoutSizeFitting(
+                CGSize(width: maxWidth, height: 36),
+                withHorizontalFittingPriority: .fittingSizeLevel,
+                verticalFittingPriority: .required)
+            let width = min(maxWidth, max(190, ceil(fitting.width)))
+            localPresentingBanner.frame = CGRect(
+                x: floor(stage.midX - width / 2),
+                y: topOverlayY,
+                width: width,
+                height: 36)
+            view.bringSubviewToFront(localPresentingBanner)
+            topOverlayY = localPresentingBanner.frame.maxY + 6
+        }
+        stagePresenterChip.isHidden = !presenterChipVisible
+        if presenterChipVisible, let presenterName = primaryName {
+            let isPinnedShare = pinnedStream != nil && pinnedStream == currentPrimaryTarget
+            stagePresenterChip.configuration?.title = "\(presenterName)\(L(" · Screen"))"
+            stagePresenterChip.configuration?.image = UIImage(systemName: isPinnedShare ? "pin.fill" : "pin")
+            stagePresenterChip.accessibilityLabel = isPinnedShare ? L("Unpin presenter") : L("Pin presenter")
+            let maxWidth = max(120, stage.width - 24)
+            let fitting = stagePresenterChip.sizeThatFits(CGSize(width: maxWidth, height: 32))
+            let width = min(maxWidth, ceil(fitting.width) + 12)
+            stagePresenterChip.frame = CGRect(
+                x: floor(stage.midX - width / 2),
+                y: topOverlayY,
+                width: width,
+                height: 32)
+            view.bringSubviewToFront(stagePresenterChip)
         }
         shareOffer.frame = CGRect(x: stage.minX + 56, y: stage.minY + 8, width: max(0, stage.width - 210), height: 44)
         shareOffer.alpha = focus.hidden ? 0 : 1
@@ -816,7 +886,7 @@ final class RockCallViewController: UIViewController, UIScrollViewDelegate, UICo
             fittedShare = AVMakeRect(aspectRatio: entry.video.displaySize, insideRect: entry.video.bounds)
             fittedShare = entry.video.convert(fittedShare, to: view)
         }
-        let exclusions = [sourceSelector, shareOffer, localShareCard, compactTalkHereButton].filter { !$0.isHidden && $0.alpha > 0 }.map(\.frame)
+        let exclusions = [sourceSelector, shareOffer, localShareCard, compactTalkHereButton, localPresentingBanner, stagePresenterChip].filter { !$0.isHidden && $0.alpha > 0 }.map(\.frame)
         presenterCompanion.place(in: stage, fittedShareFrame: fittedShare, avoiding: exclusions)
         presenterCompanion.refreshVisibility()
         shareReconnectNotice.isHidden = !sharing || !reconnectingShares.contains(currentPrimaryTarget?.participantID ?? "")
@@ -870,7 +940,7 @@ final class RockCallViewController: UIViewController, UIScrollViewDelegate, UICo
         }
         layoutAssistantHUD(stage: stage, bottomClearY: min(
             toolbar.isHidden ? view.bounds.maxY - view.safeAreaInsets.bottom : toolbar.frame.minY,
-            accessControls.isHidden ? view.bounds.maxY - view.safeAreaInsets.bottom : accessControls.frame.minY
+            accessControls.isHidden || accessControls.frame.isEmpty ? view.bounds.maxY - view.safeAreaInsets.bottom : accessControls.frame.minY
         ), hidden: focus.hidden || textCapture != nil)
     }
 
@@ -1093,7 +1163,7 @@ final class RockCallViewController: UIViewController, UIScrollViewDelegate, UICo
             if showPill {
                 let maxWidth = min(380, max(220, view.bounds.width - 24))
                 let size = pillView.sizeThatFits(CGSize(width: maxWidth, height: 80))
-                let anchorY = min(access.toolbar.minY, access.access.minY)
+                let anchorY = access.access.isEmpty ? access.toolbar.minY : min(access.toolbar.minY, access.access.minY)
                 let y = max(headerBottom + 8, anchorY - max(52, ceil(size.height)) - 10)
                 pillView.frame = CGRect(
                     x: floor(view.bounds.midX - min(maxWidth, ceil(size.width)) / 2),
@@ -1224,21 +1294,21 @@ final class RockCallViewController: UIViewController, UIScrollViewDelegate, UICo
         ])
 
         configure(microphone, symbol: "mic.slash.fill", label: L("Unmute microphone"), title: L("Mic off"))
+        microphone.isHeroCenter = true
+        microphone.circleStyle = .mutedAlert
         configure(camera, symbol: "video.slash.fill", label: L("Start video"), title: L("Cam off"))
+        camera.circleStyle = .neutral
         configure(share, symbol: "rectangle.on.rectangle", label: L("Share screen"), title: L("Share"))
         share.isHidden = usesBroadcastPicker
         sharePicker.isHidden = !usesBroadcastPicker
-        shareTitle.isHidden = !usesBroadcastPicker
+        shareTitle.isHidden = true
         sharePicker.preferredExtension = Bundle.main.bundleIdentifier.map { "\($0).broadcast" }
         sharePicker.showsMicrophoneButton = false
         sharePicker.tintColor = accent
-        sharePicker.isAccessibilityElement = true
-        sharePicker.accessibilityTraits = .button
-        sharePicker.accessibilityLabel = L("Share screen")
-        shareTitle.text = L("Share")
-        shareTitle.font = .preferredFont(forTextStyle: .caption2)
-        shareTitle.textColor = accent
-        microphone.configuration?.baseForegroundColor = .label
+        sharePicker.isAccessibilityElement = false
+        sharePicker.isUserInteractionEnabled = false
+        sharePicker.alpha = 0.01
+        microphone.configuration?.baseForegroundColor = .systemRed
         camera.configuration?.baseForegroundColor = .label
         configure(flipCamera, symbol: "arrow.triangle.2.circlepath.camera", label: L("Flip camera"))
         flipCamera.isEnabled = false
@@ -1271,17 +1341,30 @@ final class RockCallViewController: UIViewController, UIScrollViewDelegate, UICo
             self.onTalkHere?(id)
         }, for: .touchUpInside)
         configure(reactionsButton, symbol: "face.smiling", label: L("Reactions"), title: L("Reactions"))
+        reactionsButton.circleStyle = .neutral
         reactionsButton.accessibilityIdentifier = "call.reactions"
         let showActions: (Bool) -> Void = { [weak self] more in
             guard let self else { return }
             self.focus.interaction()
             self.configureMoreMenu()
+            let hero: MeetingShareHeroConfig? = more ? MeetingShareHeroConfig(
+                sharing: self.isSharingScreen,
+                shareEnabled: self.supportsSharing && (self.sharingAvailable || self.isSharingScreen),
+                shareSubtitle: self.isSharingScreen ? L("Active") : L("Broadcast screen"),
+                presenterAvailable: self.studio?.presenter.available == true,
+                presenterRunning: self.studio?.presenter.running == true,
+                shareAction: { [weak self] in self?.performGroupedShareAction() },
+                presenterAction: { [weak self] in
+                    guard let self, let studio = self.studio else { return }
+                    StudioPresentation.show(studio, from: self.accessControls.moreButton, pane: .presenter)
+                }
+            ) : nil
             MeetingActionsController.show(model: self.reactions, menu: self.accessControls.menuWithReminders(self.actionsMenu),
                 from: more ? (self.textCapture?.moreAnchor ?? self.accessControls.moreButton) : self.reactionsButton,
                 startsWithMore: more, openChat: { [weak self] in
                     guard let self else { return }
                     self.openConversation(self.supportsChat ? .chat : .liveText)
-                },
+                }, shareHero: hero,
                 owner: self.panelOwner, onVisibilityChanged: { [weak self] in self?.focus.menuVisible = $0 || self?.textCapture != nil })
         }
         reactionsButton.addAction(UIAction { _ in showActions(false) }, for: .touchUpInside)
@@ -1315,7 +1398,8 @@ final class RockCallViewController: UIViewController, UIScrollViewDelegate, UICo
         #endif
         let leave = AlignedCallButton(frame: .zero)
         configure(leave, symbol: "phone.down.fill", label: L("Leave"), title: L("Leave"))
-        leave.configuration?.baseForegroundColor = .systemRed
+        leave.circleStyle = .destructiveFilled
+        leave.configuration?.baseForegroundColor = .white
 
         microphone.addAction(UIAction { [weak self] _ in
             guard let self else { return }
@@ -1412,46 +1496,23 @@ final class RockCallViewController: UIViewController, UIScrollViewDelegate, UICo
         workspace.onInvitationCopied = { [weak self] in self?.showCopiedLinkToast() }
 
         configure(audioControl, symbol: "speaker.wave.2.fill", label: L("Audio"), title: L("Audio"))
+        audioControl.circleStyle = .neutral
         audioControl.accessibilityIdentifier = "call.output"
         audioControl.addAction(UIAction { [weak self] _ in self?.openPlaybackControls() }, for: .touchUpInside)
         if let studio { StudioShortcut.install(on: audioControl, pane: .sound, model: studio, devices: true) }
-        let shareControl = UIView()
-        for item in [share, sharePicker, shareTitle] {
-            item.translatesAutoresizingMaskIntoConstraints = false
-            shareControl.addSubview(item)
-        }
-        if let studio {
-            // The container also receives holds on the system broadcast button.
-            StudioShortcut.install(on: shareControl, pane: .presenter, model: studio,
-                accessibilityTargets: [share, sharePicker])
-        }
-        NSLayoutConstraint.activate([
-            share.leadingAnchor.constraint(equalTo: shareControl.leadingAnchor),
-            share.trailingAnchor.constraint(equalTo: shareControl.trailingAnchor),
-            share.topAnchor.constraint(equalTo: shareControl.topAnchor),
-            share.bottomAnchor.constraint(equalTo: shareControl.bottomAnchor),
-            sharePicker.centerXAnchor.constraint(equalTo: shareControl.centerXAnchor),
-            sharePicker.centerYAnchor.constraint(equalTo: shareControl.centerYAnchor, constant: -7),
-            sharePicker.widthAnchor.constraint(greaterThanOrEqualToConstant: 44),
-            sharePicker.heightAnchor.constraint(greaterThanOrEqualToConstant: 44),
-            shareTitle.centerXAnchor.constraint(equalTo: shareControl.centerXAnchor),
-            shareTitle.bottomAnchor.constraint(equalTo: shareControl.bottomAnchor, constant: -4)
-        ])
-        configure(broadcastAppearance, symbol: "rectangle.on.rectangle", label: L("Share screen"), title: L("Share"))
         MeetingChromeSurface.hidePickerArtwork(in: sharePicker)
-        broadcastAppearance.isUserInteractionEnabled = false
-        broadcastAppearance.accessibilityElementsHidden = true
-        broadcastAppearance.isHidden = sharePicker.isHidden
-        shareTitle.isHidden = true
-        broadcastAppearance.translatesAutoresizingMaskIntoConstraints = false
-        shareControl.addSubview(broadcastAppearance)
-        NSLayoutConstraint.activate([
-            broadcastAppearance.leadingAnchor.constraint(equalTo: shareControl.leadingAnchor),
-            broadcastAppearance.trailingAnchor.constraint(equalTo: shareControl.trailingAnchor),
-            broadcastAppearance.topAnchor.constraint(equalTo: shareControl.topAnchor),
-            broadcastAppearance.bottomAnchor.constraint(equalTo: shareControl.bottomAnchor)
-        ])
-        let bar = CallToolbar(share: shareControl, camera: camera, audio: audioControl,
+        sharePicker.frame = CGRect(x: 0, y: 0, width: 1, height: 1)
+        view.addSubview(sharePicker)
+        configureStageShareBanners()
+        if let studio {
+            presenterObserver = studio.presenter.$running
+                .receive(on: DispatchQueue.main)
+                .sink { [weak self] _ in
+                    self?.view.setNeedsLayout()
+                    self?.configureMoreMenu()
+                }
+        }
+        let bar = CallToolbar(camera: camera, audio: audioControl,
                               microphone: microphone, reactions: reactionsButton, leave: leave)
         toolbar = bar
         statusLabel.font = .preferredFont(forTextStyle: .footnote)
@@ -1464,6 +1525,8 @@ final class RockCallViewController: UIViewController, UIScrollViewDelegate, UICo
             item.translatesAutoresizingMaskIntoConstraints = false
             view.addSubview(item)
         }
+        view.addSubview(stagePresenterChip)
+        view.addSubview(localPresentingBanner)
         localShareCard.translatesAutoresizingMaskIntoConstraints = false
         localShareCard.onStop = { [weak self] in self?.onShare?(false) }
         localShareCard.onLayoutChanged = { [weak self] in self?.view.setNeedsLayout() }
@@ -1530,6 +1593,117 @@ final class RockCallViewController: UIViewController, UIScrollViewDelegate, UICo
                 L("Chat, %ld unread", count) : L("Chat")
             self.view.setNeedsLayout()
         }.store(in: &subscriptions)
+    }
+
+    private func configureStageShareBanners() {
+        var chipConfig = UIButton.Configuration.filled()
+        chipConfig.cornerStyle = .capsule
+        chipConfig.baseBackgroundColor = UIColor(white: 0.14, alpha: 0.88)
+        chipConfig.baseForegroundColor = .white
+        chipConfig.imagePlacement = .trailing
+        chipConfig.imagePadding = 6
+        chipConfig.contentInsets = NSDirectionalEdgeInsets(top: 5, leading: 12, bottom: 5, trailing: 12)
+        chipConfig.titleTextAttributesTransformer = UIConfigurationTextAttributesTransformer { incoming in
+            var outgoing = incoming
+            outgoing.font = .systemFont(ofSize: 12, weight: .semibold)
+            return outgoing
+        }
+        stagePresenterChip.configuration = chipConfig
+        stagePresenterChip.layer.cornerRadius = 16
+        stagePresenterChip.layer.borderWidth = 0.8
+        stagePresenterChip.layer.borderColor = UIColor.white.withAlphaComponent(0.16).cgColor
+        stagePresenterChip.isHidden = true
+        stagePresenterChip.accessibilityIdentifier = "call.stage.presenter"
+        stagePresenterChip.addAction(UIAction { [weak self] _ in
+            guard let self, let key = self.currentPrimaryKey else { return }
+            let target = self.streamPinTargets[key]
+            if self.pinnedStream == target {
+                self.setPin(nil)
+            } else {
+                self.setPin(target)
+            }
+        }, for: .touchUpInside)
+
+        localPresentingBanner.backgroundColor = UIColor(white: 0.12, alpha: 0.92)
+        localPresentingBanner.layer.cornerRadius = 18
+        localPresentingBanner.layer.borderWidth = 0.9
+        localPresentingBanner.layer.borderColor = UIColor.systemOrange.withAlphaComponent(0.55).cgColor
+        localPresentingBanner.isHidden = true
+        localPresentingBanner.accessibilityIdentifier = "call.presenting.banner"
+
+        localPresentingDot.backgroundColor = .systemOrange
+        localPresentingDot.layer.cornerRadius = 4
+        localPresentingDot.translatesAutoresizingMaskIntoConstraints = false
+        NSLayoutConstraint.activate([
+            localPresentingDot.widthAnchor.constraint(equalToConstant: 8),
+            localPresentingDot.heightAnchor.constraint(equalToConstant: 8)
+        ])
+
+        localPresentingLabel.font = .systemFont(ofSize: 12, weight: .semibold)
+        localPresentingLabel.textColor = .white
+        localPresentingLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+
+        var studioConfig = UIButton.Configuration.filled()
+        studioConfig.cornerStyle = .capsule
+        studioConfig.baseBackgroundColor = UIColor.white.withAlphaComponent(0.14)
+        studioConfig.baseForegroundColor = .white
+        studioConfig.contentInsets = NSDirectionalEdgeInsets(top: 4, leading: 10, bottom: 4, trailing: 10)
+        studioConfig.title = L("Studio")
+        studioConfig.titleTextAttributesTransformer = UIConfigurationTextAttributesTransformer { incoming in
+            var outgoing = incoming
+            outgoing.font = .systemFont(ofSize: 11, weight: .semibold)
+            return outgoing
+        }
+        localPresentingStudioButton.configuration = studioConfig
+        localPresentingStudioButton.accessibilityIdentifier = "call.presenting.studio"
+        localPresentingStudioButton.addAction(UIAction { [weak self] _ in
+            guard let self, let studio = self.studio else { return }
+            StudioPresentation.show(studio, from: self.localPresentingStudioButton, pane: .presenter)
+        }, for: .touchUpInside)
+
+        var stopConfig = UIButton.Configuration.filled()
+        stopConfig.cornerStyle = .capsule
+        stopConfig.baseBackgroundColor = .systemRed
+        stopConfig.baseForegroundColor = .white
+        stopConfig.contentInsets = NSDirectionalEdgeInsets(top: 4, leading: 10, bottom: 4, trailing: 10)
+        stopConfig.title = L("Stop")
+        stopConfig.titleTextAttributesTransformer = UIConfigurationTextAttributesTransformer { incoming in
+            var outgoing = incoming
+            outgoing.font = .systemFont(ofSize: 11, weight: .bold)
+            return outgoing
+        }
+        localPresentingStopButton.configuration = stopConfig
+        localPresentingStopButton.accessibilityIdentifier = "call.presenting.stop"
+        localPresentingStopButton.addAction(UIAction { [weak self] _ in
+            guard let self else { return }
+            if self.isSharingScreen { self.onShare?(false) }
+            if self.studio?.presenter.running == true { self.studio?.presenter.stop() }
+        }, for: .touchUpInside)
+
+        let stack = UIStackView(arrangedSubviews: [
+            localPresentingDot, localPresentingLabel, localPresentingStudioButton, localPresentingStopButton
+        ])
+        stack.axis = .horizontal
+        stack.alignment = .center
+        stack.spacing = 8
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        localPresentingBanner.addSubview(stack)
+        NSLayoutConstraint.activate([
+            stack.leadingAnchor.constraint(equalTo: localPresentingBanner.leadingAnchor, constant: 12),
+            stack.trailingAnchor.constraint(equalTo: localPresentingBanner.trailingAnchor, constant: -8),
+            stack.topAnchor.constraint(equalTo: localPresentingBanner.topAnchor, constant: 4),
+            stack.bottomAnchor.constraint(equalTo: localPresentingBanner.bottomAnchor, constant: -4)
+        ])
+    }
+
+    func setTranscriptionIndicator(_ state: IOSTranscriptionIndicatorState, menu: UIMenu? = nil) {
+        transcriptionIndicatorState = state
+        transcriptionMenu = menu
+        if workspace.transcriptionIndicator != state {
+            workspace.transcriptionIndicator = state
+        }
+        compactHeader.setTranscriptionIndicator(state, menu: menu)
+        view.setNeedsLayout()
     }
 
     private func openConversation(_ requestedMode: ConversationMode) {
@@ -2671,6 +2845,27 @@ final class RockCallViewController: UIViewController, UIScrollViewDelegate, UICo
         meeting = fixtureActions + meeting
         #endif
         var quickActions: [UIMenuElement] = []
+        if portraitOverflowButtons.contains(where: { $0 === compactHeader.transcript }) {
+            quickActions.append(UIAction(title: L("Live transcript"), image: UIImage(systemName: "captions.bubble")) { [weak self] _ in
+                self?.openConversation(.liveText)
+            })
+        }
+        if portraitOverflowButtons.contains(where: { $0 === compactHeader.conversation }) {
+            quickActions.append(UIAction(title: L("Chat"), image: UIImage(systemName: "text.bubble")) { [weak self] _ in
+                guard let self else { return }
+                self.openConversation(self.supportsChat ? .chat : .liveText)
+            })
+        }
+        if portraitOverflowButtons.contains(where: { $0 === compactHeader.participants }) {
+            quickActions.append(UIAction(title: L("Musicians"), image: UIImage(systemName: "person.2")) { [weak self] _ in
+                self?.participantsButton.sendActions(for: .touchUpInside)
+            })
+        }
+        if portraitOverflowButtons.contains(where: { $0 === compactHeader.switcher }), activeMeetingsForSwitcher.count > 1 {
+            quickActions.append(UIAction(title: L("Active meetings"), image: UIImage(systemName: "rectangle.stack")) { [weak self] _ in
+                self?.presentSwitcher()
+            })
+        }
         if onOpenAssistant != nil {
             quickActions.append(UIAction(title: assistantTitle, image: UIImage(systemName: assistantAppearance.symbol)) { [weak self] _ in
                 self?.onOpenAssistant?()
@@ -2735,6 +2930,8 @@ final class RockCallViewController: UIViewController, UIScrollViewDelegate, UICo
         let icon = UIImage(systemName: enabled ? "speaker.wave.2.fill" : "speaker.slash.fill")
         audioControl.configuration?.image = icon
         audioControl.largeContentImage = icon
+        audioControl.circleStyle = enabled ? .neutral : .mutedAlert
+        audioControl.configuration?.baseForegroundColor = enabled ? .label : .systemRed
         audioControl.accessibilityValue = label
     }
 
@@ -2750,13 +2947,14 @@ final class RockCallViewController: UIViewController, UIScrollViewDelegate, UICo
         share.isEnabled = sharingAvailable || enabled
         share.isHidden = usesBroadcastPicker && !enabled
         sharePicker.isHidden = !usesBroadcastPicker || enabled
-        shareTitle.isHidden = sharePicker.isHidden
-        broadcastAppearance.isHidden = sharePicker.isHidden
         shareTitle.isHidden = true
+        broadcastAppearance.isHidden = true
         share.configuration?.image = UIImage(systemName: enabled ? "rectangle.slash" : "rectangle.on.rectangle")
         updateControlTitles()
         share.configuration?.baseForegroundColor = enabled ? accent : .label
         share.accessibilityLabel = enabled ? L("Stop sharing screen") : L("Share screen")
+        view.setNeedsLayout()
+        configureMoreMenu()
     }
 
     func setMicrophone(_ enabled: Bool) {
@@ -2767,7 +2965,8 @@ final class RockCallViewController: UIViewController, UIScrollViewDelegate, UICo
         view.setNeedsLayout()
         microphone.configuration?.image = UIImage(systemName: enabled ? "mic.fill" : "mic.slash.fill")
         updateControlTitles()
-        microphone.configuration?.baseForegroundColor = enabled ? accent : .label
+        microphone.circleStyle = enabled ? .activeAccent : .mutedAlert
+        microphone.configuration?.baseForegroundColor = enabled ? accent : .systemRed
         microphone.accessibilityLabel = enabled ? L("Mute microphone") : L("Unmute microphone")
         microphone.largeContentTitle = microphone.accessibilityLabel
         updateStatus()
@@ -2787,7 +2986,8 @@ final class RockCallViewController: UIViewController, UIScrollViewDelegate, UICo
         configureMoreMenu()
         camera.configuration?.image = UIImage(systemName: enabled ? "video.fill" : "video.slash.fill")
         updateControlTitles()
-        camera.configuration?.baseForegroundColor = enabled ? accent : .label
+        camera.circleStyle = enabled ? .activeLight : .neutral
+        camera.configuration?.baseForegroundColor = enabled ? .black : .label
         camera.accessibilityLabel = enabled ? L("Stop video") : L("Start video")
         camera.largeContentTitle = camera.accessibilityLabel
         updateStatus()

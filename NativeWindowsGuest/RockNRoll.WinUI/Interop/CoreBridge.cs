@@ -347,14 +347,18 @@ public sealed class CoreBridge : IDisposable
             : (detected.Engine.ToString(), detected.InvitationUrl, detected.RoomId, detected.DisplayNameMaxScalars);
     }
 
-    public string JoinJitsiLive(string rawUrl, string displayName)
+    public string JoinJitsiLive(string rawUrl, string displayName, string? roomId = null)
     {
         string sessionId = Engine.JoinJitsiLive(rawUrl, displayName);
-        var detected = RocknrollCoreMethods.ParseJoinDestination(rawUrl, null);
+        string resolvedRoomId = !string.IsNullOrWhiteSpace(roomId)
+            ? roomId
+            : Uri.TryCreate(rawUrl, UriKind.Absolute, out var uri)
+                ? (uri.AbsolutePath.Trim('/').Split('/', StringSplitOptions.RemoveEmptyEntries).LastOrDefault() ?? "jitsi-room")
+                : "jitsi-room";
         _library?.CreateOrUpdateSession(
             sessionId,
-            detected.RoomId,
-            detected.InvitationUrl,
+            resolvedRoomId,
+            rawUrl,
             TimeZoneInfo.Local.Id,
             "active"
         );

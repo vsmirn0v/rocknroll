@@ -6,10 +6,10 @@ import XCTest
 @MainActor
 final class MeetingAccessTests: XCTestCase {
     func testPrimaryControlsKeepThumbOrderAndAccessibleTraversal() {
-        let share = UIButton(), camera = UIButton(), audio = UIButton(), mic = UIButton(), reactions = UIButton(), leave = UIButton()
-        let expected = [share, camera, audio, mic, reactions, leave]
-        let toolbar = CallToolbar(share: share, camera: camera, audio: audio, microphone: mic, reactions: reactions, leave: leave)
-        for (size, rail, large) in [(CGSize(width: 304, height: 68), false, false),
+        let camera = UIButton(), audio = UIButton(), mic = UIButton(), reactions = UIButton(), leave = UIButton()
+        let expected = [camera, audio, mic, reactions, leave]
+        let toolbar = CallToolbar(camera: camera, audio: audio, microphone: mic, reactions: reactions, leave: leave)
+        for (size, rail, large) in [(CGSize(width: 304, height: 62), false, false),
                                    (CGSize(width: 56, height: 284), true, false),
                                    (CGSize(width: 304, height: 220), false, true)] {
             toolbar.frame = CGRect(origin: .zero, size: size)
@@ -26,6 +26,9 @@ final class MeetingAccessTests: XCTestCase {
             }
             if !large {
                 XCTAssertEqual(expected.sorted { rail ? $0.frame.minY < $1.frame.minY : $0.frame.minX < $1.frame.minX }, expected)
+                if !rail {
+                    XCTAssertEqual(mic.frame.midX, toolbar.bounds.midX, accuracy: 1.5)
+                }
             }
         }
     }
@@ -56,7 +59,7 @@ final class MeetingAccessTests: XCTestCase {
                 let controls = MeetingAccessControls()
                 child.view.addSubview(controls)
                 let large = category.isAccessibilityCategory
-                let buttons = (0..<6).map { _ in AlignedCallButton() }
+                let buttons = (0..<5).map { _ in AlignedCallButton() }
                 let toolbar = CallToolbar(items: buttons)
                 toolbar.arrange(rail: false, largeText: large)
                 let base = CallPresentationGeometry(bounds: bounds, insets: .zero, headerHeight: 80,
@@ -92,13 +95,14 @@ final class MeetingAccessTests: XCTestCase {
         }
     }
 
-    func testPortraitScreenShareUsesOneGlassDockAndKeepsEachActionHittable() throws {
+    func testPortraitScreenShareUsesDetachedSharePillAndKeepsEachActionHittable() throws {
         let host = UIView()
-        let items = (0..<6).map { _ in UIButton(type: .system) }
+        let items = (0..<5).map { _ in UIButton(type: .system) }
         let toolbar = CallToolbar(items: items)
         let access = MeetingAccessControls()
         host.addSubview(toolbar)
         host.addSubview(access)
+        access.hostsViewAndMoreInHeader = true
         let text = UIButton(type: .system)
         text.configuration = .plain()
         access.textButton = text
@@ -115,43 +119,54 @@ final class MeetingAccessTests: XCTestCase {
         }
         for width: CGFloat in [320, 375, 440] {
             host.frame = CGRect(x: 0, y: 0, width: width, height: 844)
-            let base = CallPresentationGeometry(bounds: host.bounds, insets: .zero, headerHeight: 98,
+            let base = CallPresentationGeometry(bounds: host.bounds, insets: .zero, headerHeight: 90,
                 toolbarHeight: toolbar.preferredHeight, hidden: false, floating: true)
             let accessSize = access.fittingSize(availableWidth: width)
+            XCTAssertGreaterThan(accessSize.width, 0)
             let layout = MeetingAccessGeometry(base: base, bounds: host.bounds, insets: .zero,
                 accessSize: accessSize, largeText: false, focusedShare: true)
-            XCTAssertTrue(layout.combinedShareDock)
-            XCTAssertEqual(layout.toolbar.minY, layout.access.minY)
-            XCTAssertEqual(layout.toolbar.maxY, base.toolbar.maxY)
+            XCTAssertTrue(layout.detachedSharePill)
+            XCTAssertLessThan(layout.access.maxY, layout.toolbar.minY)
             toolbar.frame = layout.toolbar
             toolbar.placeAccessControls(access, geometry: layout, in: host)
             host.layoutIfNeeded()
-            let surface = try XCTUnwrap(glass(around: items[0]))
-            for button in [text, access.scaleButton, access.pinButton, access.viewButton, access.moreButton] + items {
-                XCTAssertTrue(glass(around: button) === surface)
+            let toolbarSurface = try XCTUnwrap(glass(around: items[0]))
+            let accessSurface = try XCTUnwrap(glass(around: text))
+            XCTAssertFalse(toolbarSurface === accessSurface)
+            for button in [text, access.scaleButton, access.pinButton] {
+                XCTAssertTrue(glass(around: button) === accessSurface)
                 let rect = button.convert(button.bounds, to: host)
-                XCTAssertTrue(layout.toolbar.contains(rect))
+                XCTAssertTrue(layout.access.contains(rect))
                 XCTAssertGreaterThanOrEqual(rect.width, 44)
                 XCTAssertGreaterThanOrEqual(rect.height, 44)
                 let hit = host.hitTest(CGPoint(x: rect.midX, y: rect.midY), with: nil)
                 XCTAssertTrue(hit === button || hit?.isDescendant(of: button) == true)
             }
+            XCTAssertNil(access.scaleButton.configuration?.title)
+            XCTAssertNil(text.configuration?.title)
         }
         access.configureScale(zoomed: true, available: true)
         access.layoutIfNeeded()
-        XCTAssertEqual(access.scaleButton.configuration?.title, L("Fit"))
+        XCTAssertNil(access.scaleButton.configuration?.title)
         XCTAssertEqual(access.pinButton.accessibilityLabel, pin.accessibilityLabel)
 
+        // With View and More hosted in header and no share tools, access fittingSize collapses to zero.
+        access.textButton = nil
+        access.scaleButton.isHidden = true
+        access.setSharePin(from: nil)
+        XCTAssertEqual(access.fittingSize(availableWidth: 320), .zero)
+
+        access.hostsViewAndMoreInHeader = false
+        access.reclaimViewAndMoreButtons()
         host.frame = CGRect(x: 0, y: 0, width: 844, height: 390)
         let base = CallPresentationGeometry(bounds: host.bounds, insets: .zero, headerHeight: 44,
             toolbarHeight: toolbar.preferredHeight, hidden: false, floating: true)
         let landscape = MeetingAccessGeometry(base: base, bounds: host.bounds, insets: .zero,
             accessSize: access.fittingSize(availableWidth: 280), largeText: false, focusedShare: true)
-        XCTAssertFalse(landscape.combinedShareDock)
+        XCTAssertFalse(landscape.detachedSharePill)
         toolbar.arrange(rail: base.rail, largeText: false)
         toolbar.frame = landscape.toolbar
         toolbar.placeAccessControls(access, geometry: landscape, in: host)
-        access.setSharePin(from: nil)
         host.layoutIfNeeded()
         XCTAssertTrue(access.superview === host)
         XCTAssertTrue(access.pinButton.isHidden)
