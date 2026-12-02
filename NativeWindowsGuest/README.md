@@ -25,3 +25,7 @@ uniffi-bindgen-cs --out-dir NativeWindowsGuest\RockNRoll.WinUI\Interop\Generated
 # 3. Build Solution (x64 or ARM64)
 msbuild NativeWindowsGuest\NativeWindowsGuest.sln /p:Configuration=Release /p:Platform=x64
 ```
+
+## VM Packaging, Smoke Tests & Release Guide
+
+See [`NativeWindowsGuest/distribution/README.md`](distribution/README.md) and [`ship_vm.py`](distribution/ship_vm.py) for the one-command Win11 ARM64 VM build/test/smoke/package pipeline (`win-arm64` + `win-x64`).

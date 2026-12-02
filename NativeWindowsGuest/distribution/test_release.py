@@ -4,6 +4,7 @@ import unittest
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import release  # noqa: E402
+import ship_vm  # noqa: E402
 
 
 class WindowsDistributionTests(unittest.TestCase):
@@ -40,6 +41,29 @@ class WindowsDistributionTests(unittest.TestCase):
             "https://rock.glowsoft.ru/win/releases/RockNRoll-0.3.0-100-win-x64-Setup.exe",
         )
         self.assertEqual(inv["targets"]["win-arm64"]["sha256"], "b" * 64)
+
+    def test_ship_vm_archive_excludes_and_commands(self) -> None:
+        tar_cmd = ship_vm.build_tar_command(pathlib.Path("/tmp/win-src.tar.gz"))
+        self.assertIn("--exclude=._*", tar_cmd)
+        self.assertIn("--exclude=CoreRust/target", tar_cmd)
+        self.assertIn("CoreRust", tar_cmd)
+        self.assertIn("NativeWindowsGuest", tar_cmd)
+
+        extract_cmd = ship_vm.build_powershell_extract_command()
+        self.assertIn("tar.exe -xzf", extract_cmd)
+        self.assertIn("calendar.rs", extract_cmd)
+
+        vm_cmd = ship_vm.build_vm_build_command(
+            version="0.3.0",
+            channel="stable",
+            arch="all",
+            skip_tests=False,
+            include_live_tests=True,
+            cert_sha1="DEADBEEF",
+        )
+        self.assertIn("-Version 0.3.0", vm_cmd)
+        self.assertIn("-IncludeLiveTests", vm_cmd)
+        self.assertIn("-CertSha1 DEADBEEF", vm_cmd)
 
 
 if __name__ == "__main__":

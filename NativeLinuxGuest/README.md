@@ -24,3 +24,4 @@ python3 NativeLinuxGuest/scripts/elf_static_audit.py \
 - Static-runtime `.AppImage` (`uruntime` — no `libfuse2` required on Ubuntu 24.04+) + Velopack delta updates
 - Universal zero-dependency `.deb` (`Depends: libc6 (>= 2.31)`) & `.rpm` (`Requires: glibc >= 2.31`) with `70-rocknroll-hid.rules`
 - One-line user-space installer: `curl -fsSL https://rock.glowsoft.ru/linux/install.sh | bash`
+- Full VM build, test, signing, and publish guide: [`NativeLinuxGuest/distribution/README.md`](distribution/README.md) & [`ship_vm.py`](distribution/ship_vm.py)

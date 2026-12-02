@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import pathlib
 import struct
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -11,6 +12,7 @@ sys.path.insert(0, str(DIST_DIR))
 
 import publish  # noqa: E402
 import release  # noqa: E402
+import ship_vm  # noqa: E402
 
 
 class LinuxDistributionTests(unittest.TestCase):
@@ -62,6 +64,38 @@ class LinuxDistributionTests(unittest.TestCase):
         struct.pack_into("<IIIIHHHHHH", sqfs_header, 4, 19, 1700000000, 131072, 1, 1, 17, 0, 1, 4, 0)
         blob = bytes(fake_runtime) + bytes(sqfs_header)
         self.assertEqual(release.find_squashfs_offset(blob), len(fake_runtime))
+
+    def test_ship_vm_builds_bullseye_commands_without_hardcoded_secrets(self) -> None:
+        self.assertEqual(
+            ship_vm.bundle_dir_for_channel(pathlib.Path("/Volumes/HQ/VMs/artifacts"), "beta"),
+            pathlib.Path("/Volumes/HQ/VMs/artifacts/rocknroll-linux-beta"),
+        )
+        arm = ship_vm.build_arm64_script(skip_tests=False, include_live_tests=True)
+        self.assertIn("--test-threads=1", arm)
+        self.assertIn("live_discover_and_connect_jitsi_endpoints", arm)
+        self.assertIn("elf_static_audit.py", arm)
+
+        x64 = ship_vm.build_x64_script()
+        self.assertIn("LK_CUSTOM_WEBRTC=/webrtc-sdk/x64", x64)
+        self.assertIn("PKG_CONFIG_ALLOW_CROSS=1", x64)
+        self.assertIn("cxx-x64-wrapper.sh", x64)
+        self.assertIn("rust-lld-x64.sh", x64)
+
+        pkg = ship_vm.build_package_and_smoke_script(
+            version="0.3.1-beta.2",
+            channel="beta",
+            vm_bundle_dir="/work/artifacts/rocknroll-linux-beta",
+            skip_smoke=False,
+            smoke_url="https://salutejazz.ru/auxdzr",
+        )
+        self.assertIn("--keys-dir /work/keys/linux-release", pkg)
+        self.assertIn("ubuntu:24.04", pkg)
+        self.assertIn("libfuse2", pkg)
+
+        for name, script in [("arm64", arm), ("x64", x64), ("pkg", pkg)]:
+            subprocess.run(["bash", "-n"], input=script, text=True, check=True)
+        # Validate Python one-liner syntax directly too
+        compile(ship_vm._MCP_PROBE_PY, "<mcp-probe>", "exec")
 
 
 if __name__ == "__main__":
