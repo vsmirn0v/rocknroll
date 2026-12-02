@@ -2,6 +2,16 @@
   "schemaVersion": 1,
   "mac": [
     {
+      "build": 181,
+      "version": "0.3.0",
+      "channel": "beta",
+      "date": "2026-12-02",
+      "commit": "81f6d9a8",
+      "items": [
+        "Recover screen sharing reliably after network dropouts by caching latest decoded frames for newly attached views and retrying stalled zero-frame video subscriptions."
+      ]
+    },
+    {
       "build": 180,
       "version": "0.3.0",
       "channel": "beta",
