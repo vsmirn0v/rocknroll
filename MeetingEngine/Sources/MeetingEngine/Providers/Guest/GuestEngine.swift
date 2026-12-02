@@ -1075,6 +1075,7 @@ public final class NativeGuestEngine {
             var priorDemand: TransportDemand?
             var stalledStreams: Set<String> = []
             var reception = GuestAudioReceptionDiagnostics()
+            var videoStallMonitor = GuestVideoStallRecoveryMonitor()
             while !Task.isCancelled {
                 let fastVerify = self.map { engine in
                     peer.map { p in
@@ -1089,8 +1090,9 @@ public final class NativeGuestEngine {
                 let sampleAudio = peer.target == .subscriber && rtcJoined && systemAudio != nil && reception.due(at: now)
                 let checkRelay = (scheduleTCPRelay != nil || icePolicy == .tcpRelay || tcpRelayTargets.contains(peer.target)) &&
                     (peer.icePolicy == .tcpRelay || peer.advertisesTCPRelay)
+                let checkVideoStall = peer.target == .subscriber && rtcJoined && !expectedVideoSubscriptions.isEmpty
                 let demandBeforeStats = connected && checkRelay ? transportDemand(peer) : nil
-                let rows = connected && (sampleAudio || checkRelay) ? await peer.stats() : nil
+                let rows = connected && (sampleAudio || checkRelay || checkVideoStall) ? await peer.stats() : nil
                 guard !Task.isCancelled, owns(peer), failure == nil else { return }
                 let demand = transportDemand(peer)
                 if sampleAudio, let systemAudio {
@@ -1100,62 +1102,132 @@ public final class NativeGuestEngine {
                 guard connected, peer.iceConnected, peer.transportConnected else {
                     previous = nil; priorDemand = nil; stalledStreams.removeAll()
                     tcpRelayEvidence[peer.target] = nil
+                    videoStallMonitor.reset()
                     continue
                 }
-                guard checkRelay else { continue }
-                guard let rows, demand == demandBeforeStats,
-                      let sample = GuestICETransportSample(rows, target: peer.target, demandedTracks: demand.tracks) else {
-                    previous = nil; priorDemand = nil; stalledStreams.removeAll()
-                    tcpRelayEvidence[peer.target] = nil
-                    continue
-                }
-                peer.observeSelectedRoute(sample.route)
-                let stablePath = previous.map { sample.samePath(as: $0) } == true
-                let stableDemand = stablePath && priorDemand == demand
-                let delta = stableDemand ? previous.map { sample.mediaDelta(since: $0) } : nil
-                previous = sample; priorDemand = demand
-                if sample.isTCPRelay {
-                    let previousEvidence = stableDemand ? tcpRelayEvidence[peer.target]?.1 : nil
-                    // Audio DTX can leave the route healthy with zero RTP.
-                    // Keep transport recovery and media proof distinct.
-                    let audio = previousEvidence?.audioProgress == true || delta?.progressing.contains(.audio) == true
-                    let video = previousEvidence?.videoProgress == true ||
-                        (demand.kinds.contains(.video) && !demand.unboundVideo &&
-                         demand.videoTracks.isSubset(of: sample.reportedTracks) &&
-                         delta?.confirmsMedia([.video], videoTracks: demand.videoTracks) == true)
-                    let evidence = GuestICETransportSample.RecoveryEvidence(route: sample.route, audioProgress: audio, videoProgress: video)
-                    tcpRelayEvidence[peer.target] = (demand, evidence)
-                    if evidence.mediaVerified, evidence != previousEvidence {
-                        probeLog("ice-relay-media-verified", ["target": peer.target.rawValue, "route": sample.route.rawValue,
-                            "audioProgress": evidence.audioProgress, "videoProgress": evidence.videoProgress])
-                        if evidence.allowsRecovery(requiresVideo: demand.kinds.contains(.video)) {
-                            confirmTCPRelay?(peer.target)
-                        }
-                    }
-                    if peer.icePolicy == .tcpRelay, let stalls = delta?.stalledStreams, !stalls.isEmpty {
-                        let repeated = !stalledStreams.isDisjoint(with: stalls)
-                        stalledStreams = stalls
-                        if repeated, discardTCPRelay?(peer.target) == true {
-                            probeLog("ice-tcp-relay-withdrawn", ["target": peer.target.rawValue, "reason": "media-stall"])
-                            recordFailure(GuestPeerError.iceFailed)
-                            return
+                if checkRelay {
+                    if let rows, demand == demandBeforeStats,
+                       let sample = GuestICETransportSample(rows, target: peer.target, demandedTracks: demand.tracks) {
+                        peer.observeSelectedRoute(sample.route)
+                        let stablePath = previous.map { sample.samePath(as: $0) } == true
+                        let stableDemand = stablePath && priorDemand == demand
+                        let delta = stableDemand ? previous.map { sample.mediaDelta(since: $0) } : nil
+                        previous = sample; priorDemand = demand
+                        if sample.isTCPRelay {
+                            let previousEvidence = stableDemand ? tcpRelayEvidence[peer.target]?.1 : nil
+                            // Audio DTX can leave the route healthy with zero RTP.
+                            // Keep transport recovery and media proof distinct.
+                            let audio = previousEvidence?.audioProgress == true || delta?.progressing.contains(.audio) == true
+                            let video = previousEvidence?.videoProgress == true ||
+                                (demand.kinds.contains(.video) && !demand.unboundVideo &&
+                                 demand.videoTracks.isSubset(of: sample.reportedTracks) &&
+                                 delta?.confirmsMedia([.video], videoTracks: demand.videoTracks) == true)
+                            let evidence = GuestICETransportSample.RecoveryEvidence(route: sample.route, audioProgress: audio, videoProgress: video)
+                            tcpRelayEvidence[peer.target] = (demand, evidence)
+                            if evidence.mediaVerified, evidence != previousEvidence {
+                                probeLog("ice-relay-media-verified", ["target": peer.target.rawValue, "route": sample.route.rawValue,
+                                    "audioProgress": evidence.audioProgress, "videoProgress": evidence.videoProgress])
+                                if evidence.allowsRecovery(requiresVideo: demand.kinds.contains(.video)) {
+                                    confirmTCPRelay?(peer.target)
+                                }
+                            }
+                            if peer.icePolicy == .tcpRelay, let stalls = delta?.stalledStreams, !stalls.isEmpty {
+                                let repeated = !stalledStreams.isDisjoint(with: stalls)
+                                stalledStreams = stalls
+                                if repeated, discardTCPRelay?(peer.target) == true {
+                                    probeLog("ice-tcp-relay-withdrawn", ["target": peer.target.rawValue, "reason": "media-stall"])
+                                    recordFailure(GuestPeerError.iceFailed)
+                                    return
+                                }
+                            } else {
+                                stalledStreams.removeAll()
+                            }
+                        } else {
+                            tcpRelayEvidence[peer.target] = nil
+                            if peer.icePolicy == .automatic, peer.advertisesTCPRelay, sample.route == .udp,
+                               let stalls = delta?.stalledStreams {
+                                let repeated = !stalledStreams.isDisjoint(with: stalls)
+                                stalledStreams = stalls
+                                if repeated, scheduleTCPRelay?(peer.target) == true {
+                                    recordFailure(GuestPeerError.iceFailed)
+                                    return
+                                }
+                            } else { stalledStreams.removeAll() }
                         }
                     } else {
-                        stalledStreams.removeAll()
+                        previous = nil; priorDemand = nil; stalledStreams.removeAll()
+                        tcpRelayEvidence[peer.target] = nil
                     }
-                } else {
-                    tcpRelayEvidence[peer.target] = nil
-                    if peer.icePolicy == .automatic, peer.advertisesTCPRelay, sample.route == .udp,
-                       let stalls = delta?.stalledStreams {
-                        let repeated = !stalledStreams.isDisjoint(with: stalls)
-                        stalledStreams = stalls
-                        if repeated, scheduleTCPRelay?(peer.target) == true {
-                            recordFailure(GuestPeerError.iceFailed)
-                            return
-                        }
-                    } else { stalledStreams.removeAll() }
+                }
+                if checkVideoStall, let rows {
+                    let sampleTime = ProcessInfo.processInfo.systemUptime
+                    let boundVideos: [GuestVideoStallRecoveryMonitor.BoundTrack] = peer.receivedVideo.compactMap { item in
+                        let references = Set(item.streamIDs.compactMap(GuestRemotePublication.init(streamID:)))
+                        guard references.count == 1, let reference = references.first,
+                              self.expectedVideoSubscriptions.contains(reference.track),
+                              let track = self.remoteTracks[reference.track],
+                              track.participant == reference.participant else { return nil }
+                        return .init(trackID: item.track.trackId, publicationSID: reference.track, source: track.source)
+                    }
+                    for recovery in videoStallMonitor.observe(at: sampleTime, boundTracks: boundVideos, rows: rows) {
+                        probeLog("guest-video-stall-recovery", [
+                            "client": probeClient,
+                            "source": recovery.source ?? "unknown",
+                            "attempt": recovery.attempt,
+                            "packetsReceived": recovery.packetsReceived,
+                            "framesDecoded": recovery.framesDecoded,
+                            "route": peer.selectedRoute?.rawValue ?? "unknown"
+                        ])
+                        await recoverStalledRemoteVideoTrack(publicationSID: recovery.publicationSID, attempt: recovery.attempt)
+                        guard !Task.isCancelled, owns(peer), failure == nil else { return }
+                    }
+                } else if peer.target == .subscriber {
+                    videoStallMonitor.reset()
                 }
             }
+        }
+    }
+
+    private func recoverStalledRemoteVideoTrack(publicationSID: String, attempt: Int) async {
+        guard !closing, rtcJoined, failure == nil,
+              expectedVideoSubscriptions.contains(publicationSID),
+              subscriptions.contains(publicationSID),
+              let track = remoteTracks[publicationSID],
+              track.type == "VIDEO", !track.muted else { return }
+        var width = 1280, height = 720
+#if DEBUG
+        if track.source == "SCREEN_SHARE", let profile = diagnosticScreenShareProfileForTesting {
+            width = Int(profile.width); height = Int(profile.height)
+        }
+#endif
+        if attempt == 1 {
+            try? await media(["method": "rtc:track:settings:update", "trackSetting": [
+                "trackSids": [publicationSID], "disabled": true]])
+            guard !closing, rtcJoined, failure == nil,
+                  expectedVideoSubscriptions.contains(publicationSID),
+                  subscriptions.contains(publicationSID) else { return }
+            try? await media(["method": "rtc:track:settings:update", "trackSetting": [
+                "trackSids": [publicationSID], "disabled": false, "width": width, "height": height, "quality": "HIGH"]])
+        } else {
+            if (try? await media(["method": "rtc:track:subscription:change",
+                                  "subscription": ["trackSids": [publicationSID], "subscribe": false]])) != nil {
+                subscriptions.remove(publicationSID)
+            }
+            guard !closing, rtcJoined, failure == nil,
+                  expectedVideoSubscriptions.contains(publicationSID),
+                  let current = remoteTracks[publicationSID],
+                  current.type == "VIDEO", !current.muted else { return }
+            if !subscriptions.contains(publicationSID) {
+                if (try? await media(["method": "rtc:track:subscription:change",
+                                      "subscription": ["trackSids": [publicationSID], "subscribe": true]])) != nil {
+                    subscriptions.insert(publicationSID)
+                }
+            }
+            guard !closing, rtcJoined, failure == nil,
+                  expectedVideoSubscriptions.contains(publicationSID),
+                  subscriptions.contains(publicationSID) else { return }
+            try? await media(["method": "rtc:track:settings:update", "trackSetting": [
+                "trackSids": [publicationSID], "disabled": false, "width": width, "height": height, "quality": "HIGH"]])
         }
     }
 

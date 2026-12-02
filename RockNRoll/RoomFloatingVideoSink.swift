@@ -38,6 +38,7 @@ final class RoomFloatingVideoSink: NSObject, VideoRenderer, LKRTCVideoRenderer, 
         let time: TimeInterval
         let pixels: () -> CVPixelBuffer?
     }
+    private let primeWhenUnwanted: Bool
     private var wanted = false
     private var primed = false
     private var retired = false
@@ -66,7 +67,7 @@ final class RoomFloatingVideoSink: NSObject, VideoRenderer, LKRTCVideoRenderer, 
     }
     private func accept() -> Bool {
         lock.lock()
-        let accepted = !retired && (!primed || wanted)
+        let accepted = !retired && (wanted || (primeWhenUnwanted && !primed))
         if accepted { primed = true }
         let enabled = !retired && wanted
         // Demand changes can now arrive while worker delivery primes a frame.
@@ -78,19 +79,21 @@ final class RoomFloatingVideoSink: NSObject, VideoRenderer, LKRTCVideoRenderer, 
     }
     private let deliver: (@MainActor (CMSampleBuffer, Int) -> Void)?
     private let backgroundDeliver: ((CMSampleBuffer, Int) -> Void)?
-    @MainActor init(deliver: @escaping @MainActor (CMSampleBuffer, Int) -> Void) {
+    @MainActor init(primeWhenUnwanted: Bool = true, deliver: @escaping @MainActor (CMSampleBuffer, Int) -> Void) {
+        self.primeWhenUnwanted = primeWhenUnwanted
         self.deliver = deliver; backgroundDeliver = nil
         super.init()
-        frames.setEnabled(true)
+        frames.setEnabled(primeWhenUnwanted)
     }
-    @MainActor init(backgroundDeliver: @escaping (CMSampleBuffer, Int) -> Void) {
+    @MainActor init(primeWhenUnwanted: Bool = true, backgroundDeliver: @escaping (CMSampleBuffer, Int) -> Void) {
+        self.primeWhenUnwanted = primeWhenUnwanted
         deliver = nil; self.backgroundDeliver = backgroundDeliver
-        super.init(); frames.setEnabled(true)
+        super.init(); frames.setEnabled(primeWhenUnwanted)
     }
     func setWanted(_ value: Bool, fps: Int) {
         frames.setFrameRate(fps)
         lock.lock(); wanted = value
-        let enabled = !retired && (value || !primed)
+        let enabled = !retired && (value || (primeWhenUnwanted && !primed))
         frames.setEnabled(enabled)
         lock.unlock()
     }

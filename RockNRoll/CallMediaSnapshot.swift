@@ -19,6 +19,11 @@ enum CallVideoSource {
     func remove(_ sink: RoomFloatingVideoSink) {
         switch self { case .room(let track): track.remove(videoRenderer: sink); case .native(let track): NativeVideoTrackSinkQueue.remove(sink, from: track); case .composite(let source): source.remove(sink); case .cameraPreview: break }
     }
+    func replayLatestFrame(to sink: RoomFloatingVideoSink) {
+        if case .native(let track) = self, let frame = NativeVideoTrackSinkQueue.latestFrame(for: track) {
+            sink.renderFrame(frame)
+        }
+    }
 }
 
 struct CallVideoStream {

@@ -46,7 +46,7 @@ enum AppDiagnostics {
         setProbeLogSink(events: [
             "guest-voice-reply-failed", "guest-audio-reception", "audio-device-route", "audio-engine-lifecycle",
             "ice-state", "peer-transport-state", "ice-selected-route", "ice-incoming-demand",
-            "ice-timeout", "ice-failed-checklist", "ice-tcp-relay-fallback", "ice-relay-media-verified",
+            "ice-timeout", "ice-failed-checklist", "ice-tcp-relay-fallback", "ice-relay-media-verified", "guest-video-stall-recovery",
             "screen-codec-registration", "screen-share-start", "screen-share-stage", "screen-share-failed",
             "session-control-failure", "session-recovery", "guest-transport-failure", "site-auth-web", "room-create",
             "transport-open", "guest-connected", "engine-failure", "engine-stopped", "leave-ack", "leave-unacknowledged"

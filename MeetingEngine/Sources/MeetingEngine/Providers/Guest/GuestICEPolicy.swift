@@ -329,3 +329,74 @@ struct GuestICETransportSample {
         return number
     }
 }
+
+struct GuestVideoStallRecoveryMonitor {
+    struct BoundTrack {
+        let trackID: String
+        let publicationSID: String
+        let source: String?
+    }
+
+    struct RecoveryAction: Equatable {
+        let trackID: String
+        let publicationSID: String
+        let source: String?
+        let attempt: Int
+        let packetsReceived: Int
+        let framesDecoded: Int
+    }
+
+    private struct State {
+        let firstSeen: TimeInterval
+        var attempts: Int
+        var lastAttemptAt: TimeInterval?
+    }
+
+    let stallThreshold: TimeInterval
+    let maxAttempts: Int
+    private var states: [String: State] = [:]
+
+    init(stallThreshold: TimeInterval = 4.0, maxAttempts: Int = 2) {
+        self.stallThreshold = stallThreshold
+        self.maxAttempts = maxAttempts
+    }
+
+    mutating func reset() {
+        states.removeAll()
+    }
+
+    mutating func observe(at now: TimeInterval, boundTracks: [BoundTrack], rows: [[String: Any]]) -> [RecoveryAction] {
+        let boundPublications = Set(boundTracks.map(\.publicationSID))
+        states = states.filter { boundPublications.contains($0.key) }
+        var actions: [RecoveryAction] = []
+        for bound in boundTracks {
+            let row = rows.first {
+                ($0["type"] as? String) == "inbound-rtp" &&
+                ($0["kind"] as? String) == "video" &&
+                ($0["trackIdentifier"] as? String) == bound.trackID
+            }
+            let framesDecoded = (row?["framesDecoded"] as? NSNumber)?.intValue ?? 0
+            let packetsReceived = (row?["packetsReceived"] as? NSNumber)?.intValue ?? 0
+            if framesDecoded > 0 {
+                states.removeValue(forKey: bound.publicationSID)
+                continue
+            }
+            var entry = states[bound.publicationSID] ?? State(firstSeen: now, attempts: 0, lastAttemptAt: nil)
+            let anchor = entry.lastAttemptAt ?? entry.firstSeen
+            if entry.attempts < maxAttempts && now - anchor >= stallThreshold {
+                entry.attempts += 1
+                entry.lastAttemptAt = now
+                actions.append(RecoveryAction(
+                    trackID: bound.trackID,
+                    publicationSID: bound.publicationSID,
+                    source: bound.source,
+                    attempt: entry.attempts,
+                    packetsReceived: packetsReceived,
+                    framesDecoded: framesDecoded
+                ))
+            }
+            states[bound.publicationSID] = entry
+        }
+        return actions
+    }
+}

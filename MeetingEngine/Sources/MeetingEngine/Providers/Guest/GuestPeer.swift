@@ -1063,7 +1063,7 @@ public final class GuestPeer: NSObject, LKRTCPeerConnectionDelegate {
                         onIncomingVideoChange?(receivedVideo)
                     }
                 } else {
-                    let sink = GuestTrackRenderer(counter: renderer)
+                    let sink = GuestTrackRenderer(counter: renderer, track: track)
                     incomingVideo.append((GuestRemoteVideo(id: UUID().uuidString, track: track,
                         streamIDs: streamIDs), sink))
                     native.post("add-video-sink") { track.add(sink) }
@@ -1258,19 +1258,29 @@ public final class GuestPeer: NSObject, LKRTCPeerConnectionDelegate {
 final class GuestTrackRenderer: NSObject, LKRTCVideoRenderer, @unchecked Sendable {
     private let lock = NSLock()
     private let counter: GuestFrameCounter
+    private weak var track: LKRTCVideoTrack?
     private let sourceID = UUID()
     private var active = true
-    init(counter: GuestFrameCounter) { self.counter = counter; super.init() }
+    init(counter: GuestFrameCounter, track: LKRTCVideoTrack? = nil) {
+        self.counter = counter
+        self.track = track
+        super.init()
+    }
     func setSize(_ size: CGSize) {}
     func renderFrame(_ frame: LKRTCVideoFrame?) {
         lock.lock(); defer { lock.unlock() }
         guard active else { return }
+        if let frame, let track {
+            NativeVideoTrackSinkQueue.cacheLatestFrame(frame, for: track)
+        }
         counter.renderFrame(frame, sourceID: sourceID)
     }
     func stop() {
         lock.lock(); defer { lock.unlock() }
         guard active else { return }
-        active = false; counter.endSource(sourceID)
+        active = false
+        if let track { NativeVideoTrackSinkQueue.clearLatestFrame(for: track) }
+        counter.endSource(sourceID)
     }
 }
 

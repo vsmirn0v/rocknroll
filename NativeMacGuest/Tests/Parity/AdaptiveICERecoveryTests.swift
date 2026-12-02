@@ -470,6 +470,68 @@ final class AdaptiveICERecoveryTests: XCTestCase {
         _ = await audio.shutdown(timeout: 2)
     }
 
+    func testVideoStallRecoveryMonitorBoundsAttemptsAndResetsOnProgress() throws {
+        var monitor = GuestVideoStallRecoveryMonitor(stallThreshold: 4.0, maxAttempts: 2)
+        let tracks = [GuestVideoStallRecoveryMonitor.BoundTrack(trackID: "track-screen", publicationSID: "TR_screen", source: "SCREEN_SHARE")]
+        let zeroFramesRow: [[String: Any]] = [[
+            "type": "inbound-rtp",
+            "kind": "video",
+            "trackIdentifier": "track-screen",
+            "packetsReceived": 42,
+            "framesDecoded": 0
+        ]]
+        XCTAssertEqual(monitor.observe(at: 10.0, boundTracks: tracks, rows: zeroFramesRow), [])
+        XCTAssertEqual(monitor.observe(at: 13.9, boundTracks: tracks, rows: zeroFramesRow), [],
+                       "Monitor must wait until stallThreshold elapses before triggering attempt 1")
+
+        let attempt1 = monitor.observe(at: 14.0, boundTracks: tracks, rows: zeroFramesRow)
+        XCTAssertEqual(attempt1, [
+            .init(trackID: "track-screen", publicationSID: "TR_screen", source: "SCREEN_SHARE",
+                  attempt: 1, packetsReceived: 42, framesDecoded: 0)
+        ])
+        XCTAssertEqual(monitor.observe(at: 17.5, boundTracks: tracks, rows: zeroFramesRow), [])
+
+        let attempt2 = monitor.observe(at: 18.0, boundTracks: tracks, rows: zeroFramesRow)
+        XCTAssertEqual(attempt2, [
+            .init(trackID: "track-screen", publicationSID: "TR_screen", source: "SCREEN_SHARE",
+                  attempt: 2, packetsReceived: 42, framesDecoded: 0)
+        ])
+        XCTAssertEqual(monitor.observe(at: 24.0, boundTracks: tracks, rows: zeroFramesRow), [],
+                       "Monitor must cap recovery at maxAttempts")
+
+        let resubscribedTracks = [GuestVideoStallRecoveryMonitor.BoundTrack(
+            trackID: "track-screen-resubscribed", publicationSID: "TR_screen", source: "SCREEN_SHARE"
+        )]
+        let resubscribedZeroRow: [[String: Any]] = [[
+            "type": "inbound-rtp",
+            "kind": "video",
+            "trackIdentifier": "track-screen-resubscribed",
+            "packetsReceived": 10,
+            "framesDecoded": 0
+        ]]
+        XCTAssertEqual(monitor.observe(at: 24.5, boundTracks: resubscribedTracks, rows: resubscribedZeroRow), [],
+                       "New trackID for the same publicationSID must keep the maxAttempts cap")
+        XCTAssertEqual(monitor.observe(at: 30.0, boundTracks: resubscribedTracks, rows: resubscribedZeroRow), [],
+                       "Resubscribed trackID for capped publicationSID must not restart recovery loop")
+
+        let decodedRow: [[String: Any]] = [[
+            "type": "inbound-rtp",
+            "kind": "video",
+            "trackIdentifier": "track-screen",
+            "packetsReceived": 60,
+            "framesDecoded": 1
+        ]]
+        XCTAssertEqual(monitor.observe(at: 25.0, boundTracks: tracks, rows: decodedRow), [])
+        XCTAssertEqual(monitor.observe(at: 26.0, boundTracks: tracks, rows: zeroFramesRow), [])
+        XCTAssertEqual(monitor.observe(at: 30.0, boundTracks: tracks, rows: zeroFramesRow).map(\.attempt), [1],
+                       "Decoded frames must reset the stall budget for any future stall")
+
+        // Removing a track clears its state too.
+        XCTAssertEqual(monitor.observe(at: 31.0, boundTracks: [], rows: []), [])
+        XCTAssertEqual(monitor.observe(at: 32.0, boundTracks: tracks, rows: zeroFramesRow), [])
+        XCTAssertEqual(monitor.observe(at: 36.0, boundTracks: tracks, rows: zeroFramesRow).map(\.attempt), [1])
+    }
+
     private func sample(_ rows: [[String: Any]], tracks: Set<String> = ["remote-audio", "remote-video"]) throws -> GuestICETransportSample {
         try XCTUnwrap(GuestICETransportSample(rows, target: .subscriber, demandedTracks: tracks))
     }

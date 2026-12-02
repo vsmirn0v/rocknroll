@@ -1,4 +1,6 @@
 import AVFoundation
+import LiveKitWebRTC
+import MeetingEngine
 import XCTest
 @testable import RockNRoll
 
@@ -308,6 +310,81 @@ final class SampleBufferRecoveryTests: XCTestCase {
         view.forceResetErrorForTesting(false)
         await fulfillment(of: [presented], timeout: 3)
         XCTAssertTrue(delivery.isCurrent)
+    }
+
+    func testRequiresFlushToResumeDecodingFlushesAndReplaysLatestFrame() async throws {
+        let replayed = expectation(description: "Latest frame replays after flush-to-resume")
+        let target = SampleBufferRenderTarget(layer: AVSampleBufferDisplayLayer(), onRecoveredFrame: { replayed.fulfill() })
+        let source = target.beginSource()
+        XCTAssertTrue(target.enqueue(try sample(), source: source))
+        target.forceRequiresFlushForTesting(true)
+        XCTAssertFalse(target.enqueue(try sample(), source: source))
+        target.forceRequiresFlushForTesting(false)
+        await fulfillment(of: [replayed], timeout: 2)
+        XCTAssertTrue(target.isCurrent(source))
+        XCTAssertEqual(target.evidenceForTesting["accepted"] as? Int, 2)
+    }
+
+    func testRequiresFlushRecoversStaticFrameOnCheckRecoveryWithoutNewFrame() async throws {
+        let replayed = expectation(description: "Static frame recovers on checkRecovery when requiresFlush is set")
+        let target = SampleBufferRenderTarget(layer: AVSampleBufferDisplayLayer(), onRecoveredFrame: { replayed.fulfill() })
+        let source = target.beginSource()
+        XCTAssertTrue(target.enqueue(try sample(), source: source))
+        target.forceRequiresFlushForTesting(true)
+        target.checkRecovery()
+        target.forceRequiresFlushForTesting(false)
+        await fulfillment(of: [replayed], timeout: 2)
+        XCTAssertTrue(target.isCurrent(source))
+        XCTAssertEqual(target.evidenceForTesting["accepted"] as? Int, 2)
+    }
+
+    func testPersistentRequiresFlushEscalatesToRepair() async throws {
+        let replaced = expectation(description: "Persistent requiresFlush escalates to backing repair instead of looping")
+        var replacements = 0
+        let target = SampleBufferRenderTarget(layer: AVSampleBufferDisplayLayer(), onLayerReplaced: { _ in
+            replacements += 1
+            if replacements == 1 { replaced.fulfill() }
+        })
+        let source = target.beginSource()
+        XCTAssertTrue(target.enqueue(try sample(), source: source))
+        target.forceRequiresFlushForTesting(true)
+        XCTAssertFalse(target.enqueue(try sample(), source: source))
+        await fulfillment(of: [replaced], timeout: 5)
+        XCTAssertEqual(replacements, 1)
+        XCTAssertEqual(target.evidenceForTesting["rebuilds"] as? Int, 1)
+        target.forceRequiresFlushForTesting(false)
+        target.clear(removingImage: true)
+    }
+
+    func testCallVideoViewReplaysCachedNativeFrameWhenEnabledAfterBinding() async throws {
+        let factory = LKRTCPeerConnectionFactory()
+        let track = factory.videoTrack(with: factory.videoSource(), trackId: "cached-native-replay")
+        defer { NativeVideoTrackSinkQueue.clearLatestFrame(for: track) }
+
+        var pixels: CVPixelBuffer?
+        XCTAssertEqual(CVPixelBufferCreate(kCFAllocatorDefault, 160, 90,
+            kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+            [kCVPixelBufferIOSurfacePropertiesKey: [:]] as CFDictionary, &pixels), kCVReturnSuccess)
+        let buffer = try XCTUnwrap(pixels)
+        let frame = LKRTCVideoFrame(buffer: LKRTCCVPixelBuffer(pixelBuffer: buffer),
+                                     rotation: ._0,
+                                     timeStampNs: 123_456_789)
+        NativeVideoTrackSinkQueue.cacheLatestFrame(frame, for: track)
+
+        let view = CallVideoView(frame: CGRect(x: 0, y: 0, width: 320, height: 180))
+        view.isEnabled = false
+        view.track = .native(track)
+        await NativeVideoTrackSinkQueue.drainForTesting()
+        try await Task.sleep(for: .milliseconds(80))
+        XCTAssertEqual(view.displaySize, .zero, "Disabled view must preserve initial prime instead of consuming it while hidden")
+
+        let sized = expectation(description: "Re-enabling view replays cached native frame")
+        view.onDisplaySizeChanged = {
+            if view.displaySize != .zero { sized.fulfill() }
+        }
+        view.isEnabled = true
+        await fulfillment(of: [sized], timeout: 2)
+        XCTAssertEqual(view.displaySize, CGSize(width: 160, height: 90))
     }
 
     private func sample() throws -> CMSampleBuffer {

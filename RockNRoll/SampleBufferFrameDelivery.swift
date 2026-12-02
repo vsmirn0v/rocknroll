@@ -17,6 +17,7 @@ final class SampleBufferRenderTarget: @unchecked Sendable {
         let enqueue: (CMSampleBuffer) -> Bool
         let flush: (Bool, @escaping @Sendable () -> Void) -> Void
         let resetError: () -> Bool
+        let requiresFlush: () -> Bool
         let status: () -> AVQueuedSampleBufferRenderingStatus
 #if DEBUG
         let evidence: () -> [String: Any]
@@ -30,7 +31,7 @@ final class SampleBufferRenderTarget: @unchecked Sendable {
                 imageRenderer = image
                 enqueue = { image.enqueue($0) }
                 flush = { remove, completion in image.flush(removingImage: remove); completion() }
-                resetError = { false }; status = { image.status }
+                resetError = { false }; requiresFlush = { false }; status = { image.status }
 #if DEBUG
                 evidence = {
                     var values: [String: Any] = ["rendererStatus": image.status.rawValue, "imageRecovery": true,
@@ -44,11 +45,13 @@ final class SampleBufferRenderTarget: @unchecked Sendable {
             if #available(iOS 17.0, *), !SampleBufferRenderTarget.useLegacyForTesting {
                 let renderer = layer.sampleBufferRenderer
                 resetError = { renderer.status == .failed && Self.isReset(renderer.error) }
+                requiresFlush = { renderer.requiresFlushToResumeDecoding }
                 status = { renderer.status }
                 enqueue = { sample in
-                    guard renderer.status != .failed else { return false }
+                    guard renderer.status != .failed, !renderer.requiresFlushToResumeDecoding else { return false }
                     guard renderer.isReadyForMoreMediaData else { return false }
-                    renderer.enqueue(sample); return renderer.status != .failed
+                    renderer.enqueue(sample)
+                    return renderer.status != .failed && !renderer.requiresFlushToResumeDecoding
                 }
                 flush = { renderer.flush(removingDisplayedImage: $0, completionHandler: $1) }
 #if DEBUG
@@ -68,12 +71,14 @@ final class SampleBufferRenderTarget: @unchecked Sendable {
 #endif
             } else {
                 resetError = { precondition(Thread.isMainThread); return layer.status == .failed && Self.isReset(layer.error) }
+                requiresFlush = { precondition(Thread.isMainThread); return layer.requiresFlushToResumeDecoding }
                 status = { precondition(Thread.isMainThread); return layer.status }
                 enqueue = { sample in
                     precondition(Thread.isMainThread)
-                    guard layer.status != .failed else { return false }
+                    guard layer.status != .failed, !layer.requiresFlushToResumeDecoding else { return false }
                     guard layer.isReadyForMoreMediaData else { return false }
-                    layer.enqueue(sample); return layer.status != .failed
+                    layer.enqueue(sample)
+                    return layer.status != .failed && !layer.requiresFlushToResumeDecoding
                 }
                 flush = { remove, completion in
                     precondition(Thread.isMainThread)
@@ -111,19 +116,24 @@ final class SampleBufferRenderTarget: @unchecked Sendable {
     private var flushingRemovesImage = true
     private var removeAfterFlush = false
     private var flushDeadline: TimeInterval = 0
+    private var lastFlushToResumeUptime: TimeInterval = 0
+    private var flushToResumeAttempts = 0
     @MainActor private var healthCheck: UUID?
     private var resetObserver: NSObjectProtocol?
+    private var lifecycleObservers: [NSObjectProtocol] = []
     private enum FlushContinuation { case replay, remove(UUID) }
     private let replaced: @MainActor (AVSampleBufferDisplayLayer) -> Void
     private let recoveredFrame: @MainActor () -> Void
 #if DEBUG
     private var attempts = 0, accepted = 0, rebuilds = 0, repairOperations = 0
     private var forcedReset = false
+    private var forcedRequiresFlush = false
     private var beforeReplay: [String: Any] = [:], afterReplay: [String: Any] = [:]
     private var beforeFlush: [String: Any] = [:], afterFlush: [String: Any] = [:]
     @MainActor private var forcedLayerReset = false
     @MainActor private var forcedLayerStatus: AVQueuedSampleBufferRenderingStatus?
     func forceResetErrorForTesting(_ value: Bool) { lock.lock(); forcedReset = value; lock.unlock() }
+    func forceRequiresFlushForTesting(_ value: Bool) { lock.lock(); forcedRequiresFlush = value; lock.unlock() }
     @MainActor func forceLayerHealthForTesting(reset: Bool, status: AVQueuedSampleBufferRenderingStatus?) {
         forcedLayerReset = reset; forcedLayerStatus = status
     }
@@ -166,6 +176,7 @@ final class SampleBufferRenderTarget: @unchecked Sendable {
         var evidence: [String: Any] = ["attempts": attempts, "accepted": accepted, "rebuilds": rebuilds,
             "status": backing.status().rawValue,
             "repairs": repairOperations, "budgetUsed": repairAttempts, "flushing": flushing != nil,
+            "requiresFlush": needsFlushToResumeLocked(),
             "beforeFlush": beforeFlush, "afterFlush": afterFlush,
             "beforeReplay": beforeReplay, "afterReplay": afterReplay]
         evidence.merge(backing.evidence()) { _, value in value }
@@ -188,9 +199,15 @@ final class SampleBufferRenderTarget: @unchecked Sendable {
             object: nil, queue: .main) { [weak self] _ in
                 MainActor.assumeIsolated { self?.mediaServicesReset() }
             }
+        for name in [UIApplication.willEnterForegroundNotification, UIApplication.didBecomeActiveNotification] {
+            lifecycleObservers.append(NotificationCenter.default.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated { self?.handleForegroundResume() }
+            })
+        }
     }
     deinit {
         if let resetObserver { NotificationCenter.default.removeObserver(resetObserver) }
+        lifecycleObservers.forEach(NotificationCenter.default.removeObserver)
         // Retired converters can release their last reference off-main.
         let backing = backing
         DispatchQueue.main.async { withExtendedLifetime(backing) {} }
@@ -198,7 +215,9 @@ final class SampleBufferRenderTarget: @unchecked Sendable {
     func beginSource() -> UUID {
         lock.lock(); defer { lock.unlock() }
         backing.imageRenderer?.flush(removingImage: false)
-        generation = UUID(); latest = nil; pendingRepair = nil; replayNeeded = false; return generation
+        generation = UUID(); latest = nil; pendingRepair = nil; replayNeeded = false
+        flushToResumeAttempts = 0; lastFlushToResumeUptime = 0
+        return generation
     }
     func isCurrent(_ source: UUID) -> Bool {
         lock.lock(); defer { lock.unlock() }; return generation == source
@@ -209,22 +228,45 @@ final class SampleBufferRenderTarget: @unchecked Sendable {
         return (latest.0, latest.2)
     }
     @discardableResult func enqueue(_ sample: CMSampleBuffer, source: UUID? = nil, rotation: Int = 0) -> Bool {
-        lock.lock(); defer { lock.unlock() }
-        guard source == nil || source == generation else { return false }
+        lock.lock()
+        guard source == nil || source == generation else { lock.unlock(); return false }
         reapExpiredRepairLocked()
         latest = (sample, generation, rotation)
         if flushing != nil {
             replayNeeded = true
             if ProcessInfo.processInfo.systemUptime >= flushDeadline { scheduleRepairLocked() }
+            lock.unlock()
             return false
         }
-        if hasResetErrorLocked() { scheduleRepairLocked(); return false }
+        if hasResetErrorLocked() {
+            scheduleRepairLocked()
+            lock.unlock()
+            return false
+        }
+        if needsFlushToResumeLocked() {
+            let request = scheduleFlushToResumeLocked()
+            lock.unlock()
+            startResumeFlush(request)
+            return false
+        }
         let result = backing.enqueue(sample)
-        if result { replayNeeded = false }
+        if result {
+            replayNeeded = false
+            flushToResumeAttempts = 0
+            lastFlushToResumeUptime = 0
+        }
 #if DEBUG
         attempts += 1; if result { accepted += 1 }
 #endif
-        if backing.resetError() { scheduleRepairLocked() }
+        let reset = backing.resetError()
+        var flushRequest: (UUID, Backing, TimeInterval)?
+        if reset {
+            scheduleRepairLocked()
+        } else if !result && needsFlushToResumeLocked() {
+            flushRequest = scheduleFlushToResumeLocked()
+        }
+        lock.unlock()
+        startResumeFlush(flushRequest)
         return result
     }
     func invalidate(_ source: UUID) {
@@ -237,6 +279,7 @@ final class SampleBufferRenderTarget: @unchecked Sendable {
     func clear(removingImage: Bool) {
         lock.lock()
         generation = UUID(); latest = nil; pendingRepair = nil; replayNeeded = false
+        flushToResumeAttempts = 0; lastFlushToResumeUptime = 0
         backing.imageRenderer?.flush(removingImage: false)
         let request = reserveFlushLocked(removingImage: removingImage)
         lock.unlock()
@@ -244,6 +287,7 @@ final class SampleBufferRenderTarget: @unchecked Sendable {
     }
     func clearImage() {
         lock.lock(); latest = nil; pendingRepair = nil; replayNeeded = false
+        flushToResumeAttempts = 0; lastFlushToResumeUptime = 0
         backing.imageRenderer?.flush(removingImage: false)
         let request = reserveFlushLocked(removingImage: true)
         lock.unlock()
@@ -271,6 +315,32 @@ final class SampleBufferRenderTarget: @unchecked Sendable {
 #endif
         return backing.status() == .failed
     }
+    private func needsFlushToResumeLocked() -> Bool {
+#if DEBUG
+        if forcedRequiresFlush && backing.imageRenderer == nil { return true }
+#endif
+        return backing.requiresFlush()
+    }
+    private func scheduleFlushToResumeLocked() -> (UUID, Backing, TimeInterval)? {
+        replayNeeded = true
+        guard flushing == nil else { return nil }
+        if flushToResumeAttempts >= 3 {
+            scheduleRepairLocked()
+            return nil
+        }
+        guard let (token, expected) = reserveFlushLocked(removingImage: false) else { return nil }
+        flushToResumeAttempts += 1
+        let now = ProcessInfo.processInfo.systemUptime
+        let delay: TimeInterval = (now - lastFlushToResumeUptime) < 0.25 ? 0.25 : 0
+        lastFlushToResumeUptime = now
+        return (token, expected, delay)
+    }
+    private func startResumeFlush(_ request: (UUID, Backing, TimeInterval)?) {
+        guard let (token, expected, delay) = request else { return }
+        DispatchQueue.main.async { [weak self] in
+            self?.scheduleFlush(token: token, expected: expected, delay: delay)
+        }
+    }
     /// Check asynchronous failures after first geometry and backing installation.
     @MainActor func checkRecovery() {
         guard healthCheck == nil else { return }
@@ -289,9 +359,13 @@ final class SampleBufferRenderTarget: @unchecked Sendable {
         status = forcedLayerStatus ?? status
 #endif
         var replayed = false, notifyReplay = false, retry = false
+        var flushRequest: (UUID, Backing, TimeInterval)?
         if latest == nil || flushing != nil { healthCheck = nil }
         else if reset { scheduleRepairLocked(); healthCheck = nil }
-        else {
+        else if needsFlushToResumeLocked() {
+            flushRequest = scheduleFlushToResumeLocked()
+            healthCheck = nil
+        } else {
             if replayNeeded, let latest, latest.1 == generation {
 #if DEBUG
                 beforeReplay = backing.evidence(); attempts += 1
@@ -300,7 +374,11 @@ final class SampleBufferRenderTarget: @unchecked Sendable {
 #if DEBUG
                 afterReplay = backing.evidence(); if replayed { accepted += 1 }
 #endif
-                if replayed { replayNeeded = false }
+                if replayed {
+                    replayNeeded = false
+                    flushToResumeAttempts = 0
+                    lastFlushToResumeUptime = 0
+                }
                 // Image conversion is asynchronous: its actual presentation
                 // callback reveals the owner, never mere queue admission.
                 notifyReplay = replayed && backing.imageRenderer == nil
@@ -313,6 +391,7 @@ final class SampleBufferRenderTarget: @unchecked Sendable {
             }
         }
         lock.unlock()
+        startResumeFlush(flushRequest)
         if notifyReplay { recoveredFrame() }
         if retry { retryHealth(token: token, deadline: deadline) }
     }
@@ -320,6 +399,22 @@ final class SampleBufferRenderTarget: @unchecked Sendable {
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { [weak self] in
             self?.checkRecovery(token: token, deadline: deadline)
         }
+    }
+    @MainActor private func handleForegroundResume(until deadline: TimeInterval = ProcessInfo.processInfo.systemUptime + 12) {
+        guard lock.try() else {
+            if ProcessInfo.processInfo.systemUptime < deadline {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { [weak self] in
+                    self?.handleForegroundResume(until: deadline)
+                }
+            }
+            return
+        }
+        let needsFlush = latest != nil && flushing == nil && needsFlushToResumeLocked()
+        let flushRequest = needsFlush ? scheduleFlushToResumeLocked() : nil
+        let shouldCheckRecovery = !needsFlush && latest != nil && flushing == nil && (replayNeeded || hasResetErrorLocked())
+        lock.unlock()
+        startResumeFlush(flushRequest)
+        if shouldCheckRecovery { checkRecovery() }
     }
     @MainActor private func mediaServicesReset(until deadline: TimeInterval = ProcessInfo.processInfo.systemUptime + 12) {
         guard lock.try() else {
@@ -330,6 +425,7 @@ final class SampleBufferRenderTarget: @unchecked Sendable {
         }
         defer { lock.unlock() }
         pendingRepair = nil; repairAttempts = 0
+        flushToResumeAttempts = 0; lastFlushToResumeUptime = 0
         if flushing == nil {
             flushedBacking = nil
             if latest != nil { scheduleRepairLocked() }
@@ -390,6 +486,7 @@ final class SampleBufferRenderTarget: @unchecked Sendable {
         guard pendingRepair == token, backing === expected else { lock.unlock(); return }
         backing = next; pendingRepair = nil; repairAttempts += 1; flushedBacking = next
         replayNeeded = true; flushing = token
+        flushToResumeAttempts = 0; lastFlushToResumeUptime = 0
         flushingRemovesImage = true; removeAfterFlush = false
         flushDeadline = ProcessInfo.processInfo.systemUptime + 12
 #if DEBUG

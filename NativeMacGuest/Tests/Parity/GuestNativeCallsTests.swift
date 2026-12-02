@@ -232,6 +232,44 @@ import XCTest
         XCTAssertFalse(snapshot.sawMain)
     }
 
+    func testNativeVideoTrackSinkQueueCachesAndClearsLatestFrameForLateRenderers() async throws {
+        final class CapturingRenderer: NSObject, LKRTCVideoRenderer, @unchecked Sendable {
+            private let lock = NSLock()
+            private var timestamps: [Int64] = []
+            func setSize(_ size: CGSize) {}
+            func renderFrame(_ frame: LKRTCVideoFrame?) {
+                guard let frame else { return }
+                lock.lock(); timestamps.append(frame.timeStampNs); lock.unlock()
+            }
+            var receivedTimestamps: [Int64] { lock.lock(); defer { lock.unlock() }; return timestamps }
+        }
+        let factory = LKRTCPeerConnectionFactory()
+        let track = factory.videoTrack(with: factory.videoSource(), trackId: "sink-cache-test")
+        defer { NativeVideoTrackSinkQueue.clearLatestFrame(for: track) }
+
+        var pixels: CVPixelBuffer?
+        XCTAssertEqual(CVPixelBufferCreate(nil, 64, 36, kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+            [kCVPixelBufferIOSurfacePropertiesKey: [:]] as CFDictionary, &pixels), kCVReturnSuccess)
+        let buffer = try XCTUnwrap(pixels)
+        let frame = LKRTCVideoFrame(buffer: LKRTCCVPixelBuffer(pixelBuffer: buffer), rotation: ._0, timeStampNs: 987_654_321)
+        NativeVideoTrackSinkQueue.cacheLatestFrame(frame, for: track)
+
+        let lateSink = CapturingRenderer()
+        NativeVideoTrackSinkQueue.add(lateSink, to: track)
+        await NativeVideoTrackSinkQueue.drainForTesting()
+        XCTAssertEqual(lateSink.receivedTimestamps, [987_654_321])
+        NativeVideoTrackSinkQueue.remove(lateSink, from: track)
+        await NativeVideoTrackSinkQueue.drainForTesting()
+
+        NativeVideoTrackSinkQueue.clearLatestFrame(for: track)
+        let clearedSink = CapturingRenderer()
+        NativeVideoTrackSinkQueue.add(clearedSink, to: track)
+        await NativeVideoTrackSinkQueue.drainForTesting()
+        XCTAssertTrue(clearedSink.receivedTimestamps.isEmpty)
+        NativeVideoTrackSinkQueue.remove(clearedSink, from: track)
+        await NativeVideoTrackSinkQueue.drainForTesting()
+    }
+
     func testStuckPublisherAndSubscriberTeardownKeepsMainResponsive() async throws {
         let engine = NativeGuestEngine(label: "Stuck both peers")
         let publisher = try await engine.prepareJoinForTesting()

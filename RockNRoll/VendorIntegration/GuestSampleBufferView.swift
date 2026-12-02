@@ -28,6 +28,7 @@ final class GuestSampleBufferView: UIView {
 #if DEBUG
     var evidenceForTesting: [String: Any] { renderTarget.evidenceForTesting }
     func forceResetErrorForTesting(_ value: Bool) { renderTarget.forceResetErrorForTesting(value) }
+    func forceRequiresFlushForTesting(_ value: Bool) { renderTarget.forceRequiresFlushForTesting(value) }
 #endif
     var mirrored = false {
         didSet { capturePreview?.mirrored = mirrored; if oldValue != mirrored { setNeedsLayout(); layoutIfNeeded() } }
@@ -66,6 +67,10 @@ final class GuestSampleBufferView: UIView {
         frameDelivery?.invalidate(); frameDelivery = nil
         setCameraPreview(nil); renderTarget.clear(removingImage: true)
         updateDisplaySize(.zero, rotation: 0)
+    }
+
+    func checkRecovery() {
+        renderTarget.checkRecovery()
     }
 
     func existingFrameDelivery() -> SampleBufferFrameDelivery? {

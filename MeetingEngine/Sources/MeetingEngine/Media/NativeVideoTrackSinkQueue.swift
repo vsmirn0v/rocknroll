@@ -6,9 +6,52 @@ import LiveKitWebRTC
 /// WebRTC's worker thread, which can deadlock `@MainActor` if WebRTC is stalled.
 public enum NativeVideoTrackSinkQueue {
     private static let queue = DispatchQueue(label: "RockNRoll.webrtc.video-sink", qos: .userInitiated)
+    private static let cacheLock = NSLock()
+    private static var latestFrames: [ObjectIdentifier: CachedTrackFrame] = [:]
+
+    private final class CachedTrackFrame {
+        weak var track: LKRTCVideoTrack?
+        var frame: LKRTCVideoFrame
+
+        init(track: LKRTCVideoTrack, frame: LKRTCVideoFrame) {
+            self.track = track
+            self.frame = frame
+        }
+    }
+
+    public static func cacheLatestFrame(_ frame: LKRTCVideoFrame, for track: LKRTCVideoTrack) {
+        let key = ObjectIdentifier(track)
+        cacheLock.lock()
+        latestFrames = latestFrames.filter { $0.value.track != nil }
+        latestFrames[key] = CachedTrackFrame(track: track, frame: frame)
+        cacheLock.unlock()
+    }
+
+    public static func clearLatestFrame(for track: LKRTCVideoTrack) {
+        let key = ObjectIdentifier(track)
+        cacheLock.lock()
+        latestFrames.removeValue(forKey: key)
+        latestFrames = latestFrames.filter { $0.value.track != nil }
+        cacheLock.unlock()
+    }
+
+    public static func latestFrame(for track: LKRTCVideoTrack) -> LKRTCVideoFrame? {
+        let key = ObjectIdentifier(track)
+        cacheLock.lock(); defer { cacheLock.unlock() }
+        guard let entry = latestFrames[key], entry.track === track else { return nil }
+        return entry.frame
+    }
 
     public static func add(_ sink: any LKRTCVideoRenderer, to track: LKRTCVideoTrack) {
-        queue.async { track.add(sink) }
+        queue.async {
+            let cachedBefore = latestFrame(for: track)
+            if let cachedBefore { sink.renderFrame(cachedBefore) }
+            track.add(sink)
+            let cachedAfter = latestFrame(for: track)
+            if let cachedAfter, cachedBefore == nil || cachedAfter.timeStampNs != cachedBefore?.timeStampNs {
+                sink.renderFrame(cachedAfter)
+            }
+        }
     }
 
     public static func remove(_ sink: any LKRTCVideoRenderer, from track: LKRTCVideoTrack) {

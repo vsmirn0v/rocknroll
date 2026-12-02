@@ -25,6 +25,7 @@ final class CallVideoView: UIView, TrackDelegate {
     private var energy: AnyCancellable?
     private var observers: [NSObjectProtocol] = []
     private var foreground = UIApplication.shared.applicationState != .background
+    private var lastRenderingEnabled = false
     private var renderingEnabled: Bool { isEnabled && foreground }
     var isMirrored = false { didSet { video.mirrored = isMirrored; roomFallback.mirrorMode = isMirrored ? .mirror : .off; cameraPreview?.mirrored = isMirrored } }
     #if DEBUG
@@ -33,11 +34,20 @@ final class CallVideoView: UIView, TrackDelegate {
     var track: CallVideoSource? { didSet { if oldValue?.identity != track?.identity { bind(oldValue) } } }
     var isEnabled = true { didSet { refreshDemand() } }
     private func refreshDemand() {
-        roomFallback.isEnabled = renderingEnabled
-        delivery?.setEnabled(renderingEnabled)
-        sink?.setWanted(renderingEnabled, fps: MediaEnergyBudget.shared.inlineFPS)
-        sink?.setAdaptiveSize(renderingEnabled ? bounds.size : .zero)
-        cameraPreview?.enabled = renderingEnabled
+        let enabled = renderingEnabled
+        let resumed = enabled && !lastRenderingEnabled
+        lastRenderingEnabled = enabled
+        roomFallback.isEnabled = enabled
+        delivery?.setEnabled(enabled)
+        sink?.setWanted(enabled, fps: MediaEnergyBudget.shared.inlineFPS)
+        sink?.setAdaptiveSize(enabled ? bounds.size : .zero)
+        cameraPreview?.enabled = enabled
+        if resumed {
+            video.checkRecovery()
+            if let sink {
+                track?.replayLatestFrame(to: sink)
+            }
+        }
     }
     var layoutMode: Layout = .fit {
         didSet { roomFallback.layoutMode = layoutMode == .fit ? .fit : .fill; video.contentMode = layoutMode == .fit ? .scaleAspectFit : .scaleAspectFill; cameraPreview?.contentMode = video.contentMode }
@@ -58,7 +68,8 @@ final class CallVideoView: UIView, TrackDelegate {
                 self.refreshDemand()
             }
         }
-        for name in [UIApplication.didEnterBackgroundNotification, UIApplication.didBecomeActiveNotification] {
+        lastRenderingEnabled = renderingEnabled
+        for name in [UIApplication.didEnterBackgroundNotification, UIApplication.willEnterForegroundNotification, UIApplication.didBecomeActiveNotification] {
             observers.append(NotificationCenter.default.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
                 MainActor.assumeIsolated {
                     guard let self else { return }
@@ -107,7 +118,7 @@ final class CallVideoView: UIView, TrackDelegate {
         }
         let delivery = video.makeFrameDelivery { _, _ in }
         delivery.setActive(true); delivery.setEnabled(renderingEnabled); self.delivery = delivery
-        let sink = RoomFloatingVideoSink(backgroundDeliver: { delivery.deliver($0, rotation: $1) })
+        let sink = RoomFloatingVideoSink(primeWhenUnwanted: false, backgroundDeliver: { delivery.deliver($0, rotation: $1) })
         if let roomTrack = track.roomTrack {
             let identity = track.identity
             sink.onRoomGeometryMismatch = { [weak self] in
@@ -121,6 +132,7 @@ final class CallVideoView: UIView, TrackDelegate {
         }
         self.sink = sink; sink.setWanted(renderingEnabled, fps: MediaEnergyBudget.shared.inlineFPS)
         sink.setAdaptiveSize(renderingEnabled ? bounds.size : .zero)
+        lastRenderingEnabled = renderingEnabled
         track.add(sink)
     }
     override func layoutSubviews() { super.layoutSubviews(); sink?.setAdaptiveSize(renderingEnabled ? bounds.size : .zero) }
