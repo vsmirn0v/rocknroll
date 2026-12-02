@@ -2,6 +2,16 @@
   "schemaVersion": 1,
   "mac": [
     {
+      "build": 182,
+      "version": "0.3.0",
+      "channel": "beta",
+      "date": "2026-12-02",
+      "commit": "70cdd7b0",
+      "items": [
+        "Add Jitsi Meet support across unified meeting engine, sign-in, room creation, and calendar detection."
+      ]
+    },
+    {
       "build": 181,
       "version": "0.3.0",
       "channel": "beta",
