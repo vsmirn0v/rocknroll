@@ -2069,30 +2069,76 @@ final class IOSMeetingSessionController: ObservableObject, CallEngine, Identifia
         syncTranscriptionIndicator()
     }
 
+    static func resolveTranscriptionIndicatorState(
+        providerStatus: GuestMeetingSnapshot.TranscriptionStatus,
+        providerCanView: Bool,
+        providerCanManage: Bool,
+        localState: IOSTranscriptionState
+    ) -> IOSTranscriptionIndicatorState {
+        let serverHidden = (providerStatus == .active) && !providerCanView
+        if serverHidden {
+            switch localState {
+            case .active(let model): return .local(modelTitle: model.title)
+            case .starting: return .local(modelTitle: nil)
+            default: return .remote
+            }
+        }
+        switch providerStatus {
+        case .active:
+            return .remote
+        case .failed where providerCanManage:
+            return .failed(nil)
+        default:
+            switch localState {
+            case .active(let model): return .local(modelTitle: model.title)
+            case .starting: return .local(modelTitle: nil)
+            case .unavailable(let reason): return .failed(reason)
+            case .paused: return .paused
+            case .off: return .off
+            }
+        }
+    }
+
     private func syncTranscriptionIndicator() {
         guard !leaving else { return }
-        let state: IOSTranscriptionIndicatorState
-        switch localTranscriber.state {
-        case .active(let model):
-            state = .local(modelTitle: model.title)
-        case .starting:
-            state = .local(modelTitle: nil)
-        case .unavailable(let reason):
-            state = providerTranscriptActive ? .remote : .failed(reason)
-        case .paused:
-            state = providerTranscriptActive ? .remote : .paused
-        case .off:
-            state = providerTranscriptActive ? .remote : .off
-        }
+        let providerStatus = lastAppliedFeatures?.transcriptionStatus ?? (providerTranscriptActive ? .active : .unknown)
+        let providerCanView = providerCanViewTranscript ?? true
+        let state = Self.resolveTranscriptionIndicatorState(
+            providerStatus: providerStatus,
+            providerCanView: providerCanView,
+            providerCanManage: providerCanManageTranscript,
+            localState: localTranscriber.state
+        )
         let running = localTranscriber.state.isRunning
-        var actions: [UIAction] = [
-            UIAction(
+        var actions: [UIAction] = []
+        if state == .remote {
+            if providerCanManageTranscript {
+                actions.append(UIAction(
+                    title: L("Stop transcription"),
+                    image: UIImage(systemName: "stop.circle")
+                ) { [weak self] _ in
+                    Task { [weak self] in
+                        try? await self?.session.transcriptService?.setEnabled(false)
+                    }
+                })
+            }
+        } else if providerStatus == .failed && providerCanManageTranscript {
+            actions.append(UIAction(
+                title: L("Restart transcription"),
+                image: UIImage(systemName: "arrow.clockwise")
+            ) { [weak self] _ in
+                Task { [weak self] in
+                    try? await self?.session.transcriptService?.setEnabled(true)
+                }
+            })
+        } else {
+            actions.append(UIAction(
                 title: running ? L("Stop transcription") : L("Start transcription"),
                 image: UIImage(systemName: running ? "stop.circle" : "captions.bubble")
             ) { [weak self] _ in
                 self?.catchUp.onSetTranscriptionEnabled?(!running)
-            }
-        ]
+            })
+        }
         if callView?.workspace.openTranscriptionSettings != nil {
             actions.append(UIAction(
                 title: L("Transcription & voice"),
@@ -2101,7 +2147,7 @@ final class IOSMeetingSessionController: ObservableObject, CallEngine, Identifia
                 self?.callView?.workspace.openTranscriptionSettings?()
             })
         }
-        let menu = UIMenu(children: actions)
+        let menu = actions.isEmpty ? nil : UIMenu(children: actions)
         callView?.setTranscriptionIndicator(state, menu: menu)
     }
 

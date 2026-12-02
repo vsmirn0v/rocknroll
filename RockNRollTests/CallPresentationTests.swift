@@ -1184,6 +1184,94 @@ final class CallPresentationTests: XCTestCase {
         XCTAssertEqual(header.transcript.tintColor, UIColor.white.withAlphaComponent(0.75))
     }
 
+    func testTranscriptionIndicatorPrefersVisibleServerOverLocalMicSupplement() {
+        // Server transcription active & readable with local microphone supplement active -> .remote (orange)
+        XCTAssertEqual(
+            IOSMeetingSessionController.resolveTranscriptionIndicatorState(
+                providerStatus: .active,
+                providerCanView: true,
+                providerCanManage: false,
+                localState: .active(.gigaamV4CoreMLInt8)
+            ),
+            .remote
+        )
+        XCTAssertEqual(
+            IOSMeetingSessionController.resolveTranscriptionIndicatorState(
+                providerStatus: .active,
+                providerCanView: true,
+                providerCanManage: true,
+                localState: .starting
+            ),
+            .remote
+        )
+        // Server transcription active but hidden -> show local when running locally, else .remote
+        XCTAssertEqual(
+            IOSMeetingSessionController.resolveTranscriptionIndicatorState(
+                providerStatus: .active,
+                providerCanView: false,
+                providerCanManage: false,
+                localState: .active(.gigaamV4CoreMLInt8)
+            ),
+            .local(modelTitle: IOSListenModel.gigaamV4CoreMLInt8.title)
+        )
+        XCTAssertEqual(
+            IOSMeetingSessionController.resolveTranscriptionIndicatorState(
+                providerStatus: .active,
+                providerCanView: false,
+                providerCanManage: false,
+                localState: .off
+            ),
+            .remote
+        )
+        // Server failed for organizer who can manage -> .failed(nil)
+        XCTAssertEqual(
+            IOSMeetingSessionController.resolveTranscriptionIndicatorState(
+                providerStatus: .failed,
+                providerCanView: true,
+                providerCanManage: true,
+                localState: .off
+            ),
+            .failed(nil)
+        )
+        // Server inactive -> local states surface normally
+        XCTAssertEqual(
+            IOSMeetingSessionController.resolveTranscriptionIndicatorState(
+                providerStatus: .stopped,
+                providerCanView: true,
+                providerCanManage: false,
+                localState: .active(.gigaamV4CoreMLInt8)
+            ),
+            .local(modelTitle: IOSListenModel.gigaamV4CoreMLInt8.title)
+        )
+        XCTAssertEqual(
+            IOSMeetingSessionController.resolveTranscriptionIndicatorState(
+                providerStatus: .unknown,
+                providerCanView: true,
+                providerCanManage: false,
+                localState: .paused("Muted")
+            ),
+            .paused
+        )
+        XCTAssertEqual(
+            IOSMeetingSessionController.resolveTranscriptionIndicatorState(
+                providerStatus: .unknown,
+                providerCanView: true,
+                providerCanManage: false,
+                localState: .off
+            ),
+            .off
+        )
+        XCTAssertEqual(
+            IOSMeetingSessionController.resolveTranscriptionIndicatorState(
+                providerStatus: .unknown,
+                providerCanView: true,
+                providerCanManage: false,
+                localState: .unavailable("err")
+            ),
+            .failed("err")
+        )
+    }
+
     func testDuoCallKeepsStageAndToolsOutsideBothDivisionOrientations() throws {
         let cases = [
             (CGSize(width: 890, height: 626), CGRect(x: 429, y: 0, width: 32, height: 626)),
