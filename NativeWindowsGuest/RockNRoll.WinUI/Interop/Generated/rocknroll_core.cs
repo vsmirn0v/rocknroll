@@ -887,6 +887,12 @@ static class _UniFFILib {
     
     
     
+    
+    
+    
+    
+    
+    
 
     static _UniFFILib() {
         _UniFFILib.uniffiCheckContractApiVersion();
@@ -1133,6 +1139,17 @@ static class _UniFFILib {
     [DllImport("rocknroll_core", CallingConvention = CallingConvention.Cdecl)]
     public static extern
 #endif
+     RustBuffer uniffi_rocknroll_core_fn_method_meetingenginehandle_detect_meeting_destination(ulong @ptr,RustBuffer @rawUrl,ref UniffiRustCallStatus _uniffi_out_err
+    );
+
+    #if NET8_0_OR_GREATER
+    [LibraryImport("rocknroll_core")]
+    [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
+    public static partial
+#else
+    [DllImport("rocknroll_core", CallingConvention = CallingConvention.Cdecl)]
+    public static extern
+#endif
      RustBuffer uniffi_rocknroll_core_fn_method_meetingenginehandle_drain_chat_messages(ulong @ptr,RustBuffer @sessionId,ref UniffiRustCallStatus _uniffi_out_err
     );
 
@@ -1276,6 +1293,17 @@ static class _UniFFILib {
     [DllImport("rocknroll_core", CallingConvention = CallingConvention.Cdecl)]
     public static extern
 #endif
+     RustBuffer uniffi_rocknroll_core_fn_method_meetingenginehandle_resolve_calendar_event_invitation(ulong @ptr,RustBuffer @url,RustBuffer @location,RustBuffer @notes,RustBuffer @title,ref UniffiRustCallStatus _uniffi_out_err
+    );
+
+    #if NET8_0_OR_GREATER
+    [LibraryImport("rocknroll_core")]
+    [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
+    public static partial
+#else
+    [DllImport("rocknroll_core", CallingConvention = CallingConvention.Cdecl)]
+    public static extern
+#endif
      RustBuffer uniffi_rocknroll_core_fn_method_meetingenginehandle_send_chat_message(ulong @ptr,RustBuffer @sessionId,RustBuffer @senderName,RustBuffer @text,ref UniffiRustCallStatus _uniffi_out_err
     );
 
@@ -1376,6 +1404,17 @@ static class _UniFFILib {
     public static extern
 #endif
      RustBuffer uniffi_rocknroll_core_fn_func_decode_guest_password(RustBuffer @encodedPsw,ref UniffiRustCallStatus _uniffi_out_err
+    );
+
+    #if NET8_0_OR_GREATER
+    [LibraryImport("rocknroll_core")]
+    [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
+    public static partial
+#else
+    [DllImport("rocknroll_core", CallingConvention = CallingConvention.Cdecl)]
+    public static extern
+#endif
+     RustBuffer uniffi_rocknroll_core_fn_func_extract_calendar_links(RustBuffer @url,RustBuffer @location,RustBuffer @notes,RustBuffer @title,ref UniffiRustCallStatus _uniffi_out_err
     );
 
     #if NET8_0_OR_GREATER
@@ -2024,6 +2063,17 @@ static class _UniFFILib {
     [DllImport("rocknroll_core", CallingConvention = CallingConvention.Cdecl)]
     public static extern
 #endif
+     ushort uniffi_rocknroll_core_checksum_func_extract_calendar_links(
+    );
+
+    #if NET8_0_OR_GREATER
+    [LibraryImport("rocknroll_core")]
+    [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
+    public static partial
+#else
+    [DllImport("rocknroll_core", CallingConvention = CallingConvention.Cdecl)]
+    public static extern
+#endif
      ushort uniffi_rocknroll_core_checksum_func_fold_search_text(
     );
 
@@ -2211,6 +2261,17 @@ static class _UniFFILib {
     [DllImport("rocknroll_core", CallingConvention = CallingConvention.Cdecl)]
     public static extern
 #endif
+     ushort uniffi_rocknroll_core_checksum_method_meetingenginehandle_detect_meeting_destination(
+    );
+
+    #if NET8_0_OR_GREATER
+    [LibraryImport("rocknroll_core")]
+    [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
+    public static partial
+#else
+    [DllImport("rocknroll_core", CallingConvention = CallingConvention.Cdecl)]
+    public static extern
+#endif
      ushort uniffi_rocknroll_core_checksum_method_meetingenginehandle_drain_chat_messages(
     );
 
@@ -2344,6 +2405,17 @@ static class _UniFFILib {
     public static extern
 #endif
      ushort uniffi_rocknroll_core_checksum_method_meetingenginehandle_reconnect(
+    );
+
+    #if NET8_0_OR_GREATER
+    [LibraryImport("rocknroll_core")]
+    [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
+    public static partial
+#else
+    [DllImport("rocknroll_core", CallingConvention = CallingConvention.Cdecl)]
+    public static extern
+#endif
+     ushort uniffi_rocknroll_core_checksum_method_meetingenginehandle_resolve_calendar_event_invitation(
     );
 
     #if NET8_0_OR_GREATER
@@ -2505,6 +2577,12 @@ static class _UniFFILib {
             }
         }
         {
+            var checksum = _UniFFILib.uniffi_rocknroll_core_checksum_func_extract_calendar_links();
+            if (checksum != 25941) {
+                throw new UniffiContractChecksumException($"uniffi.rocknroll_core: uniffi bindings expected function `uniffi_rocknroll_core_checksum_func_extract_calendar_links` checksum `25941`, library returned `{checksum}`");
+            }
+        }
+        {
             var checksum = _UniFFILib.uniffi_rocknroll_core_checksum_func_fold_search_text();
             if (checksum != 31634) {
                 throw new UniffiContractChecksumException($"uniffi.rocknroll_core: uniffi bindings expected function `uniffi_rocknroll_core_checksum_func_fold_search_text` checksum `31634`, library returned `{checksum}`");
@@ -2607,6 +2685,12 @@ static class _UniFFILib {
             }
         }
         {
+            var checksum = _UniFFILib.uniffi_rocknroll_core_checksum_method_meetingenginehandle_detect_meeting_destination();
+            if (checksum != 38892) {
+                throw new UniffiContractChecksumException($"uniffi.rocknroll_core: uniffi bindings expected function `uniffi_rocknroll_core_checksum_method_meetingenginehandle_detect_meeting_destination` checksum `38892`, library returned `{checksum}`");
+            }
+        }
+        {
             var checksum = _UniFFILib.uniffi_rocknroll_core_checksum_method_meetingenginehandle_drain_chat_messages();
             if (checksum != 55367) {
                 throw new UniffiContractChecksumException($"uniffi.rocknroll_core: uniffi bindings expected function `uniffi_rocknroll_core_checksum_method_meetingenginehandle_drain_chat_messages` checksum `55367`, library returned `{checksum}`");
@@ -2682,6 +2766,12 @@ static class _UniFFILib {
             var checksum = _UniFFILib.uniffi_rocknroll_core_checksum_method_meetingenginehandle_reconnect();
             if (checksum != 5858) {
                 throw new UniffiContractChecksumException($"uniffi.rocknroll_core: uniffi bindings expected function `uniffi_rocknroll_core_checksum_method_meetingenginehandle_reconnect` checksum `5858`, library returned `{checksum}`");
+            }
+        }
+        {
+            var checksum = _UniFFILib.uniffi_rocknroll_core_checksum_method_meetingenginehandle_resolve_calendar_event_invitation();
+            if (checksum != 23330) {
+                throw new UniffiContractChecksumException($"uniffi.rocknroll_core: uniffi bindings expected function `uniffi_rocknroll_core_checksum_method_meetingenginehandle_resolve_calendar_event_invitation` checksum `23330`, library returned `{checksum}`");
             }
         }
         {
@@ -3336,6 +3426,8 @@ internal interface IMeetingEngineHandle {
     FfiViewportPlan ComputeVideoSubscriptions(string[] @orderedIds, uint @pageStart, uint @pageSize, string? @focusedShareId, string? @focusedCameraId, string[] @sharingIds);
     /// <exception cref="CoreFfiException"></exception>
     FfiJoinDestination? DetectJitsiDestination(string @rawUrl);
+    /// <exception cref="CoreFfiException"></exception>
+    FfiJoinDestination? DetectMeetingDestination(string @rawUrl);
     FfiChatMessage[] DrainChatMessages(string @sessionId);
     FfiReactionEvent[] DrainReactions(string @sessionId);
     /// <exception cref="CoreFfiException"></exception>
@@ -3356,6 +3448,8 @@ internal interface IMeetingEngineHandle {
     void PushScreenShareI420(string @sessionId, byte[] @y, byte[] @u, byte[] @v, uint @yStride, uint @uStride, uint @vStride, uint @width, uint @height);
     /// <exception cref="CoreFfiException"></exception>
     bool Reconnect(string @sessionId, bool @automatic);
+    /// <exception cref="CoreFfiException"></exception>
+    FfiJoinDestination? ResolveCalendarEventInvitation(string? @url, string? @location, string? @notes, string? @title);
     /// <exception cref="CoreFfiException"></exception>
     FfiChatMessage SendChatMessage(string @sessionId, string @senderName, string @text);
     /// <exception cref="CoreFfiException"></exception>
@@ -3485,6 +3579,15 @@ internal class MeetingEngineHandle : IMeetingEngineHandle, IDisposable {
     }
     
     
+    /// <exception cref="CoreFfiException"></exception>
+    public FfiJoinDestination? DetectMeetingDestination(string @rawUrl) {
+        return CallWithPointer(thisPtr => FfiConverterOptionalTypeFfiJoinDestination.INSTANCE.Lift(
+    _UniffiHelpers.RustCallWithError(FfiConverterTypeCoreFfiError.INSTANCE, (ref UniffiRustCallStatus _status) =>
+    _UniFFILib.uniffi_rocknroll_core_fn_method_meetingenginehandle_detect_meeting_destination(thisPtr, FfiConverterString.INSTANCE.Lower(@rawUrl), ref _status)
+)));
+    }
+    
+    
     public FfiChatMessage[] DrainChatMessages(string @sessionId) {
         return CallWithPointer(thisPtr => FfiConverterSequenceTypeFfiChatMessage.INSTANCE.Lift(
     _UniffiHelpers.RustCall( (ref UniffiRustCallStatus _status) =>
@@ -3595,6 +3698,15 @@ internal class MeetingEngineHandle : IMeetingEngineHandle, IDisposable {
         return CallWithPointer(thisPtr => FfiConverterBoolean.INSTANCE.Lift(
     _UniffiHelpers.RustCallWithError(FfiConverterTypeCoreFfiError.INSTANCE, (ref UniffiRustCallStatus _status) =>
     _UniFFILib.uniffi_rocknroll_core_fn_method_meetingenginehandle_reconnect(thisPtr, FfiConverterString.INSTANCE.Lower(@sessionId), FfiConverterBoolean.INSTANCE.Lower(@automatic), ref _status)
+)));
+    }
+    
+    
+    /// <exception cref="CoreFfiException"></exception>
+    public FfiJoinDestination? ResolveCalendarEventInvitation(string? @url, string? @location, string? @notes, string? @title) {
+        return CallWithPointer(thisPtr => FfiConverterOptionalTypeFfiJoinDestination.INSTANCE.Lift(
+    _UniffiHelpers.RustCallWithError(FfiConverterTypeCoreFfiError.INSTANCE, (ref UniffiRustCallStatus _status) =>
+    _UniFFILib.uniffi_rocknroll_core_fn_method_meetingenginehandle_resolve_calendar_event_invitation(thisPtr, FfiConverterOptionalString.INSTANCE.Lower(@url), FfiConverterOptionalString.INSTANCE.Lower(@location), FfiConverterOptionalString.INSTANCE.Lower(@notes), FfiConverterOptionalString.INSTANCE.Lower(@title), ref _status)
 )));
     }
     
@@ -4832,6 +4944,14 @@ internal static class RocknrollCoreMethods {
         return FfiConverterString.INSTANCE.Lift(
     _UniffiHelpers.RustCallWithError(FfiConverterTypeCoreFfiError.INSTANCE, (ref UniffiRustCallStatus _status) =>
     _UniFFILib.uniffi_rocknroll_core_fn_func_decode_guest_password(FfiConverterString.INSTANCE.Lower(@encodedPsw), ref _status)
+));
+    }
+
+
+    public static string[] ExtractCalendarLinks(string? @url, string? @location, string? @notes, string? @title) {
+        return FfiConverterSequenceString.INSTANCE.Lift(
+    _UniffiHelpers.RustCall( (ref UniffiRustCallStatus _status) =>
+    _UniFFILib.uniffi_rocknroll_core_fn_func_extract_calendar_links(FfiConverterOptionalString.INSTANCE.Lower(@url), FfiConverterOptionalString.INSTANCE.Lower(@location), FfiConverterOptionalString.INSTANCE.Lower(@notes), FfiConverterOptionalString.INSTANCE.Lower(@title), ref _status)
 ));
     }
 

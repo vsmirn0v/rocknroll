@@ -339,6 +339,35 @@ public sealed class CoreBridge : IDisposable
         return sessionId;
     }
 
+    public IReadOnlyList<string> ExtractCalendarLinks(
+        string? url,
+        string? location,
+        string? notes,
+        string? title)
+    {
+        return RocknrollCoreMethods.ExtractCalendarLinks(url, location, notes, title).ToArray();
+    }
+
+    public (string Engine, string InvitationUrl, string RoomId, uint MaxNameScalars)? DetectMeetingDestination(string rawUrl)
+    {
+        var detected = Engine.DetectMeetingDestination(rawUrl);
+        return detected == null
+            ? null
+            : (detected.Engine.ToString(), detected.InvitationUrl, detected.RoomId, detected.DisplayNameMaxScalars);
+    }
+
+    public (string Engine, string InvitationUrl, string RoomId, uint MaxNameScalars)? ResolveCalendarEventInvitation(
+        string? url,
+        string? location,
+        string? notes,
+        string? title)
+    {
+        var resolved = Engine.ResolveCalendarEventInvitation(url, location, notes, title);
+        return resolved == null
+            ? null
+            : (resolved.Engine.ToString(), resolved.InvitationUrl, resolved.RoomId, resolved.DisplayNameMaxScalars);
+    }
+
     public (string Engine, string InvitationUrl, string RoomId, uint MaxNameScalars)? DetectJitsiDestination(string rawUrl)
     {
         var detected = Engine.DetectJitsiDestination(rawUrl);

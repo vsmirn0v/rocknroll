@@ -1,4 +1,5 @@
 pub mod adapters;
+pub mod calendar_discovery;
 pub mod engine;
 pub mod events;
 pub mod guest_bootstrap;
@@ -13,6 +14,7 @@ pub use adapters::{
     GuestAdapter, JitsiAdapter, ProviderAdapter, ProviderCapabilities, RockAdapter, TelemostAdapter,
     TrueConfAdapter,
 };
+pub use calendar_discovery::EngineDetector;
 pub use engine::{
     MediaIntent, MeetingSession, ReconnectKind, SessionError, SessionPhase, UniversalMeetingEngine,
 };

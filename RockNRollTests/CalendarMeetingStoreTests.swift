@@ -143,12 +143,32 @@ final class CalendarMeetingStoreTests: XCTestCase {
         override class func canInit(with request: URLRequest) -> Bool { true }
         override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
         override func startLoading() {
-            let trueconf = request.url?.host == "trueconf.example.test"
+            let host = request.url?.host ?? ""
+            let path = request.url?.path ?? ""
+            if host == "jitsi.example.test" {
+                let isConfig = path == "/config.js"
+                let js = "var config = { hosts: { domain: 'jitsi.example.test', muc: 'conference.jitsi.example.test' }, bosh: 'https://jitsi.example.test/http-bind' };"
+                let body = Data((isConfig ? js : "").utf8)
+                client?.urlProtocol(self, didReceive: HTTPURLResponse(url: request.url!, statusCode: isConfig ? 200 : 404,
+                    httpVersion: "HTTP/1.1", headerFields: ["Content-Type": isConfig ? "application/javascript" : "text/plain"])!, cacheStoragePolicy: .notAllowed)
+                client?.urlProtocol(self, didLoad: body); client?.urlProtocolDidFinishLoading(self)
+                return
+            }
+            if host == "subpath.example.test" {
+                let isConfig = path == "/jitsi/config.js"
+                let js = "var config = {}; config.hosts = {}; config.hosts.domain = 'meet.jitsi'; config.hosts.muc = 'muc.meet.jitsi'; config.websocket = 'wss://subpath.example.test/jitsi/xmpp-websocket';"
+                let body = Data((isConfig ? js : "").utf8)
+                client?.urlProtocol(self, didReceive: HTTPURLResponse(url: request.url!, statusCode: isConfig ? 200 : 404,
+                    httpVersion: "HTTP/1.1", headerFields: ["Content-Type": isConfig ? "application/javascript" : "text/plain"])!, cacheStoragePolicy: .notAllowed)
+                client?.urlProtocol(self, didLoad: body); client?.urlProtocolDidFinishLoading(self)
+                return
+            }
+            let trueconf = host == "trueconf.example.test"
             let data = Data((trueconf ?
                 "{\"conference\":{\"id\":\"team\",\"web_client_url\":\"https://trueconf.example.test/webrtc/team\",\"allow_guests\":true}}" :
                 "{\"fixture\":{\"serverUrl\":\"https://backend.example.test\"}}").utf8)
-            let status = request.url?.host == "unsupported.example.test" ||
-                (trueconf && request.url?.path != "/api/v4/conferences/team") ? 404 : 200
+            let status = host == "unsupported.example.test" ||
+                (trueconf && path != "/api/v4/conferences/team") ? 404 : 200
             client?.urlProtocol(self, didReceive: HTTPURLResponse(url: request.url!, statusCode: status,
                 httpVersion: "HTTP/1.1", headerFields: ["Content-Type": "application/json"])!, cacheStoragePolicy: .notAllowed)
             client?.urlProtocol(self, didLoad: data); client?.urlProtocolDidFinishLoading(self)
@@ -376,6 +396,38 @@ final class CalendarMeetingStoreTests: XCTestCase {
         let (store, _) = make(Reader(events: [grouped(groups)]))
         store.foregrounded(allowAutomaticJoin: false); try await ready(store)
         XCTAssertEqual(store.upcoming.first?.invitation, current)
+    }
+    func testLinkAgnosticCalendarResolvesUnseenJitsiRootAndSubpathLinks() async throws {
+        let rootJitsi = URL(string: "https://jitsi.example.test/DK5")!
+        let subpathJitsi = URL(string: "https://subpath.example.test/jitsi/test")!
+        let sameOriginDoc = URL(string: "https://subpath.example.test/docs/test")!
+        let unsupportedDoc = URL(string: "https://unsupported.example.test/agenda/q4")!
+
+        let rootGroups = CalendarLinkDiscovery.groups(
+            url: nil,
+            location: nil,
+            notes: "Agenda: \(unsupportedDoc.absoluteString)\nCall: \(rootJitsi.absoluteString)",
+            knownOrigins: [],
+            hintedHostFragments: []
+        )
+        let subpathGroups = CalendarLinkDiscovery.groups(
+            url: nil,
+            location: nil,
+            notes: "Spec: \(sameOriginDoc.absoluteString)\nCall: \(subpathJitsi.absoluteString)",
+            knownOrigins: [],
+            hintedHostFragments: []
+        )
+        let (store, _) = make(Reader(events: [
+            grouped(rootGroups, id: "jitsi-root"),
+            grouped(subpathGroups, id: "jitsi-subpath")
+        ]))
+        store.foregrounded(allowAutomaticJoin: false); try await ready(store)
+        let resolvedRoot = try XCTUnwrap(store.upcoming.first(where: { $0.id == "jitsi-root" }))
+        XCTAssertEqual(resolvedRoot.invitation, rootJitsi)
+        XCTAssertEqual(resolvedRoot.engine, .jitsi)
+        let resolvedSubpath = try XCTUnwrap(store.upcoming.first(where: { $0.id == "jitsi-subpath" }))
+        XCTAssertEqual(resolvedSubpath.invitation, subpathJitsi)
+        XCTAssertEqual(resolvedSubpath.engine, .jitsi)
     }
     func testUnlinkedUnsupportedAndGenuinelyAmbiguousEventsAreHidden() async throws {
         let current = URL(string: "https://meeting.example.test/current")!

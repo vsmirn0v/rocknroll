@@ -1,15 +1,16 @@
 use chrono::Utc;
 use rocknroll_domain::{
-    compute_viewport_subscriptions, decode_invitation_password, JitsiTarget, JoinDestination,
-    MeetingEngineKind, MeetingInputPolicy, NoteThreeWayMerger, ReactionSendGate, ReactionSource,
-    RoomChatPacket, RosterOrderCache, RosterParticipantInput, SyncVersion,
+    compute_viewport_subscriptions, decode_invitation_password, extract_calendar_links as domain_extract_calendar_links,
+    JitsiTarget, JoinDestination, JoinTarget, MeetingEngineKind, MeetingInputPolicy, NoteThreeWayMerger,
+    ReactionSendGate, ReactionSource, RoomChatPacket, RosterOrderCache, RosterParticipantInput,
+    SyncVersion,
 };
 use rocknroll_library::{folded, MeetingLibraryStore, MeetingSessionRecord};
 use rocknroll_media::ApplicationCaptureGate;
 #[cfg(feature = "livekit-webrtc")]
 use rocknroll_providers::{JamService, LiveKitRockSession};
 use rocknroll_providers::{
-    JitsiBootstrapService, JitsiLiveSession, ReconnectKind, UniversalMeetingEngine,
+    EngineDetector, JitsiBootstrapService, JitsiLiveSession, ReconnectKind, UniversalMeetingEngine,
 };
 use rocknroll_sync::{
     run_folder_sync_bounded, CloudZoneSession, SyncPolicyOutcome, SyncZoneKind,
@@ -26,6 +27,24 @@ uniffi::setup_scaffolding!();
 #[uniffi::export]
 pub fn is_livekit_webrtc_enabled() -> bool {
     rocknroll_media::is_livekit_webrtc_enabled()
+}
+
+#[uniffi::export]
+pub fn extract_calendar_links(
+    url: Option<String>,
+    location: Option<String>,
+    notes: Option<String>,
+    title: Option<String>,
+) -> Vec<String> {
+    domain_extract_calendar_links(
+        url.as_deref(),
+        location.as_deref(),
+        notes.as_deref(),
+        title.as_deref(),
+    )
+    .into_iter()
+    .map(|u| u.to_string())
+    .collect()
 }
 
 #[derive(Debug, Error, uniffi::Error)]
@@ -499,6 +518,37 @@ impl MeetingEngineHandle {
         } else {
             Ok(None)
         }
+    }
+
+    pub fn detect_meeting_destination(
+        &self,
+        raw_url: String,
+    ) -> Result<Option<FfiJoinDestination>, CoreFfiError> {
+        let Ok(target) = JoinTarget::parse(raw_url.trim(), None) else {
+            return Ok(None);
+        };
+        let resolved = self
+            .runtime
+            .block_on(EngineDetector::new().resolve_destination(&target.invitation_url));
+        Ok(resolved.map(Self::destination_to_ffi))
+    }
+
+    pub fn resolve_calendar_event_invitation(
+        &self,
+        url: Option<String>,
+        location: Option<String>,
+        notes: Option<String>,
+        title: Option<String>,
+    ) -> Result<Option<FfiJoinDestination>, CoreFfiError> {
+        let resolved = self.runtime.block_on(
+            EngineDetector::new().resolve_calendar_event_invitation(
+                url.as_deref(),
+                location.as_deref(),
+                notes.as_deref(),
+                title.as_deref(),
+            ),
+        );
+        Ok(resolved.map(Self::destination_to_ffi))
     }
 
     pub fn join_fresh(&self, raw_url: String) -> Result<String, CoreFfiError> {
@@ -1281,6 +1331,17 @@ impl MeetingEngineHandle {
 }
 
 impl MeetingEngineHandle {
+    fn destination_to_ffi(dest: JoinDestination) -> FfiJoinDestination {
+        let engine = dest.engine_kind();
+        let policy = MeetingInputPolicy::for_engine(engine);
+        FfiJoinDestination {
+            engine: engine.into(),
+            invitation_url: dest.invitation_url().to_string(),
+            room_id: dest.room_identifier().to_string(),
+            display_name_max_scalars: policy.maximum_name_scalars as u32,
+        }
+    }
+
     fn clear_session_media_state(&self, uuid: &Uuid) {
         self.local_frames.lock().unwrap().remove(uuid);
         self.local_participant_frames.lock().unwrap().remove(uuid);

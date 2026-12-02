@@ -301,19 +301,19 @@ public sealed partial class MainWindow : Window
                 }
                 catch
                 {
-                    var jitsiFallback = _core.DetectJitsiDestination(rawUrl);
-                    if (!jitsiFallback.HasValue)
+                    var fallback = _core.DetectMeetingDestination(rawUrl);
+                    if (!fallback.HasValue)
                     {
                         throw;
                     }
-                    parsed = jitsiFallback.Value;
+                    parsed = fallback.Value;
                 }
                 if (parsed.Engine == "Guest")
                 {
-                    var jitsi = _core.DetectJitsiDestination(parsed.InvitationUrl);
-                    if (jitsi.HasValue)
+                    var detected = _core.DetectMeetingDestination(parsed.InvitationUrl);
+                    if (detected.HasValue)
                     {
-                        parsed = jitsi.Value;
+                        parsed = detected.Value;
                     }
                 }
 

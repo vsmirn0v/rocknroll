@@ -46,6 +46,26 @@ public sealed class CoreInteropTests
         Assert.Contains("Jitsi", Enum.GetNames<FfiEngineKind>());
         using var bridge = new CoreBridge();
         Assert.Throws<CoreFfiException.InvalidInput>(() => bridge.JoinJitsiLive("not a valid url", "Win"));
+
+        var links = bridge.ExtractCalendarLinks(
+            null,
+            "Join https://jitsi.speechpro.com/DK5.",
+            "Deck: https://cdn.example.org/slides.pdf\nRoom: https://kachat.app/jitsi/test",
+            "Planning"
+        );
+        Assert.Equal(
+            ["https://jitsi.speechpro.com/DK5", "https://kachat.app/jitsi/test"],
+            links
+        );
+
+        var resolvedTelemost = bridge.ResolveCalendarEventInvitation(
+            null,
+            "https://telemost.yandex.ru/j/12345678901234",
+            "Notes only",
+            "Sync"
+        );
+        Assert.NotNull(resolvedTelemost);
+        Assert.Equal("Telemost", resolvedTelemost!.Value.Engine);
     }
 
     [Fact]

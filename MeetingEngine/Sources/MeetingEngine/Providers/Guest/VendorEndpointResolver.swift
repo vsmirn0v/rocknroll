@@ -2,7 +2,8 @@ import ConferenceCore
 import Foundation
 
 public enum VendorEndpointResolver {
-    public static let calendarHostHints = ["jazz", "rock"]
+    /// Calendar link discovery is host-agnostic; `MeetingEngineDetector` verifies protocol support.
+    public static let calendarHostHints: [String] = []
     public static let calendarNativeSchemes: Set<String> = ["conferenceguest", "jcp", "jazz"]
     private static let session = URLSession(configuration: .ephemeral,
                                             delegate: SiteTLSDelegate.shared, delegateQueue: nil)

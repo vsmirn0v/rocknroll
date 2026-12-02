@@ -31,15 +31,47 @@ final class CalendarMeetingsTests: XCTestCase {
     func testURLsUseFormalHostsAndExplicitAliasesRatherThanTitleWords() {
         let found = CalendarLinkDiscovery.links(url: nil,
             location: "https://meet.example.test/team?psw=fixture",
-            notes: "https://unknown.test/doc https://wrong.test/room?jazz=anything conf.com",
-            knownOrigins: ["https://meet.example.test"], hintedHostFragments: ["jazz", "rock"], aliases: ["conf.com": url])
-        XCTAssertEqual(Set(found), [URL(string: "https://meet.example.test/team?psw=fixture")!, url])
+            notes: "https://unknown.test/doc https://wrong.test/room?jazz=anything https://files.example.test/slides.pdf http://insecure.test/room https://bare.example.test/ conf.com",
+            knownOrigins: ["https://meet.example.test"], hintedHostFragments: [], aliases: ["conf.com": url])
+        XCTAssertEqual(found, [
+            URL(string: "https://meet.example.test/team?psw=fixture")!,
+            url,
+            URL(string: "https://unknown.test/doc")!,
+            URL(string: "https://wrong.test/room?jazz=anything")!
+        ])
         XCTAssertTrue(CalendarLinkDiscovery.links(url: nil, location: "Planning, Sync and Board Room",
-            notes: nil, knownOrigins: [], hintedHostFragments: ["jazz", "rock"]).isEmpty)
+            notes: nil, knownOrigins: [], hintedHostFragments: []).isEmpty)
         XCTAssertEqual(CalendarLinkDiscovery.links(url: URL(string: "https://custom.test/room"), location: nil,
             notes: nil, knownOrigins: [], hintedHostFragments: []).count, 1)
         XCTAssertEqual(CalendarLinkDiscovery.links(url: url, location: url.absoluteString,
             notes: "conf.com", knownOrigins: [], hintedHostFragments: [], aliases: ["conf.com": url]).count, 1)
+    }
+
+    func testCalendarDiscoveryIsLinkAgnosticForUnseenJitsiRootAndSubpathLinks() {
+        let rootJitsi = URL(string: "https://jitsi.speechpro.com/DK5")!
+        let subpathJitsi = URL(string: "https://kachat.app/jitsi/test")!
+        let docLink = URL(string: "https://docs.example.org/agenda/q4")!
+
+        let rootGroups = CalendarLinkDiscovery.groups(
+            url: nil,
+            location: "Join call: \(rootJitsi.absoluteString)",
+            notes: "Agenda: \(docLink.absoluteString)\nSlides: https://cdn.example.org/deck.pdf",
+            knownOrigins: [],
+            hintedHostFragments: []
+        )
+        XCTAssertEqual(rootGroups.map(\.source), [.location, .notes])
+        XCTAssertEqual(rootGroups[0].links, [rootJitsi])
+        XCTAssertEqual(rootGroups[1].links, [docLink])
+
+        let subpathGroups = CalendarLinkDiscovery.groups(
+            url: nil,
+            location: nil,
+            notes: "Reference: \(docLink.absoluteString)\nVideo: \(subpathJitsi.absoluteString)",
+            knownOrigins: [],
+            hintedHostFragments: []
+        )
+        XCTAssertEqual(subpathGroups.map(\.source), [.notes])
+        XCTAssertEqual(subpathGroups[0].links, [docLink, subpathJitsi])
     }
     func testRoomIdentityIgnoresCredentialRotationAndGuestPathShape() {
         XCTAssertEqual(MeetingRoomIdentity(url), MeetingRoomIdentity(URL(string: "https://MEET.example.test:443/team?psw=two")!))

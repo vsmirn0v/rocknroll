@@ -587,19 +587,29 @@ final class CalendarMeetingStore: ObservableObject {
     private func probeKey(_ url: URL) -> URL {
         if (try? TrueConfTarget.parse(url.absoluteString)) != nil { return url }
         if (try? JamTarget.parseCompatibleInvitation(url.absoluteString)) != nil { return url }
+        if let jitsi = try? JitsiTarget.parse(url.absoluteString), !jitsi.basePath.isEmpty {
+            return jitsi.configBaseURL
+        }
         return (try? JoinTarget.parse(url.absoluteString))?.originURL ?? url
     }
     private func probe(_ invitations: [URL]) async -> [URL: MeetingEngineDetection] {
         var unique: [URL: URL] = [:]
-        for url in invitations { unique[probeKey(url)] = url }
-        let requests = Array(unique.sorted { $0.key.absoluteString < $1.key.absoluteString }.prefix(32))
+        var orderedKeys: [URL] = []
+        for url in invitations {
+            let key = probeKey(url)
+            if unique[key] == nil {
+                unique[key] = url
+                orderedKeys.append(key)
+            }
+        }
+        let requests = orderedKeys.prefix(64).compactMap { key in unique[key].map { (key, $0) } }
         let detector = self.detector
         return await withTaskGroup(of: (URL, MeetingEngineDetection).self) { group in
             var iterator = requests.makeIterator()
-            func add(_ entry: (key: URL, value: URL)) {
-                group.addTask { (entry.key, (try? await detector.detect(entry.value)) ?? .unknown) }
+            func add(_ entry: (URL, URL)) {
+                group.addTask { (entry.0, (try? await detector.detect(entry.1)) ?? .unknown) }
             }
-            for _ in 0..<4 { if let entry = iterator.next() { add(entry) } }
+            for _ in 0..<8 { if let entry = iterator.next() { add(entry) } }
             var result: [URL: MeetingEngineDetection] = [:]
             while let entry = await group.next() {
                 result[entry.0] = entry.1
@@ -714,19 +724,40 @@ final class CalendarMeetingStore: ObservableObject {
         armedAfter = clock()
         refresh(requestPermission: true)
     }
+    private struct CandidateDeduplicationKey: Hashable {
+        let identity: MeetingRoomIdentity
+        let probeKey: URL
+    }
+
     private func resolveInvitations(_ rawMeetings: [CalendarMeeting]) async -> [CalendarMeeting] {
         var incoming = rawMeetings
         let candidateGroups = incoming.map { meeting -> [[URL]] in
             if let bound = state.bindings[meeting.id] ?? state.bindings[meeting.seriesID] { return [[bound]] }
-            var seen: Set<MeetingRoomIdentity> = []
+            var seen: Set<CandidateDeduplicationKey> = []
             return meeting.linkGroups.map { group in
-                group.links.compactMap(invitationNormalizer).filter {
-                    guard let key = MeetingRoomIdentity($0) else { return false }
-                    return seen.insert(key).inserted
+                group.links.compactMap(invitationNormalizer).filter { url in
+                    guard let identity = MeetingRoomIdentity(url) else { return false }
+                    return seen.insert(CandidateDeduplicationKey(identity: identity, probeKey: probeKey(url))).inserted
                 }
             }
         }
-        let proofs = await probe(candidateGroups.flatMap { $0.flatMap { $0 } })
+        let currentNow = clock()
+        let prioritizedIndices = incoming.indices.sorted { lhs, rhs in
+            let leftUpcoming = incoming[lhs].end > currentNow
+            let rightUpcoming = incoming[rhs].end > currentNow
+            if leftUpcoming != rightUpcoming { return leftUpcoming }
+            if leftUpcoming {
+                return (incoming[lhs].start, incoming[lhs].id) < (incoming[rhs].start, incoming[rhs].id)
+            }
+            return (incoming[lhs].start, incoming[lhs].id) > (incoming[rhs].start, incoming[rhs].id)
+        }
+        var prioritizedCandidates: [URL] = []
+        for idx in prioritizedIndices {
+            for group in candidateGroups[idx] {
+                prioritizedCandidates.append(contentsOf: group)
+            }
+        }
+        let proofs = await probe(prioritizedCandidates)
         guard !Task.isCancelled else { return incoming }
         for index in incoming.indices {
             for group in candidateGroups[index] {
@@ -763,7 +794,7 @@ final class CalendarMeetingStore: ObservableObject {
                 }
             }
         }
-        return incoming
+        return incoming.filter { !$0.allDay || $0.hasResolvedInvitation || $0.requiresChoice }
     }
     func bind(_ meeting: CalendarMeeting, to url: URL, series: Bool) {
         guard let url = invitationNormalizer(url) else { return }

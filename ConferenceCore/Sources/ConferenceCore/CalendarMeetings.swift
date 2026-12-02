@@ -247,10 +247,19 @@ public enum CalendarAutoJoinPolicy {
 
 public enum CalendarLinkDiscovery {
     private static let linkDetector = try? NSDataDetector(types: NSTextCheckingResult.CheckingType.link.rawValue)
+    private static let ignoredStaticFileExtensions: Set<String> = [
+        "png", "jpg", "jpeg", "gif", "webp", "svg", "ico", "bmp", "heic", "tiff",
+        "pdf", "zip", "gz", "tgz", "tar", "rar", "7z", "dmg", "pkg", "exe", "msi",
+        "mp3", "mp4", "mov", "m4v", "m4a", "wav", "ogg", "webm", "avi", "mkv",
+        "css", "js", "mjs", "map", "json", "xml", "ics", "vcf", "csv", "txt", "md",
+        "doc", "docx", "xls", "xlsx", "ppt", "pptx", "key", "pages", "numbers"
+    ]
 
     /// Formal URLs only; event-title words never identify a room.
+    /// Link extraction is engine- and host-agnostic: all formal HTTPS room URLs are returned
+    /// so `MeetingEngineDetector` can verify whether the target speaks a supported protocol.
     public static func links(url: URL?, location: String?, notes: String?,
-                             knownOrigins: Set<String>, hintedHostFragments: [String],
+                             knownOrigins: Set<String> = [], hintedHostFragments: [String] = [],
                              aliases: [String: URL] = [:], title: String? = nil,
                              nativeSchemes: Set<String> = []) -> [URL] {
         groups(url: url, location: location, notes: notes, knownOrigins: knownOrigins,
@@ -259,36 +268,52 @@ public enum CalendarLinkDiscovery {
     }
 
     public static func groups(url: URL?, location: String?, notes: String?,
-                              knownOrigins: Set<String>, hintedHostFragments: [String],
+                              knownOrigins: Set<String> = [], hintedHostFragments: [String] = [],
                               aliases: [String: URL] = [:], title: String? = nil,
                               nativeSchemes: Set<String> = []) -> [CalendarLinkGroup] {
         let detector = linkDetector
+        let normalizedOrigins = Set(knownOrigins.map { $0.lowercased() })
+        let normalizedHints = hintedHostFragments.map { $0.lowercased() }.filter { !$0.isEmpty }
         func extract(_ field: String?) -> [URL] {
             guard let field else { return [] }
             let text = String(field.prefix(32_768))
             return (detector?.matches(in: text, range: NSRange(text.startIndex..., in: text)) ?? []).compactMap(\.url)
+        }
+        func isStaticAssetURL(_ candidate: URL) -> Bool {
+            let ext = candidate.pathExtension.lowercased()
+            return !ext.isEmpty && ignoredStaticFileExtensions.contains(ext)
         }
         let fields: [(CalendarLinkGroup.Source, [URL])] = [
             (.eventURL, url.map { [$0] } ?? []), (.location, extract(location)),
             (.notes, extract(notes)), (.title, extract(title))]
         var seen: Set<URL> = []
         var resolved: Set<URL> = []
-        func accept(_ candidate: URL) -> URL? {
+        func accept(_ candidate: URL) -> (url: URL, priority: Int)? {
             guard seen.insert(candidate).inserted else { return nil }
-            if (try? TelemostTarget.parse(candidate.absoluteString)) != nil { return candidate }
-            if (try? TrueConfTarget.parse(candidate.absoluteString)) != nil { return candidate }
-            if let scheme = candidate.scheme?.lowercased(), nativeSchemes.contains(scheme) { return candidate }
+            if (try? TelemostTarget.parse(candidate.absoluteString)) != nil { return (candidate, 0) }
+            if (try? TrueConfTarget.parse(candidate.absoluteString)) != nil { return (candidate, 0) }
+            if let scheme = candidate.scheme?.lowercased(), nativeSchemes.contains(scheme) { return (candidate, 0) }
             if let host = candidate.host?.lowercased(), let bound = aliases[host],
-               candidate.path.isEmpty || candidate.path == "/", candidate.query == nil { return bound }
-            if candidate == url { return candidate.scheme?.lowercased() == "https" ? candidate : nil }
-            guard let target = try? JoinTarget.parse(candidate.absoluteString), let host = target.originURL.host?.lowercased() else { return nil }
-            return knownOrigins.contains(target.originURL.absoluteString.lowercased()) ||
-                hintedHostFragments.contains(where: { host.contains($0.lowercased()) }) ? candidate : nil
+               candidate.path.isEmpty || candidate.path == "/", candidate.query == nil { return (bound, 0) }
+            if candidate == url {
+                guard candidate.scheme?.lowercased() == "https", !isStaticAssetURL(candidate) else { return nil }
+                return (candidate, 0)
+            }
+            guard !isStaticAssetURL(candidate),
+                  let target = try? JoinTarget.parse(candidate.absoluteString),
+                  let host = target.originURL.host?.lowercased() else { return nil }
+            let isKnown = normalizedOrigins.contains(target.originURL.absoluteString.lowercased()) ||
+                normalizedHints.contains(where: { host.contains($0) })
+            return (candidate, isKnown ? 0 : 1)
         }
         var result: [CalendarLinkGroup] = []
+        let maxLinksPerEvent = 12
         for (source, candidates) in fields {
-            let links = Array(candidates.compactMap(accept).filter { resolved.insert($0).inserted }
-                .prefix(max(0, 8 - result.reduce(0) { $0 + $1.links.count })))
+            let remaining = max(0, maxLinksPerEvent - result.reduce(0) { $0 + $1.links.count })
+            guard remaining > 0 else { break }
+            let accepted = candidates.compactMap(accept)
+            let prioritized = accepted.filter { $0.priority == 0 } + accepted.filter { $0.priority != 0 }
+            let links = Array(prioritized.map(\.url).filter { resolved.insert($0).inserted }.prefix(remaining))
             if !links.isEmpty { result.append(.init(source: source, links: links)) }
         }
         return result
