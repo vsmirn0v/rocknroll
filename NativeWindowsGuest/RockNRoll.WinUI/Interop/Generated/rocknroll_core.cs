@@ -867,6 +867,26 @@ static class _UniFFILib {
     
     
     
+    
+    
+    
+    
+    
+    
+    
+    
+    
+    
+    
+    
+    
+    
+    
+    
+    
+    
+    
+    
 
     static _UniFFILib() {
         _UniFFILib.uniffiCheckContractApiVersion();
@@ -1102,7 +1122,51 @@ static class _UniFFILib {
     [DllImport("rocknroll_core", CallingConvention = CallingConvention.Cdecl)]
     public static extern
 #endif
+     RustBuffer uniffi_rocknroll_core_fn_method_meetingenginehandle_detect_jitsi_destination(ulong @ptr,RustBuffer @rawUrl,ref UniffiRustCallStatus _uniffi_out_err
+    );
+
+    #if NET8_0_OR_GREATER
+    [LibraryImport("rocknroll_core")]
+    [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
+    public static partial
+#else
+    [DllImport("rocknroll_core", CallingConvention = CallingConvention.Cdecl)]
+    public static extern
+#endif
+     RustBuffer uniffi_rocknroll_core_fn_method_meetingenginehandle_drain_chat_messages(ulong @ptr,RustBuffer @sessionId,ref UniffiRustCallStatus _uniffi_out_err
+    );
+
+    #if NET8_0_OR_GREATER
+    [LibraryImport("rocknroll_core")]
+    [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
+    public static partial
+#else
+    [DllImport("rocknroll_core", CallingConvention = CallingConvention.Cdecl)]
+    public static extern
+#endif
+     RustBuffer uniffi_rocknroll_core_fn_method_meetingenginehandle_drain_reactions(ulong @ptr,RustBuffer @sessionId,ref UniffiRustCallStatus _uniffi_out_err
+    );
+
+    #if NET8_0_OR_GREATER
+    [LibraryImport("rocknroll_core")]
+    [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
+    public static partial
+#else
+    [DllImport("rocknroll_core", CallingConvention = CallingConvention.Cdecl)]
+    public static extern
+#endif
      RustBuffer uniffi_rocknroll_core_fn_method_meetingenginehandle_join_fresh(ulong @ptr,RustBuffer @rawUrl,ref UniffiRustCallStatus _uniffi_out_err
+    );
+
+    #if NET8_0_OR_GREATER
+    [LibraryImport("rocknroll_core")]
+    [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
+    public static partial
+#else
+    [DllImport("rocknroll_core", CallingConvention = CallingConvention.Cdecl)]
+    public static extern
+#endif
+     RustBuffer uniffi_rocknroll_core_fn_method_meetingenginehandle_join_jitsi_live(ulong @ptr,RustBuffer @rawUrl,RustBuffer @displayName,ref UniffiRustCallStatus _uniffi_out_err
     );
 
     #if NET8_0_OR_GREATER
@@ -1168,6 +1232,28 @@ static class _UniFFILib {
     [DllImport("rocknroll_core", CallingConvention = CallingConvention.Cdecl)]
     public static extern
 #endif
+     RustBuffer uniffi_rocknroll_core_fn_method_meetingenginehandle_poll_participant_video_frames(ulong @ptr,RustBuffer @sessionId,ulong @afterSequence,RustBuffer @subscribedIds,ref UniffiRustCallStatus _uniffi_out_err
+    );
+
+    #if NET8_0_OR_GREATER
+    [LibraryImport("rocknroll_core")]
+    [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
+    public static partial
+#else
+    [DllImport("rocknroll_core", CallingConvention = CallingConvention.Cdecl)]
+    public static extern
+#endif
+     void uniffi_rocknroll_core_fn_method_meetingenginehandle_push_camera_i420(ulong @ptr,RustBuffer @sessionId,RustBuffer @y,RustBuffer @u,RustBuffer @v,uint @yStride,uint @uStride,uint @vStride,uint @width,uint @height,ref UniffiRustCallStatus _uniffi_out_err
+    );
+
+    #if NET8_0_OR_GREATER
+    [LibraryImport("rocknroll_core")]
+    [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
+    public static partial
+#else
+    [DllImport("rocknroll_core", CallingConvention = CallingConvention.Cdecl)]
+    public static extern
+#endif
      void uniffi_rocknroll_core_fn_method_meetingenginehandle_push_screen_share_i420(ulong @ptr,RustBuffer @sessionId,RustBuffer @y,RustBuffer @u,RustBuffer @v,uint @yStride,uint @uStride,uint @vStride,uint @width,uint @height,ref UniffiRustCallStatus _uniffi_out_err
     );
 
@@ -1190,7 +1276,40 @@ static class _UniFFILib {
     [DllImport("rocknroll_core", CallingConvention = CallingConvention.Cdecl)]
     public static extern
 #endif
+     RustBuffer uniffi_rocknroll_core_fn_method_meetingenginehandle_send_chat_message(ulong @ptr,RustBuffer @sessionId,RustBuffer @senderName,RustBuffer @text,ref UniffiRustCallStatus _uniffi_out_err
+    );
+
+    #if NET8_0_OR_GREATER
+    [LibraryImport("rocknroll_core")]
+    [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
+    public static partial
+#else
+    [DllImport("rocknroll_core", CallingConvention = CallingConvention.Cdecl)]
+    public static extern
+#endif
+     sbyte uniffi_rocknroll_core_fn_method_meetingenginehandle_send_reaction(ulong @ptr,RustBuffer @sessionId,RustBuffer @senderName,RustBuffer @reaction,double @nowSec,ref UniffiRustCallStatus _uniffi_out_err
+    );
+
+    #if NET8_0_OR_GREATER
+    [LibraryImport("rocknroll_core")]
+    [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
+    public static partial
+#else
+    [DllImport("rocknroll_core", CallingConvention = CallingConvention.Cdecl)]
+    public static extern
+#endif
      sbyte uniffi_rocknroll_core_fn_method_meetingenginehandle_set_microphone(ulong @ptr,RustBuffer @sessionId,sbyte @enabled,ref UniffiRustCallStatus _uniffi_out_err
+    );
+
+    #if NET8_0_OR_GREATER
+    [LibraryImport("rocknroll_core")]
+    [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
+    public static partial
+#else
+    [DllImport("rocknroll_core", CallingConvention = CallingConvention.Cdecl)]
+    public static extern
+#endif
+     void uniffi_rocknroll_core_fn_method_meetingenginehandle_start_camera(ulong @ptr,RustBuffer @sessionId,uint @width,uint @height,ref UniffiRustCallStatus _uniffi_out_err
     );
 
     #if NET8_0_OR_GREATER
@@ -1213,6 +1332,17 @@ static class _UniFFILib {
     public static extern
 #endif
      void uniffi_rocknroll_core_fn_method_meetingenginehandle_start_screen_share(ulong @ptr,RustBuffer @sessionId,uint @width,uint @height,ref UniffiRustCallStatus _uniffi_out_err
+    );
+
+    #if NET8_0_OR_GREATER
+    [LibraryImport("rocknroll_core")]
+    [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
+    public static partial
+#else
+    [DllImport("rocknroll_core", CallingConvention = CallingConvention.Cdecl)]
+    public static extern
+#endif
+     void uniffi_rocknroll_core_fn_method_meetingenginehandle_stop_camera(ulong @ptr,RustBuffer @sessionId,ref UniffiRustCallStatus _uniffi_out_err
     );
 
     #if NET8_0_OR_GREATER
@@ -2070,7 +2200,51 @@ static class _UniFFILib {
     [DllImport("rocknroll_core", CallingConvention = CallingConvention.Cdecl)]
     public static extern
 #endif
+     ushort uniffi_rocknroll_core_checksum_method_meetingenginehandle_detect_jitsi_destination(
+    );
+
+    #if NET8_0_OR_GREATER
+    [LibraryImport("rocknroll_core")]
+    [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
+    public static partial
+#else
+    [DllImport("rocknroll_core", CallingConvention = CallingConvention.Cdecl)]
+    public static extern
+#endif
+     ushort uniffi_rocknroll_core_checksum_method_meetingenginehandle_drain_chat_messages(
+    );
+
+    #if NET8_0_OR_GREATER
+    [LibraryImport("rocknroll_core")]
+    [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
+    public static partial
+#else
+    [DllImport("rocknroll_core", CallingConvention = CallingConvention.Cdecl)]
+    public static extern
+#endif
+     ushort uniffi_rocknroll_core_checksum_method_meetingenginehandle_drain_reactions(
+    );
+
+    #if NET8_0_OR_GREATER
+    [LibraryImport("rocknroll_core")]
+    [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
+    public static partial
+#else
+    [DllImport("rocknroll_core", CallingConvention = CallingConvention.Cdecl)]
+    public static extern
+#endif
      ushort uniffi_rocknroll_core_checksum_method_meetingenginehandle_join_fresh(
+    );
+
+    #if NET8_0_OR_GREATER
+    [LibraryImport("rocknroll_core")]
+    [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
+    public static partial
+#else
+    [DllImport("rocknroll_core", CallingConvention = CallingConvention.Cdecl)]
+    public static extern
+#endif
+     ushort uniffi_rocknroll_core_checksum_method_meetingenginehandle_join_jitsi_live(
     );
 
     #if NET8_0_OR_GREATER
@@ -2136,6 +2310,28 @@ static class _UniFFILib {
     [DllImport("rocknroll_core", CallingConvention = CallingConvention.Cdecl)]
     public static extern
 #endif
+     ushort uniffi_rocknroll_core_checksum_method_meetingenginehandle_poll_participant_video_frames(
+    );
+
+    #if NET8_0_OR_GREATER
+    [LibraryImport("rocknroll_core")]
+    [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
+    public static partial
+#else
+    [DllImport("rocknroll_core", CallingConvention = CallingConvention.Cdecl)]
+    public static extern
+#endif
+     ushort uniffi_rocknroll_core_checksum_method_meetingenginehandle_push_camera_i420(
+    );
+
+    #if NET8_0_OR_GREATER
+    [LibraryImport("rocknroll_core")]
+    [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
+    public static partial
+#else
+    [DllImport("rocknroll_core", CallingConvention = CallingConvention.Cdecl)]
+    public static extern
+#endif
      ushort uniffi_rocknroll_core_checksum_method_meetingenginehandle_push_screen_share_i420(
     );
 
@@ -2158,7 +2354,40 @@ static class _UniFFILib {
     [DllImport("rocknroll_core", CallingConvention = CallingConvention.Cdecl)]
     public static extern
 #endif
+     ushort uniffi_rocknroll_core_checksum_method_meetingenginehandle_send_chat_message(
+    );
+
+    #if NET8_0_OR_GREATER
+    [LibraryImport("rocknroll_core")]
+    [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
+    public static partial
+#else
+    [DllImport("rocknroll_core", CallingConvention = CallingConvention.Cdecl)]
+    public static extern
+#endif
+     ushort uniffi_rocknroll_core_checksum_method_meetingenginehandle_send_reaction(
+    );
+
+    #if NET8_0_OR_GREATER
+    [LibraryImport("rocknroll_core")]
+    [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
+    public static partial
+#else
+    [DllImport("rocknroll_core", CallingConvention = CallingConvention.Cdecl)]
+    public static extern
+#endif
      ushort uniffi_rocknroll_core_checksum_method_meetingenginehandle_set_microphone(
+    );
+
+    #if NET8_0_OR_GREATER
+    [LibraryImport("rocknroll_core")]
+    [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
+    public static partial
+#else
+    [DllImport("rocknroll_core", CallingConvention = CallingConvention.Cdecl)]
+    public static extern
+#endif
+     ushort uniffi_rocknroll_core_checksum_method_meetingenginehandle_start_camera(
     );
 
     #if NET8_0_OR_GREATER
@@ -2181,6 +2410,17 @@ static class _UniFFILib {
     public static extern
 #endif
      ushort uniffi_rocknroll_core_checksum_method_meetingenginehandle_start_screen_share(
+    );
+
+    #if NET8_0_OR_GREATER
+    [LibraryImport("rocknroll_core")]
+    [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
+    public static partial
+#else
+    [DllImport("rocknroll_core", CallingConvention = CallingConvention.Cdecl)]
+    public static extern
+#endif
+     ushort uniffi_rocknroll_core_checksum_method_meetingenginehandle_stop_camera(
     );
 
     #if NET8_0_OR_GREATER
@@ -2361,9 +2601,33 @@ static class _UniFFILib {
             }
         }
         {
+            var checksum = _UniFFILib.uniffi_rocknroll_core_checksum_method_meetingenginehandle_detect_jitsi_destination();
+            if (checksum != 49729) {
+                throw new UniffiContractChecksumException($"uniffi.rocknroll_core: uniffi bindings expected function `uniffi_rocknroll_core_checksum_method_meetingenginehandle_detect_jitsi_destination` checksum `49729`, library returned `{checksum}`");
+            }
+        }
+        {
+            var checksum = _UniFFILib.uniffi_rocknroll_core_checksum_method_meetingenginehandle_drain_chat_messages();
+            if (checksum != 55367) {
+                throw new UniffiContractChecksumException($"uniffi.rocknroll_core: uniffi bindings expected function `uniffi_rocknroll_core_checksum_method_meetingenginehandle_drain_chat_messages` checksum `55367`, library returned `{checksum}`");
+            }
+        }
+        {
+            var checksum = _UniFFILib.uniffi_rocknroll_core_checksum_method_meetingenginehandle_drain_reactions();
+            if (checksum != 57290) {
+                throw new UniffiContractChecksumException($"uniffi.rocknroll_core: uniffi bindings expected function `uniffi_rocknroll_core_checksum_method_meetingenginehandle_drain_reactions` checksum `57290`, library returned `{checksum}`");
+            }
+        }
+        {
             var checksum = _UniFFILib.uniffi_rocknroll_core_checksum_method_meetingenginehandle_join_fresh();
             if (checksum != 14234) {
                 throw new UniffiContractChecksumException($"uniffi.rocknroll_core: uniffi bindings expected function `uniffi_rocknroll_core_checksum_method_meetingenginehandle_join_fresh` checksum `14234`, library returned `{checksum}`");
+            }
+        }
+        {
+            var checksum = _UniFFILib.uniffi_rocknroll_core_checksum_method_meetingenginehandle_join_jitsi_live();
+            if (checksum != 51073) {
+                throw new UniffiContractChecksumException($"uniffi.rocknroll_core: uniffi bindings expected function `uniffi_rocknroll_core_checksum_method_meetingenginehandle_join_jitsi_live` checksum `51073`, library returned `{checksum}`");
             }
         }
         {
@@ -2397,6 +2661,18 @@ static class _UniFFILib {
             }
         }
         {
+            var checksum = _UniFFILib.uniffi_rocknroll_core_checksum_method_meetingenginehandle_poll_participant_video_frames();
+            if (checksum != 27222) {
+                throw new UniffiContractChecksumException($"uniffi.rocknroll_core: uniffi bindings expected function `uniffi_rocknroll_core_checksum_method_meetingenginehandle_poll_participant_video_frames` checksum `27222`, library returned `{checksum}`");
+            }
+        }
+        {
+            var checksum = _UniFFILib.uniffi_rocknroll_core_checksum_method_meetingenginehandle_push_camera_i420();
+            if (checksum != 31362) {
+                throw new UniffiContractChecksumException($"uniffi.rocknroll_core: uniffi bindings expected function `uniffi_rocknroll_core_checksum_method_meetingenginehandle_push_camera_i420` checksum `31362`, library returned `{checksum}`");
+            }
+        }
+        {
             var checksum = _UniFFILib.uniffi_rocknroll_core_checksum_method_meetingenginehandle_push_screen_share_i420();
             if (checksum != 11925) {
                 throw new UniffiContractChecksumException($"uniffi.rocknroll_core: uniffi bindings expected function `uniffi_rocknroll_core_checksum_method_meetingenginehandle_push_screen_share_i420` checksum `11925`, library returned `{checksum}`");
@@ -2409,9 +2685,27 @@ static class _UniFFILib {
             }
         }
         {
+            var checksum = _UniFFILib.uniffi_rocknroll_core_checksum_method_meetingenginehandle_send_chat_message();
+            if (checksum != 35178) {
+                throw new UniffiContractChecksumException($"uniffi.rocknroll_core: uniffi bindings expected function `uniffi_rocknroll_core_checksum_method_meetingenginehandle_send_chat_message` checksum `35178`, library returned `{checksum}`");
+            }
+        }
+        {
+            var checksum = _UniFFILib.uniffi_rocknroll_core_checksum_method_meetingenginehandle_send_reaction();
+            if (checksum != 18826) {
+                throw new UniffiContractChecksumException($"uniffi.rocknroll_core: uniffi bindings expected function `uniffi_rocknroll_core_checksum_method_meetingenginehandle_send_reaction` checksum `18826`, library returned `{checksum}`");
+            }
+        }
+        {
             var checksum = _UniFFILib.uniffi_rocknroll_core_checksum_method_meetingenginehandle_set_microphone();
             if (checksum != 1799) {
                 throw new UniffiContractChecksumException($"uniffi.rocknroll_core: uniffi bindings expected function `uniffi_rocknroll_core_checksum_method_meetingenginehandle_set_microphone` checksum `1799`, library returned `{checksum}`");
+            }
+        }
+        {
+            var checksum = _UniFFILib.uniffi_rocknroll_core_checksum_method_meetingenginehandle_start_camera();
+            if (checksum != 6226) {
+                throw new UniffiContractChecksumException($"uniffi.rocknroll_core: uniffi bindings expected function `uniffi_rocknroll_core_checksum_method_meetingenginehandle_start_camera` checksum `6226`, library returned `{checksum}`");
             }
         }
         {
@@ -2424,6 +2718,12 @@ static class _UniFFILib {
             var checksum = _UniFFILib.uniffi_rocknroll_core_checksum_method_meetingenginehandle_start_screen_share();
             if (checksum != 39651) {
                 throw new UniffiContractChecksumException($"uniffi.rocknroll_core: uniffi bindings expected function `uniffi_rocknroll_core_checksum_method_meetingenginehandle_start_screen_share` checksum `39651`, library returned `{checksum}`");
+            }
+        }
+        {
+            var checksum = _UniFFILib.uniffi_rocknroll_core_checksum_method_meetingenginehandle_stop_camera();
+            if (checksum != 40400) {
+                throw new UniffiContractChecksumException($"uniffi.rocknroll_core: uniffi bindings expected function `uniffi_rocknroll_core_checksum_method_meetingenginehandle_stop_camera` checksum `40400`, library returned `{checksum}`");
             }
         }
         {
@@ -2539,6 +2839,32 @@ class FfiConverterInt64: FfiConverter<long, long> {
 
     public override void Write(long value, BigEndianStream stream) {
         stream.WriteLong(value);
+    }
+}
+
+
+
+class FfiConverterDouble: FfiConverter<double, double> {
+    public static FfiConverterDouble INSTANCE = new FfiConverterDouble();
+
+    public override double Lift(double value) {
+        return value;
+    }
+
+    public override double Read(BigEndianStream stream) {
+        return stream.ReadDouble();
+    }
+
+    public override double Lower(double value) {
+        return value;
+    }
+
+    public override int AllocationSize(double value) {
+        return 8;
+    }
+
+    public override void Write(double value, BigEndianStream stream) {
+        stream.WriteDouble(value);
     }
 }
 
@@ -3009,7 +3335,13 @@ class FfiConverterTypeLibraryHandle: FfiConverter<LibraryHandle, ulong> {
 internal interface IMeetingEngineHandle {
     FfiViewportPlan ComputeVideoSubscriptions(string[] @orderedIds, uint @pageStart, uint @pageSize, string? @focusedShareId, string? @focusedCameraId, string[] @sharingIds);
     /// <exception cref="CoreFfiException"></exception>
+    FfiJoinDestination? DetectJitsiDestination(string @rawUrl);
+    FfiChatMessage[] DrainChatMessages(string @sessionId);
+    FfiReactionEvent[] DrainReactions(string @sessionId);
+    /// <exception cref="CoreFfiException"></exception>
     string JoinFresh(string @rawUrl);
+    /// <exception cref="CoreFfiException"></exception>
+    string JoinJitsiLive(string @rawUrl, string @displayName);
     /// <exception cref="CoreFfiException"></exception>
     string JoinRockLive(string @rawUrl, string @displayName);
     /// <exception cref="CoreFfiException"></exception>
@@ -3017,16 +3349,27 @@ internal interface IMeetingEngineHandle {
     FfiLiveParticipant[] ListLiveParticipants(string @sessionId);
     string[] OrderParticipants(FfiParticipantInput[] @participants);
     FfiVideoFrame? PollLatestVideoFrame(string @sessionId, ulong @afterSequence);
+    FfiVideoFrame[] PollParticipantVideoFrames(string @sessionId, ulong @afterSequence, string[] @subscribedIds);
+    /// <exception cref="CoreFfiException"></exception>
+    void PushCameraI420(string @sessionId, byte[] @y, byte[] @u, byte[] @v, uint @yStride, uint @uStride, uint @vStride, uint @width, uint @height);
     /// <exception cref="CoreFfiException"></exception>
     void PushScreenShareI420(string @sessionId, byte[] @y, byte[] @u, byte[] @v, uint @yStride, uint @uStride, uint @vStride, uint @width, uint @height);
     /// <exception cref="CoreFfiException"></exception>
     bool Reconnect(string @sessionId, bool @automatic);
     /// <exception cref="CoreFfiException"></exception>
+    FfiChatMessage SendChatMessage(string @sessionId, string @senderName, string @text);
+    /// <exception cref="CoreFfiException"></exception>
+    bool SendReaction(string @sessionId, string @senderName, string @reaction, double @nowSec);
+    /// <exception cref="CoreFfiException"></exception>
     bool SetMicrophone(string @sessionId, bool @enabled);
+    /// <exception cref="CoreFfiException"></exception>
+    void StartCamera(string @sessionId, uint @width, uint @height);
     /// <exception cref="CoreFfiException"></exception>
     void StartInstantLeave(string @sessionId);
     /// <exception cref="CoreFfiException"></exception>
     void StartScreenShare(string @sessionId, uint @width, uint @height);
+    /// <exception cref="CoreFfiException"></exception>
+    void StopCamera(string @sessionId);
     /// <exception cref="CoreFfiException"></exception>
     void StopScreenShare(string @sessionId);
     string[] VisibleSessionIds();
@@ -3134,10 +3477,44 @@ internal class MeetingEngineHandle : IMeetingEngineHandle, IDisposable {
     
     
     /// <exception cref="CoreFfiException"></exception>
+    public FfiJoinDestination? DetectJitsiDestination(string @rawUrl) {
+        return CallWithPointer(thisPtr => FfiConverterOptionalTypeFfiJoinDestination.INSTANCE.Lift(
+    _UniffiHelpers.RustCallWithError(FfiConverterTypeCoreFfiError.INSTANCE, (ref UniffiRustCallStatus _status) =>
+    _UniFFILib.uniffi_rocknroll_core_fn_method_meetingenginehandle_detect_jitsi_destination(thisPtr, FfiConverterString.INSTANCE.Lower(@rawUrl), ref _status)
+)));
+    }
+    
+    
+    public FfiChatMessage[] DrainChatMessages(string @sessionId) {
+        return CallWithPointer(thisPtr => FfiConverterSequenceTypeFfiChatMessage.INSTANCE.Lift(
+    _UniffiHelpers.RustCall( (ref UniffiRustCallStatus _status) =>
+    _UniFFILib.uniffi_rocknroll_core_fn_method_meetingenginehandle_drain_chat_messages(thisPtr, FfiConverterString.INSTANCE.Lower(@sessionId), ref _status)
+)));
+    }
+    
+    
+    public FfiReactionEvent[] DrainReactions(string @sessionId) {
+        return CallWithPointer(thisPtr => FfiConverterSequenceTypeFfiReactionEvent.INSTANCE.Lift(
+    _UniffiHelpers.RustCall( (ref UniffiRustCallStatus _status) =>
+    _UniFFILib.uniffi_rocknroll_core_fn_method_meetingenginehandle_drain_reactions(thisPtr, FfiConverterString.INSTANCE.Lower(@sessionId), ref _status)
+)));
+    }
+    
+    
+    /// <exception cref="CoreFfiException"></exception>
     public string JoinFresh(string @rawUrl) {
         return CallWithPointer(thisPtr => FfiConverterString.INSTANCE.Lift(
     _UniffiHelpers.RustCallWithError(FfiConverterTypeCoreFfiError.INSTANCE, (ref UniffiRustCallStatus _status) =>
     _UniFFILib.uniffi_rocknroll_core_fn_method_meetingenginehandle_join_fresh(thisPtr, FfiConverterString.INSTANCE.Lower(@rawUrl), ref _status)
+)));
+    }
+    
+    
+    /// <exception cref="CoreFfiException"></exception>
+    public string JoinJitsiLive(string @rawUrl, string @displayName) {
+        return CallWithPointer(thisPtr => FfiConverterString.INSTANCE.Lift(
+    _UniffiHelpers.RustCallWithError(FfiConverterTypeCoreFfiError.INSTANCE, (ref UniffiRustCallStatus _status) =>
+    _UniFFILib.uniffi_rocknroll_core_fn_method_meetingenginehandle_join_jitsi_live(thisPtr, FfiConverterString.INSTANCE.Lower(@rawUrl), FfiConverterString.INSTANCE.Lower(@displayName), ref _status)
 )));
     }
     
@@ -3185,6 +3562,24 @@ internal class MeetingEngineHandle : IMeetingEngineHandle, IDisposable {
     }
     
     
+    public FfiVideoFrame[] PollParticipantVideoFrames(string @sessionId, ulong @afterSequence, string[] @subscribedIds) {
+        return CallWithPointer(thisPtr => FfiConverterSequenceTypeFfiVideoFrame.INSTANCE.Lift(
+    _UniffiHelpers.RustCall( (ref UniffiRustCallStatus _status) =>
+    _UniFFILib.uniffi_rocknroll_core_fn_method_meetingenginehandle_poll_participant_video_frames(thisPtr, FfiConverterString.INSTANCE.Lower(@sessionId), FfiConverterUInt64.INSTANCE.Lower(@afterSequence), FfiConverterSequenceString.INSTANCE.Lower(@subscribedIds), ref _status)
+)));
+    }
+    
+    
+    /// <exception cref="CoreFfiException"></exception>
+    public void PushCameraI420(string @sessionId, byte[] @y, byte[] @u, byte[] @v, uint @yStride, uint @uStride, uint @vStride, uint @width, uint @height) {
+        CallWithPointer(thisPtr =>
+    _UniffiHelpers.RustCallWithError(FfiConverterTypeCoreFfiError.INSTANCE, (ref UniffiRustCallStatus _status) =>
+    _UniFFILib.uniffi_rocknroll_core_fn_method_meetingenginehandle_push_camera_i420(thisPtr, FfiConverterString.INSTANCE.Lower(@sessionId), FfiConverterByteArray.INSTANCE.Lower(@y), FfiConverterByteArray.INSTANCE.Lower(@u), FfiConverterByteArray.INSTANCE.Lower(@v), FfiConverterUInt32.INSTANCE.Lower(@yStride), FfiConverterUInt32.INSTANCE.Lower(@uStride), FfiConverterUInt32.INSTANCE.Lower(@vStride), FfiConverterUInt32.INSTANCE.Lower(@width), FfiConverterUInt32.INSTANCE.Lower(@height), ref _status)
+));
+    }
+    
+    
+    
     /// <exception cref="CoreFfiException"></exception>
     public void PushScreenShareI420(string @sessionId, byte[] @y, byte[] @u, byte[] @v, uint @yStride, uint @uStride, uint @vStride, uint @width, uint @height) {
         CallWithPointer(thisPtr =>
@@ -3205,12 +3600,40 @@ internal class MeetingEngineHandle : IMeetingEngineHandle, IDisposable {
     
     
     /// <exception cref="CoreFfiException"></exception>
+    public FfiChatMessage SendChatMessage(string @sessionId, string @senderName, string @text) {
+        return CallWithPointer(thisPtr => FfiConverterTypeFfiChatMessage.INSTANCE.Lift(
+    _UniffiHelpers.RustCallWithError(FfiConverterTypeCoreFfiError.INSTANCE, (ref UniffiRustCallStatus _status) =>
+    _UniFFILib.uniffi_rocknroll_core_fn_method_meetingenginehandle_send_chat_message(thisPtr, FfiConverterString.INSTANCE.Lower(@sessionId), FfiConverterString.INSTANCE.Lower(@senderName), FfiConverterString.INSTANCE.Lower(@text), ref _status)
+)));
+    }
+    
+    
+    /// <exception cref="CoreFfiException"></exception>
+    public bool SendReaction(string @sessionId, string @senderName, string @reaction, double @nowSec) {
+        return CallWithPointer(thisPtr => FfiConverterBoolean.INSTANCE.Lift(
+    _UniffiHelpers.RustCallWithError(FfiConverterTypeCoreFfiError.INSTANCE, (ref UniffiRustCallStatus _status) =>
+    _UniFFILib.uniffi_rocknroll_core_fn_method_meetingenginehandle_send_reaction(thisPtr, FfiConverterString.INSTANCE.Lower(@sessionId), FfiConverterString.INSTANCE.Lower(@senderName), FfiConverterString.INSTANCE.Lower(@reaction), FfiConverterDouble.INSTANCE.Lower(@nowSec), ref _status)
+)));
+    }
+    
+    
+    /// <exception cref="CoreFfiException"></exception>
     public bool SetMicrophone(string @sessionId, bool @enabled) {
         return CallWithPointer(thisPtr => FfiConverterBoolean.INSTANCE.Lift(
     _UniffiHelpers.RustCallWithError(FfiConverterTypeCoreFfiError.INSTANCE, (ref UniffiRustCallStatus _status) =>
     _UniFFILib.uniffi_rocknroll_core_fn_method_meetingenginehandle_set_microphone(thisPtr, FfiConverterString.INSTANCE.Lower(@sessionId), FfiConverterBoolean.INSTANCE.Lower(@enabled), ref _status)
 )));
     }
+    
+    
+    /// <exception cref="CoreFfiException"></exception>
+    public void StartCamera(string @sessionId, uint @width, uint @height) {
+        CallWithPointer(thisPtr =>
+    _UniffiHelpers.RustCallWithError(FfiConverterTypeCoreFfiError.INSTANCE, (ref UniffiRustCallStatus _status) =>
+    _UniFFILib.uniffi_rocknroll_core_fn_method_meetingenginehandle_start_camera(thisPtr, FfiConverterString.INSTANCE.Lower(@sessionId), FfiConverterUInt32.INSTANCE.Lower(@width), FfiConverterUInt32.INSTANCE.Lower(@height), ref _status)
+));
+    }
+    
     
     
     /// <exception cref="CoreFfiException"></exception>
@@ -3228,6 +3651,16 @@ internal class MeetingEngineHandle : IMeetingEngineHandle, IDisposable {
         CallWithPointer(thisPtr =>
     _UniffiHelpers.RustCallWithError(FfiConverterTypeCoreFfiError.INSTANCE, (ref UniffiRustCallStatus _status) =>
     _UniFFILib.uniffi_rocknroll_core_fn_method_meetingenginehandle_start_screen_share(thisPtr, FfiConverterString.INSTANCE.Lower(@sessionId), FfiConverterUInt32.INSTANCE.Lower(@width), FfiConverterUInt32.INSTANCE.Lower(@height), ref _status)
+));
+    }
+    
+    
+    
+    /// <exception cref="CoreFfiException"></exception>
+    public void StopCamera(string @sessionId) {
+        CallWithPointer(thisPtr =>
+    _UniffiHelpers.RustCallWithError(FfiConverterTypeCoreFfiError.INSTANCE, (ref UniffiRustCallStatus _status) =>
+    _UniFFILib.uniffi_rocknroll_core_fn_method_meetingenginehandle_stop_camera(thisPtr, FfiConverterString.INSTANCE.Lower(@sessionId), ref _status)
 ));
     }
     
@@ -3276,6 +3709,48 @@ class FfiConverterTypeMeetingEngineHandle: FfiConverter<MeetingEngineHandle, ulo
 
     public override void Write(MeetingEngineHandle value, BigEndianStream stream) {
         stream.WriteULong(Lower(value));
+    }
+}
+
+
+
+internal record FfiChatMessage (
+    string Id, 
+    string SenderId, 
+    string SenderName, 
+    string Text, 
+    long TimestampMs
+) {
+}
+
+class FfiConverterTypeFfiChatMessage: FfiConverterRustBuffer<FfiChatMessage> {
+    public static FfiConverterTypeFfiChatMessage INSTANCE = new FfiConverterTypeFfiChatMessage();
+
+    public override FfiChatMessage Read(BigEndianStream stream) {
+        return new FfiChatMessage(
+            Id: FfiConverterString.INSTANCE.Read(stream),
+            SenderId: FfiConverterString.INSTANCE.Read(stream),
+            SenderName: FfiConverterString.INSTANCE.Read(stream),
+            Text: FfiConverterString.INSTANCE.Read(stream),
+            TimestampMs: FfiConverterInt64.INSTANCE.Read(stream)
+        );
+    }
+
+    public override int AllocationSize(FfiChatMessage value) {
+        return 0
+            + FfiConverterString.INSTANCE.AllocationSize(value.Id)
+            + FfiConverterString.INSTANCE.AllocationSize(value.SenderId)
+            + FfiConverterString.INSTANCE.AllocationSize(value.SenderName)
+            + FfiConverterString.INSTANCE.AllocationSize(value.Text)
+            + FfiConverterInt64.INSTANCE.AllocationSize(value.TimestampMs);
+    }
+
+    public override void Write(FfiChatMessage value, BigEndianStream stream) {
+            FfiConverterString.INSTANCE.Write(value.Id, stream);
+            FfiConverterString.INSTANCE.Write(value.SenderId, stream);
+            FfiConverterString.INSTANCE.Write(value.SenderName, stream);
+            FfiConverterString.INSTANCE.Write(value.Text, stream);
+            FfiConverterInt64.INSTANCE.Write(value.TimestampMs, stream);
     }
 }
 
@@ -3490,6 +3965,44 @@ class FfiConverterTypeFfiParticipantInput: FfiConverterRustBuffer<FfiParticipant
             FfiConverterBoolean.INSTANCE.Write(value.Speaking, stream);
             FfiConverterBoolean.INSTANCE.Write(value.HasVideo, stream);
             FfiConverterBoolean.INSTANCE.Write(value.IsSharing, stream);
+    }
+}
+
+
+
+internal record FfiReactionEvent (
+    string SenderId, 
+    string SenderName, 
+    string Reaction, 
+    long TimestampMs
+) {
+}
+
+class FfiConverterTypeFfiReactionEvent: FfiConverterRustBuffer<FfiReactionEvent> {
+    public static FfiConverterTypeFfiReactionEvent INSTANCE = new FfiConverterTypeFfiReactionEvent();
+
+    public override FfiReactionEvent Read(BigEndianStream stream) {
+        return new FfiReactionEvent(
+            SenderId: FfiConverterString.INSTANCE.Read(stream),
+            SenderName: FfiConverterString.INSTANCE.Read(stream),
+            Reaction: FfiConverterString.INSTANCE.Read(stream),
+            TimestampMs: FfiConverterInt64.INSTANCE.Read(stream)
+        );
+    }
+
+    public override int AllocationSize(FfiReactionEvent value) {
+        return 0
+            + FfiConverterString.INSTANCE.AllocationSize(value.SenderId)
+            + FfiConverterString.INSTANCE.AllocationSize(value.SenderName)
+            + FfiConverterString.INSTANCE.AllocationSize(value.Reaction)
+            + FfiConverterInt64.INSTANCE.AllocationSize(value.TimestampMs);
+    }
+
+    public override void Write(FfiReactionEvent value, BigEndianStream stream) {
+            FfiConverterString.INSTANCE.Write(value.SenderId, stream);
+            FfiConverterString.INSTANCE.Write(value.SenderName, stream);
+            FfiConverterString.INSTANCE.Write(value.Reaction, stream);
+            FfiConverterInt64.INSTANCE.Write(value.TimestampMs, stream);
     }
 }
 
@@ -3784,7 +4297,8 @@ internal enum FfiEngineKind: int {
     Guest,
     Community,
     Telemost,
-    Trueconf
+    Trueconf,
+    Jitsi
 }
 
 class FfiConverterTypeFfiEngineKind: FfiConverterRustBuffer<FfiEngineKind> {
@@ -3797,6 +4311,7 @@ class FfiConverterTypeFfiEngineKind: FfiConverterRustBuffer<FfiEngineKind> {
             case 2: return FfiEngineKind.Community;
             case 3: return FfiEngineKind.Telemost;
             case 4: return FfiEngineKind.Trueconf;
+            case 5: return FfiEngineKind.Jitsi;
             default: throw new InternalException(String.Format("invalid enum value '{0}' in FfiConverterTypeFfiEngineKind.Read()", value));
         }
     }
@@ -3811,6 +4326,7 @@ class FfiConverterTypeFfiEngineKind: FfiConverterRustBuffer<FfiEngineKind> {
             case FfiEngineKind.Community: stream.WriteInt(2); break;
             case FfiEngineKind.Telemost: stream.WriteInt(3); break;
             case FfiEngineKind.Trueconf: stream.WriteInt(4); break;
+            case FfiEngineKind.Jitsi: stream.WriteInt(5); break;
             default: throw new InternalException(String.Format("invalid enum value '{0}' in FfiConverterTypeFfiEngineKind.Write()", value));
         }
     }
@@ -3876,6 +4392,37 @@ class FfiConverterOptionalString: FfiConverterRustBuffer<string?> {
         } else {
             stream.WriteByte(1);
             FfiConverterString.INSTANCE.Write((string)value, stream);
+        }
+    }
+}
+
+
+
+
+class FfiConverterOptionalTypeFfiJoinDestination: FfiConverterRustBuffer<FfiJoinDestination?> {
+    public static FfiConverterOptionalTypeFfiJoinDestination INSTANCE = new FfiConverterOptionalTypeFfiJoinDestination();
+
+    public override FfiJoinDestination? Read(BigEndianStream stream) {
+        if (stream.ReadByte() == 0) {
+            return null;
+        }
+        return FfiConverterTypeFfiJoinDestination.INSTANCE.Read(stream);
+    }
+
+    public override int AllocationSize(FfiJoinDestination? value) {
+        if (value == null) {
+            return 1;
+        } else {
+            return 1 + FfiConverterTypeFfiJoinDestination.INSTANCE.AllocationSize((FfiJoinDestination)value);
+        }
+    }
+
+    public override void Write(FfiJoinDestination? value, BigEndianStream stream) {
+        if (value == null) {
+            stream.WriteByte(0);
+        } else {
+            stream.WriteByte(1);
+            FfiConverterTypeFfiJoinDestination.INSTANCE.Write((FfiJoinDestination)value, stream);
         }
     }
 }
@@ -3953,6 +4500,52 @@ class FfiConverterSequenceString: FfiConverterRustBuffer<string[]> {
 
         stream.WriteInt(value.Length);
         var writerFn = FfiConverterString.INSTANCE.Write;
+        value.ForEach(item => writerFn(item, stream));
+    }
+}
+
+
+
+
+class FfiConverterSequenceTypeFfiChatMessage: FfiConverterRustBuffer<FfiChatMessage[]> {
+    public static FfiConverterSequenceTypeFfiChatMessage INSTANCE = new FfiConverterSequenceTypeFfiChatMessage();
+
+    public override FfiChatMessage[]  Read(BigEndianStream stream) {
+        var length = stream.ReadInt();
+        if (length == 0) {
+            return [];
+        }
+
+        var result = new FfiChatMessage[length];
+        var readFn = FfiConverterTypeFfiChatMessage.INSTANCE.Read;
+        for (int i = 0; i < length; i++) {
+            result[i] = readFn(stream);
+        }
+        return result;
+    }
+
+    public override int AllocationSize(FfiChatMessage[]  value) {
+        var sizeForLength = 4;
+
+        // details/1-empty-list-as-default-method-parameter.md
+        if (value == null) {
+            return sizeForLength;
+        }
+
+        var allocationSizeFn = FfiConverterTypeFfiChatMessage.INSTANCE.AllocationSize;
+        var sizeForItems = value.Sum(item => allocationSizeFn(item));
+        return sizeForLength + sizeForItems;
+    }
+
+    public override void Write(FfiChatMessage[] value, BigEndianStream stream) {
+        // details/1-empty-list-as-default-method-parameter.md
+        if (value == null) {
+            stream.WriteInt(0);
+            return;
+        }
+
+        stream.WriteInt(value.Length);
+        var writerFn = FfiConverterTypeFfiChatMessage.INSTANCE.Write;
         value.ForEach(item => writerFn(item, stream));
     }
 }
@@ -4098,6 +4691,52 @@ class FfiConverterSequenceTypeFfiParticipantInput: FfiConverterRustBuffer<FfiPar
 
 
 
+class FfiConverterSequenceTypeFfiReactionEvent: FfiConverterRustBuffer<FfiReactionEvent[]> {
+    public static FfiConverterSequenceTypeFfiReactionEvent INSTANCE = new FfiConverterSequenceTypeFfiReactionEvent();
+
+    public override FfiReactionEvent[]  Read(BigEndianStream stream) {
+        var length = stream.ReadInt();
+        if (length == 0) {
+            return [];
+        }
+
+        var result = new FfiReactionEvent[length];
+        var readFn = FfiConverterTypeFfiReactionEvent.INSTANCE.Read;
+        for (int i = 0; i < length; i++) {
+            result[i] = readFn(stream);
+        }
+        return result;
+    }
+
+    public override int AllocationSize(FfiReactionEvent[]  value) {
+        var sizeForLength = 4;
+
+        // details/1-empty-list-as-default-method-parameter.md
+        if (value == null) {
+            return sizeForLength;
+        }
+
+        var allocationSizeFn = FfiConverterTypeFfiReactionEvent.INSTANCE.AllocationSize;
+        var sizeForItems = value.Sum(item => allocationSizeFn(item));
+        return sizeForLength + sizeForItems;
+    }
+
+    public override void Write(FfiReactionEvent[] value, BigEndianStream stream) {
+        // details/1-empty-list-as-default-method-parameter.md
+        if (value == null) {
+            stream.WriteInt(0);
+            return;
+        }
+
+        stream.WriteInt(value.Length);
+        var writerFn = FfiConverterTypeFfiReactionEvent.INSTANCE.Write;
+        value.ForEach(item => writerFn(item, stream));
+    }
+}
+
+
+
+
 class FfiConverterSequenceTypeFfiSearchHit: FfiConverterRustBuffer<FfiSearchHit[]> {
     public static FfiConverterSequenceTypeFfiSearchHit INSTANCE = new FfiConverterSequenceTypeFfiSearchHit();
 
@@ -4137,6 +4776,52 @@ class FfiConverterSequenceTypeFfiSearchHit: FfiConverterRustBuffer<FfiSearchHit[
 
         stream.WriteInt(value.Length);
         var writerFn = FfiConverterTypeFfiSearchHit.INSTANCE.Write;
+        value.ForEach(item => writerFn(item, stream));
+    }
+}
+
+
+
+
+class FfiConverterSequenceTypeFfiVideoFrame: FfiConverterRustBuffer<FfiVideoFrame[]> {
+    public static FfiConverterSequenceTypeFfiVideoFrame INSTANCE = new FfiConverterSequenceTypeFfiVideoFrame();
+
+    public override FfiVideoFrame[]  Read(BigEndianStream stream) {
+        var length = stream.ReadInt();
+        if (length == 0) {
+            return [];
+        }
+
+        var result = new FfiVideoFrame[length];
+        var readFn = FfiConverterTypeFfiVideoFrame.INSTANCE.Read;
+        for (int i = 0; i < length; i++) {
+            result[i] = readFn(stream);
+        }
+        return result;
+    }
+
+    public override int AllocationSize(FfiVideoFrame[]  value) {
+        var sizeForLength = 4;
+
+        // details/1-empty-list-as-default-method-parameter.md
+        if (value == null) {
+            return sizeForLength;
+        }
+
+        var allocationSizeFn = FfiConverterTypeFfiVideoFrame.INSTANCE.AllocationSize;
+        var sizeForItems = value.Sum(item => allocationSizeFn(item));
+        return sizeForLength + sizeForItems;
+    }
+
+    public override void Write(FfiVideoFrame[] value, BigEndianStream stream) {
+        // details/1-empty-list-as-default-method-parameter.md
+        if (value == null) {
+            stream.WriteInt(0);
+            return;
+        }
+
+        stream.WriteInt(value.Length);
+        var writerFn = FfiConverterTypeFfiVideoFrame.INSTANCE.Write;
         value.ForEach(item => writerFn(item, stream));
     }
 }

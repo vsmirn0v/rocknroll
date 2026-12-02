@@ -1,17 +1,20 @@
 use chrono::Utc;
 use rocknroll_domain::{
-    compute_viewport_subscriptions, decode_invitation_password, JoinDestination, MeetingEngineKind,
-    MeetingInputPolicy, NoteThreeWayMerger, RosterOrderCache, RosterParticipantInput, SyncVersion,
+    compute_viewport_subscriptions, decode_invitation_password, JitsiTarget, JoinDestination,
+    MeetingEngineKind, MeetingInputPolicy, NoteThreeWayMerger, ReactionSendGate, ReactionSource,
+    RoomChatPacket, RosterOrderCache, RosterParticipantInput, SyncVersion,
 };
 use rocknroll_library::{folded, MeetingLibraryStore, MeetingSessionRecord};
 use rocknroll_media::ApplicationCaptureGate;
 #[cfg(feature = "livekit-webrtc")]
 use rocknroll_providers::{JamService, LiveKitRockSession};
-use rocknroll_providers::{ReconnectKind, UniversalMeetingEngine};
+use rocknroll_providers::{
+    JitsiBootstrapService, JitsiLiveSession, ReconnectKind, UniversalMeetingEngine,
+};
 use rocknroll_sync::{
     run_folder_sync_bounded, CloudZoneSession, SyncPolicyOutcome, SyncZoneKind,
 };
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -41,6 +44,7 @@ pub enum FfiEngineKind {
     Community,
     Telemost,
     Trueconf,
+    Jitsi,
 }
 
 impl From<MeetingEngineKind> for FfiEngineKind {
@@ -50,6 +54,7 @@ impl From<MeetingEngineKind> for FfiEngineKind {
             MeetingEngineKind::Community => Self::Community,
             MeetingEngineKind::Telemost => Self::Telemost,
             MeetingEngineKind::Trueconf => Self::Trueconf,
+            MeetingEngineKind::Jitsi => Self::Jitsi,
         }
     }
 }
@@ -134,6 +139,23 @@ pub struct FfiLiveParticipant {
     pub speaking: bool,
     pub has_video: bool,
     pub is_sharing: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiChatMessage {
+    pub id: String,
+    pub sender_id: String,
+    pub sender_name: String,
+    pub text: String,
+    pub timestamp_ms: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiReactionEvent {
+    pub sender_id: String,
+    pub sender_name: String,
+    pub reaction: String,
+    pub timestamp_ms: i64,
 }
 
 #[uniffi::export]
@@ -418,10 +440,16 @@ pub struct MeetingEngineHandle {
     roster_cache: Mutex<RosterOrderCache>,
     runtime: tokio::runtime::Runtime,
     local_frames: Mutex<HashMap<Uuid, FfiVideoFrame>>,
+    local_participant_frames: Mutex<HashMap<Uuid, HashMap<String, FfiVideoFrame>>>,
     active_shares: Mutex<HashSet<Uuid>>,
+    active_cameras: Mutex<HashSet<Uuid>>,
+    local_chat_queues: Mutex<HashMap<Uuid, VecDeque<FfiChatMessage>>>,
+    local_reaction_queues: Mutex<HashMap<Uuid, VecDeque<FfiReactionEvent>>>,
+    reaction_gate: Mutex<ReactionSendGate>,
     frame_counter: AtomicU64,
     #[cfg(feature = "livekit-webrtc")]
     live_sessions: Mutex<HashMap<Uuid, LiveKitRockSession>>,
+    jitsi_sessions: Mutex<HashMap<Uuid, Arc<JitsiLiveSession>>>,
 }
 
 #[uniffi::export]
@@ -437,11 +465,40 @@ impl MeetingEngineHandle {
             roster_cache: Mutex::new(RosterOrderCache::new()),
             runtime,
             local_frames: Mutex::new(HashMap::new()),
+            local_participant_frames: Mutex::new(HashMap::new()),
             active_shares: Mutex::new(HashSet::new()),
+            active_cameras: Mutex::new(HashSet::new()),
+            local_chat_queues: Mutex::new(HashMap::new()),
+            local_reaction_queues: Mutex::new(HashMap::new()),
+            reaction_gate: Mutex::new(ReactionSendGate::default()),
             frame_counter: AtomicU64::new(0),
             #[cfg(feature = "livekit-webrtc")]
             live_sessions: Mutex::new(HashMap::new()),
+            jitsi_sessions: Mutex::new(HashMap::new()),
         })
+    }
+
+    pub fn detect_jitsi_destination(
+        &self,
+        raw_url: String,
+    ) -> Result<Option<FfiJoinDestination>, CoreFfiError> {
+        let Ok(target) = JitsiTarget::parse(&raw_url) else {
+            return Ok(None);
+        };
+        let discovered = self
+            .runtime
+            .block_on(JitsiBootstrapService::new().discover(&target));
+        if discovered.is_ok() {
+            let policy = MeetingInputPolicy::for_engine(MeetingEngineKind::Jitsi);
+            Ok(Some(FfiJoinDestination {
+                engine: FfiEngineKind::Jitsi,
+                invitation_url: target.invitation_url.to_string(),
+                room_id: target.room_id,
+                display_name_max_scalars: policy.maximum_name_scalars as u32,
+            }))
+        } else {
+            Ok(None)
+        }
     }
 
     pub fn join_fresh(&self, raw_url: String) -> Result<String, CoreFfiError> {
@@ -458,6 +515,53 @@ impl MeetingEngineHandle {
         sess.connect_fresh().map_err(|e| CoreFfiError::Session {
             message: e.to_string(),
         })?;
+        Ok(sid.to_string())
+    }
+
+    pub fn join_jitsi_live(
+        &self,
+        raw_url: String,
+        display_name: String,
+    ) -> Result<String, CoreFfiError> {
+        let target = JitsiTarget::parse(&raw_url).map_err(|e| CoreFfiError::InvalidInput {
+            message: e.to_string(),
+        })?;
+        let dest = JoinDestination::Jitsi(target.clone());
+        let live_session = self.runtime.block_on(async {
+            let prepared = JitsiBootstrapService::new()
+                .prepare(&target, &display_name)
+                .await
+                .map_err(|e| CoreFfiError::Session {
+                    message: e.to_string(),
+                })?;
+            JitsiLiveSession::connect(prepared)
+                .await
+                .map_err(|message| CoreFfiError::Session { message })
+        })?;
+
+        let mut engine = self.engine.lock().unwrap();
+        let sid = match engine.create_session(dest) {
+            Ok(id) => id,
+            Err(e) => {
+                drop(engine);
+                self.runtime.block_on(live_session.disconnect());
+                return Err(CoreFfiError::Session {
+                    message: e.to_string(),
+                });
+            }
+        };
+        if let Some(sess) = engine.session_mut(&sid) {
+            sess.capture_gate = Arc::new(ApplicationCaptureGate::new(true));
+            if let Err(e) = sess.connect_fresh() {
+                engine.clear_session(&sid);
+                drop(engine);
+                self.runtime.block_on(live_session.disconnect());
+                return Err(CoreFfiError::Session {
+                    message: e.to_string(),
+                });
+            }
+        }
+        self.jitsi_sessions.lock().unwrap().insert(sid, live_session);
         Ok(sid.to_string())
     }
 
@@ -539,6 +643,9 @@ impl MeetingEngineHandle {
             .map_err(|e| CoreFfiError::Session {
                 message: e.to_string(),
             })?;
+        if let Some(jitsi) = self.jitsi_sessions.lock().unwrap().get(&uuid).cloned() {
+            return Ok(jitsi.set_microphone(enabled));
+        }
         #[cfg(feature = "livekit-webrtc")]
         if let Some(live) = self.live_sessions.lock().unwrap().get(&uuid) {
             return Ok(live.set_microphone(enabled));
@@ -569,8 +676,7 @@ impl MeetingEngineHandle {
         let uuid = Uuid::parse_str(&session_id).map_err(|e| CoreFfiError::InvalidInput {
             message: e.to_string(),
         })?;
-        self.local_frames.lock().unwrap().remove(&uuid);
-        self.active_shares.lock().unwrap().remove(&uuid);
+        self.clear_session_media_state(&uuid);
         #[cfg(feature = "livekit-webrtc")]
         rocknroll_media::native_webrtc_gate::set_native_capture_muted(true);
 
@@ -579,11 +685,15 @@ impl MeetingEngineHandle {
             engine.start_instant_leave(&uuid);
         }
 
+        let jitsi_opt = self.jitsi_sessions.lock().unwrap().remove(&uuid);
         #[cfg(feature = "livekit-webrtc")]
         {
             let live_opt = self.live_sessions.lock().unwrap().remove(&uuid);
             let eng = Arc::clone(&self.engine);
             self.runtime.spawn(async move {
+                if let Some(jitsi) = jitsi_opt {
+                    jitsi.disconnect().await;
+                }
                 if let Some(live) = live_opt {
                     live.disconnect().await;
                 }
@@ -594,6 +704,9 @@ impl MeetingEngineHandle {
         {
             let eng = Arc::clone(&self.engine);
             self.runtime.spawn(async move {
+                if let Some(jitsi) = jitsi_opt {
+                    jitsi.disconnect().await;
+                }
                 eng.lock().unwrap().finish_leave_drain(&uuid, true);
             });
         }
@@ -688,6 +801,19 @@ impl MeetingEngineHandle {
         let Ok(uuid) = Uuid::parse_str(&session_id) else {
             return Vec::new();
         };
+        if let Some(jitsi) = self.jitsi_sessions.lock().unwrap().get(&uuid).cloned() {
+            return jitsi
+                .list_participants()
+                .into_iter()
+                .map(|p| FfiLiveParticipant {
+                    id: p.id,
+                    name: p.name,
+                    speaking: p.speaking,
+                    has_video: p.has_video,
+                    is_sharing: p.is_sharing,
+                })
+                .collect();
+        }
         #[cfg(feature = "livekit-webrtc")]
         if let Some(live) = self.live_sessions.lock().unwrap().get(&uuid) {
             return live
@@ -702,7 +828,6 @@ impl MeetingEngineHandle {
                 })
                 .collect();
         }
-        let _ = uuid;
         Vec::new()
     }
 
@@ -755,22 +880,26 @@ impl MeetingEngineHandle {
                 .map_err(|message| CoreFfiError::Session { message });
         }
         let seq = self.frame_counter.fetch_add(1, Ordering::AcqRel) + 1;
-        self.local_frames.lock().unwrap().insert(
-            uuid,
-            FfiVideoFrame {
-                sequence: seq,
-                participant_id: "local".into(),
-                is_screen_share: true,
-                width,
-                height,
-                y_stride,
-                u_stride,
-                v_stride,
-                y,
-                u,
-                v,
-            },
-        );
+        let frame = FfiVideoFrame {
+            sequence: seq,
+            participant_id: "local".into(),
+            is_screen_share: true,
+            width,
+            height,
+            y_stride,
+            u_stride,
+            v_stride,
+            y,
+            u,
+            v,
+        };
+        self.local_frames.lock().unwrap().insert(uuid, frame.clone());
+        self.local_participant_frames
+            .lock()
+            .unwrap()
+            .entry(uuid)
+            .or_default()
+            .insert("share:local".into(), frame);
         Ok(())
     }
 
@@ -780,6 +909,9 @@ impl MeetingEngineHandle {
         })?;
         self.active_shares.lock().unwrap().remove(&uuid);
         self.local_frames.lock().unwrap().remove(&uuid);
+        if let Some(map) = self.local_participant_frames.lock().unwrap().get_mut(&uuid) {
+            map.remove("share:local");
+        }
         #[cfg(feature = "livekit-webrtc")]
         if let Some(live) = self.live_sessions.lock().unwrap().get(&uuid) {
             return self
@@ -790,12 +922,351 @@ impl MeetingEngineHandle {
         Ok(())
     }
 
+    pub fn start_camera(
+        &self,
+        session_id: String,
+        width: u32,
+        height: u32,
+    ) -> Result<(), CoreFfiError> {
+        let uuid = Uuid::parse_str(&session_id).map_err(|e| CoreFfiError::InvalidInput {
+            message: e.to_string(),
+        })?;
+        self.active_cameras.lock().unwrap().insert(uuid);
+        #[cfg(feature = "livekit-webrtc")]
+        if let Some(live) = self.live_sessions.lock().unwrap().get(&uuid) {
+            return self
+                .runtime
+                .block_on(live.start_camera(width, height))
+                .map_err(|message| CoreFfiError::Session { message });
+        }
+        let _ = (width, height);
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn push_camera_i420(
+        &self,
+        session_id: String,
+        y: Vec<u8>,
+        u: Vec<u8>,
+        v: Vec<u8>,
+        y_stride: u32,
+        u_stride: u32,
+        v_stride: u32,
+        width: u32,
+        height: u32,
+    ) -> Result<(), CoreFfiError> {
+        let uuid = Uuid::parse_str(&session_id).map_err(|e| CoreFfiError::InvalidInput {
+            message: e.to_string(),
+        })?;
+        if !self.active_cameras.lock().unwrap().contains(&uuid) {
+            return Err(CoreFfiError::Session {
+                message: "Camera is not active".into(),
+            });
+        }
+        #[cfg(feature = "livekit-webrtc")]
+        if let Some(live) = self.live_sessions.lock().unwrap().get(&uuid) {
+            return live
+                .push_camera_i420(&y, &u, &v, y_stride, u_stride, v_stride, width, height)
+                .map_err(|message| CoreFfiError::Session { message });
+        }
+        let seq = self.frame_counter.fetch_add(1, Ordering::AcqRel) + 1;
+        let frame = FfiVideoFrame {
+            sequence: seq,
+            participant_id: "local".into(),
+            is_screen_share: false,
+            width,
+            height,
+            y_stride,
+            u_stride,
+            v_stride,
+            y,
+            u,
+            v,
+        };
+        self.local_participant_frames
+            .lock()
+            .unwrap()
+            .entry(uuid)
+            .or_default()
+            .insert("local".into(), frame);
+        Ok(())
+    }
+
+    pub fn stop_camera(&self, session_id: String) -> Result<(), CoreFfiError> {
+        let uuid = Uuid::parse_str(&session_id).map_err(|e| CoreFfiError::InvalidInput {
+            message: e.to_string(),
+        })?;
+        self.active_cameras.lock().unwrap().remove(&uuid);
+        if let Some(map) = self.local_participant_frames.lock().unwrap().get_mut(&uuid) {
+            map.remove("local");
+        }
+        #[cfg(feature = "livekit-webrtc")]
+        if let Some(live) = self.live_sessions.lock().unwrap().get(&uuid) {
+            return self
+                .runtime
+                .block_on(live.stop_camera())
+                .map_err(|message| CoreFfiError::Session { message });
+        }
+        Ok(())
+    }
+
+    pub fn poll_participant_video_frames(
+        &self,
+        session_id: String,
+        after_sequence: u64,
+        subscribed_ids: Vec<String>,
+    ) -> Vec<FfiVideoFrame> {
+        let Ok(uuid) = Uuid::parse_str(&session_id) else {
+            return Vec::new();
+        };
+        #[cfg(feature = "livekit-webrtc")]
+        if let Some(live) = self.live_sessions.lock().unwrap().get(&uuid) {
+            let live_frames = live.poll_participant_video_frames(after_sequence, &subscribed_ids);
+            if !live_frames.is_empty() {
+                return live_frames
+                    .into_iter()
+                    .map(|frame| FfiVideoFrame {
+                        sequence: frame.sequence,
+                        participant_id: frame.participant_id,
+                        is_screen_share: frame.is_screen_share,
+                        width: frame.width,
+                        height: frame.height,
+                        y_stride: frame.y_stride,
+                        u_stride: frame.u_stride,
+                        v_stride: frame.v_stride,
+                        y: frame.y,
+                        u: frame.u,
+                        v: frame.v,
+                    })
+                    .collect();
+            }
+        }
+        let want: HashSet<&str> = subscribed_ids.iter().map(String::as_str).collect();
+        self.local_participant_frames
+            .lock()
+            .unwrap()
+            .get(&uuid)
+            .map(|map| {
+                map.values()
+                    .filter(|f| {
+                        f.sequence > after_sequence
+                            && (want.is_empty() || want.contains(f.participant_id.as_str()))
+                    })
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    pub fn send_chat_message(
+        &self,
+        session_id: String,
+        sender_name: String,
+        text: String,
+    ) -> Result<FfiChatMessage, CoreFfiError> {
+        let uuid = Uuid::parse_str(&session_id).map_err(|e| CoreFfiError::InvalidInput {
+            message: e.to_string(),
+        })?;
+        let msg_id = Uuid::new_v4().to_string();
+        RoomChatPacket::new(msg_id.clone(), text.clone())
+            .encode()
+            .map_err(|e| CoreFfiError::InvalidInput {
+                message: e.to_string(),
+            })?;
+
+        if let Some(jitsi) = self.jitsi_sessions.lock().unwrap().get(&uuid).cloned() {
+            let sent = self
+                .runtime
+                .block_on(jitsi.send_chat_message(&text))
+                .map_err(|message| CoreFfiError::Session { message })?;
+            return Ok(FfiChatMessage {
+                id: sent.id,
+                sender_id: sent.sender_id,
+                sender_name: sent.sender_name,
+                text: sent.text,
+                timestamp_ms: sent.timestamp_ms,
+            });
+        }
+
+        #[cfg(feature = "livekit-webrtc")]
+        if let Some(live) = self.live_sessions.lock().unwrap().get(&uuid) {
+            let sent = self
+                .runtime
+                .block_on(live.send_chat_message(&text))
+                .map_err(|message| CoreFfiError::Session { message })?;
+            return Ok(FfiChatMessage {
+                id: sent.id,
+                sender_id: sent.sender_id,
+                sender_name: sent.sender_name,
+                text: sent.text,
+                timestamp_ms: sent.timestamp_ms,
+            });
+        }
+
+        let item = FfiChatMessage {
+            id: msg_id,
+            sender_id: "local".into(),
+            sender_name: if sender_name.trim().is_empty() {
+                "Windows Guest".into()
+            } else {
+                sender_name
+            },
+            text,
+            timestamp_ms: Utc::now().timestamp_millis(),
+        };
+        let mut queues = self.local_chat_queues.lock().unwrap();
+        let queue = queues.entry(uuid).or_default();
+        if queue.len() >= 500 {
+            queue.pop_front();
+        }
+        queue.push_back(item.clone());
+        Ok(item)
+    }
+
+    pub fn drain_chat_messages(&self, session_id: String) -> Vec<FfiChatMessage> {
+        let Ok(uuid) = Uuid::parse_str(&session_id) else {
+            return Vec::new();
+        };
+        if let Some(jitsi) = self.jitsi_sessions.lock().unwrap().get(&uuid).cloned() {
+            return jitsi
+                .drain_chat_messages()
+                .into_iter()
+                .map(|m| FfiChatMessage {
+                    id: m.id,
+                    sender_id: m.sender_id,
+                    sender_name: m.sender_name,
+                    text: m.text,
+                    timestamp_ms: m.timestamp_ms,
+                })
+                .collect();
+        }
+        #[cfg(feature = "livekit-webrtc")]
+        if let Some(live) = self.live_sessions.lock().unwrap().get(&uuid) {
+            return live
+                .drain_chat_messages()
+                .into_iter()
+                .map(|m| FfiChatMessage {
+                    id: m.id,
+                    sender_id: m.sender_id,
+                    sender_name: m.sender_name,
+                    text: m.text,
+                    timestamp_ms: m.timestamp_ms,
+                })
+                .collect();
+        }
+        self.local_chat_queues
+            .lock()
+            .unwrap()
+            .get_mut(&uuid)
+            .map(|q| q.drain(..).collect())
+            .unwrap_or_default()
+    }
+
+    pub fn send_reaction(
+        &self,
+        session_id: String,
+        sender_name: String,
+        reaction: String,
+        now_sec: f64,
+    ) -> Result<bool, CoreFfiError> {
+        let uuid = Uuid::parse_str(&session_id).map_err(|e| CoreFfiError::InvalidInput {
+            message: e.to_string(),
+        })?;
+        let clean = reaction.trim();
+        if clean.is_empty() || clean.chars().count() > 16 {
+            return Err(CoreFfiError::InvalidInput {
+                message: "Reaction must be 1..16 characters".into(),
+            });
+        }
+        if !self
+            .reaction_gate
+            .lock()
+            .unwrap()
+            .accept(ReactionSource::Manual, now_sec, None)
+        {
+            return Ok(false);
+        }
+
+        if let Some(jitsi) = self.jitsi_sessions.lock().unwrap().get(&uuid).cloned() {
+            self.runtime
+                .block_on(jitsi.send_reaction(clean))
+                .map_err(|message| CoreFfiError::Session { message })?;
+            return Ok(true);
+        }
+
+        #[cfg(feature = "livekit-webrtc")]
+        if let Some(live) = self.live_sessions.lock().unwrap().get(&uuid) {
+            self.runtime
+                .block_on(live.send_reaction(clean))
+                .map_err(|message| CoreFfiError::Session { message })?;
+            return Ok(true);
+        }
+
+        let item = FfiReactionEvent {
+            sender_id: "local".into(),
+            sender_name: if sender_name.trim().is_empty() {
+                "Windows Guest".into()
+            } else {
+                sender_name
+            },
+            reaction: clean.to_string(),
+            timestamp_ms: Utc::now().timestamp_millis(),
+        };
+        let mut queues = self.local_reaction_queues.lock().unwrap();
+        let queue = queues.entry(uuid).or_default();
+        if queue.len() >= 128 {
+            queue.pop_front();
+        }
+        queue.push_back(item);
+        Ok(true)
+    }
+
+    pub fn drain_reactions(&self, session_id: String) -> Vec<FfiReactionEvent> {
+        let Ok(uuid) = Uuid::parse_str(&session_id) else {
+            return Vec::new();
+        };
+        if let Some(jitsi) = self.jitsi_sessions.lock().unwrap().get(&uuid).cloned() {
+            return jitsi
+                .drain_reactions()
+                .into_iter()
+                .map(|r| FfiReactionEvent {
+                    sender_id: r.sender_id,
+                    sender_name: r.sender_name,
+                    reaction: r.reaction,
+                    timestamp_ms: r.timestamp_ms,
+                })
+                .collect();
+        }
+        #[cfg(feature = "livekit-webrtc")]
+        if let Some(live) = self.live_sessions.lock().unwrap().get(&uuid) {
+            return live
+                .drain_reactions()
+                .into_iter()
+                .map(|r| FfiReactionEvent {
+                    sender_id: r.sender_id,
+                    sender_name: r.sender_name,
+                    reaction: r.reaction,
+                    timestamp_ms: r.timestamp_ms,
+                })
+                .collect();
+        }
+        self.local_reaction_queues
+            .lock()
+            .unwrap()
+            .get_mut(&uuid)
+            .map(|q| q.drain(..).collect())
+            .unwrap_or_default()
+    }
+
     pub fn leave(&self, session_id: String) -> Result<(), CoreFfiError> {
         let uuid = Uuid::parse_str(&session_id).map_err(|e| CoreFfiError::InvalidInput {
             message: e.to_string(),
         })?;
-        self.local_frames.lock().unwrap().remove(&uuid);
-        self.active_shares.lock().unwrap().remove(&uuid);
+        self.clear_session_media_state(&uuid);
+        if let Some(jitsi) = self.jitsi_sessions.lock().unwrap().remove(&uuid) {
+            self.runtime.block_on(jitsi.disconnect());
+        }
         #[cfg(feature = "livekit-webrtc")]
         if let Some(live) = self.live_sessions.lock().unwrap().remove(&uuid) {
             self.runtime.block_on(live.disconnect());
@@ -806,6 +1277,17 @@ impl MeetingEngineHandle {
         }
         engine.clear_session(&uuid);
         Ok(())
+    }
+}
+
+impl MeetingEngineHandle {
+    fn clear_session_media_state(&self, uuid: &Uuid) {
+        self.local_frames.lock().unwrap().remove(uuid);
+        self.local_participant_frames.lock().unwrap().remove(uuid);
+        self.active_shares.lock().unwrap().remove(uuid);
+        self.active_cameras.lock().unwrap().remove(uuid);
+        self.local_chat_queues.lock().unwrap().remove(uuid);
+        self.local_reaction_queues.lock().unwrap().remove(uuid);
     }
 }
 
@@ -864,6 +1346,47 @@ mod tests {
             .poll_latest_video_frame(sid.clone(), frame.sequence)
             .is_none());
         engine.stop_screen_share(sid.clone()).unwrap();
+
+        engine.start_camera(sid.clone(), 4, 4).unwrap();
+        engine
+            .push_camera_i420(
+                sid.clone(),
+                vec![72u8; 16],
+                vec![128u8; 4],
+                vec![128u8; 4],
+                4,
+                2,
+                2,
+                4,
+                4,
+            )
+            .unwrap();
+        let cam_frames = engine.poll_participant_video_frames(sid.clone(), 0, vec!["local".into()]);
+        assert_eq!(cam_frames.len(), 1);
+        assert!(!cam_frames[0].is_screen_share);
+        engine.stop_camera(sid.clone()).unwrap();
+
+        assert!(engine
+            .send_chat_message(sid.clone(), "Win".into(), "x".repeat(2001))
+            .is_err());
+        let sent_chat = engine
+            .send_chat_message(sid.clone(), "Win".into(), "Hello from Win".into())
+            .unwrap();
+        assert_eq!(sent_chat.text, "Hello from Win");
+        let drained_chat = engine.drain_chat_messages(sid.clone());
+        assert_eq!(drained_chat.len(), 1);
+        assert!(engine.drain_chat_messages(sid.clone()).is_empty());
+
+        assert!(engine
+            .send_reaction(sid.clone(), "Win".into(), "👍".into(), 10.0)
+            .unwrap());
+        assert!(!engine
+            .send_reaction(sid.clone(), "Win".into(), "🔥".into(), 10.1)
+            .unwrap());
+        assert!(engine
+            .send_reaction(sid.clone(), "Win".into(), "🔥".into(), 10.5)
+            .unwrap());
+        assert_eq!(engine.drain_reactions(sid.clone()).len(), 2);
 
         engine.start_instant_leave(sid).unwrap();
         assert!(engine.visible_session_ids().is_empty());

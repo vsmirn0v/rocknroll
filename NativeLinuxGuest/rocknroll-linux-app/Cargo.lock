@@ -4214,6 +4214,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "tempfile",
  "tokio",
  "url",
  "uuid",
@@ -4231,7 +4232,6 @@ dependencies = [
  "rocknroll-domain",
  "rocknroll-library",
  "rocknroll-media",
- "rocknroll-providers",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -4269,17 +4269,23 @@ dependencies = [
 name = "rocknroll-providers"
 version = "0.3.0"
 dependencies = [
+ "base64 0.22.1",
  "futures-util",
  "livekit",
  "reqwest",
  "rocknroll-domain",
  "rocknroll-media",
+ "rustls",
+ "rustls-native-certs",
+ "rustls-pki-types",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
  "tokio",
+ "tokio-tungstenite",
  "url",
  "uuid",
+ "webpki-roots 0.26.11",
 ]
 
 [[package]]
@@ -5153,10 +5159,12 @@ checksum = "8f72a05e828585856dacd553fba484c242c46e391fb0e58917c942ee9202915c"
 dependencies = [
  "futures-util",
  "log",
+ "native-tls",
  "rustls",
  "rustls-native-certs",
  "rustls-pki-types",
  "tokio",
+ "tokio-native-tls",
  "tokio-rustls",
  "tungstenite",
  "webpki-roots 0.26.11",
@@ -5318,6 +5326,7 @@ dependencies = [
  "http",
  "httparse",
  "log",
+ "native-tls",
  "rand 0.9.5",
  "rustls",
  "rustls-pki-types",

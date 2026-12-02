@@ -44,18 +44,20 @@
     </ClCompile>
     <Link>
       <SubSystem>Windows</SubSystem>
-      <AdditionalDependencies>d3d11.lib;dxgi.lib;d2d1.lib;mfplat.lib;mf.lib;ole32.lib;mmdevapi.lib;propsys.lib;hid.lib;setupapi.lib;windowsapp.lib;%(AdditionalDependencies)</AdditionalDependencies>
+      <AdditionalDependencies>d3d11.lib;dxgi.lib;d2d1.lib;mfplat.lib;mf.lib;mfreadwrite.lib;mfuuid.lib;ole32.lib;mmdevapi.lib;propsys.lib;hid.lib;setupapi.lib;windowsapp.lib;%(AdditionalDependencies)</AdditionalDependencies>
     </Link>
   </ItemDefinitionGroup>
   <ItemGroup>
     <ClInclude Include="D3D11VideoRenderer.h" />
     <ClInclude Include="HidTelephonyMute.h" />
+    <ClInclude Include="MediaFoundationCamera.h" />
     <ClInclude Include="WasapiAudioBridge.h" />
     <ClInclude Include="WgcScreenCapture.h" />
   </ItemGroup>
   <ItemGroup>
     <ClCompile Include="D3D11VideoRenderer.cpp" />
     <ClCompile Include="HidTelephonyMute.cpp" />
+    <ClCompile Include="MediaFoundationCamera.cpp" />
     <ClCompile Include="WasapiAudioBridge.cpp" />
     <ClCompile Include="WgcScreenCapture.cpp" />
   </ItemGroup>

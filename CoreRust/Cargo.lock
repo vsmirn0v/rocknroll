@@ -2507,17 +2507,23 @@ dependencies = [
 name = "rocknroll-providers"
 version = "0.3.0"
 dependencies = [
+ "base64 0.22.1",
  "futures-util",
  "livekit",
  "reqwest",
  "rocknroll-domain",
  "rocknroll-media",
+ "rustls",
+ "rustls-native-certs",
+ "rustls-pki-types",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
  "tokio",
+ "tokio-tungstenite",
  "url",
  "uuid",
+ "webpki-roots 0.26.11",
 ]
 
 [[package]]

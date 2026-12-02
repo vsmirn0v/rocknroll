@@ -10,7 +10,8 @@ final class MeetingEnginePersistenceTests: XCTestCase {
         (.trueconf, "https://custom.example.test/c/one"),
         (.telemost, "https://telemost.yandex.ru/j/12345678901234"),
         (.community, "https://custom.example.test/jams/one"),
-        (.guest, "https://custom.example.test/calls/one")
+        (.guest, "https://custom.example.test/calls/one"),
+        (.jitsi, "https://custom.example.test/jitsi/one")
     ]
 
     func testResolvedEnginesSurviveHistoryAndCloudWithoutBreakingOlderDecoders() throws {

@@ -28,4 +28,5 @@ private:
 
 extern "C" {
 __declspec(dllexport) int __stdcall rnr_hid_telephony_device_count();
+__declspec(dllexport) int __stdcall rnr_hid_telephony_set_mute_led(int muted);
 }

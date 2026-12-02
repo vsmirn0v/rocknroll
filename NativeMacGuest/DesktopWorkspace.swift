@@ -1210,9 +1210,9 @@ import UserNotifications
     }
 
     private func chooseEngine(for url: URL) throws -> JoinDestination {
-        let kinds: [MeetingEngineKind] = [.guest, .telemost, .trueconf, .community]
+        let kinds: [MeetingEngineKind] = [.guest, .telemost, .trueconf, .jitsi, .community]
         let picker = NSPopUpButton(frame: NSRect(x: 0, y: 0, width: 320, height: 30))
-        picker.addItems(withTitles: [L("Guest meeting"), "Telemost", "TrueConf", L("Rock jam")])
+        picker.addItems(withTitles: [L("Guest meeting"), "Telemost", "TrueConf", "Jitsi Meet", L("Rock jam")])
         let alert = NSAlert(); alert.messageText = L("Choose meeting service")
         alert.informativeText = L("The website could not identify its meeting service. Choose the service named in your invitation.")
         alert.accessoryView = picker; alert.addButton(withTitle: L("Join")); alert.addButton(withTitle: L("Cancel"))

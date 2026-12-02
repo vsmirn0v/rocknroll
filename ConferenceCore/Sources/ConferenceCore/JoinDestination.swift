@@ -5,6 +5,7 @@ public enum JoinDestination: Equatable, Sendable {
     case guest(JoinTarget)
     case telemost(TelemostTarget)
     case trueconf(TrueConfTarget)
+    case jitsi(JitsiTarget)
 
     public var invitationURL: URL {
         switch self {
@@ -12,6 +13,7 @@ public enum JoinDestination: Equatable, Sendable {
         case .guest(let target): target.invitationURL
         case .telemost(let target): target.invitationURL
         case .trueconf(let target): target.invitationURL
+        case .jitsi(let target): target.invitationURL
         }
     }
 
@@ -64,6 +66,7 @@ public enum JoinDestination: Equatable, Sendable {
         case .community: return .jam(try JamTarget.parseCompatibleInvitation(invitation.absoluteString))
         case .telemost: return .telemost(try TelemostTarget.parse(invitation.absoluteString))
         case .trueconf: return .trueconf(try TrueConfTarget.parse(invitation.absoluteString))
+        case .jitsi: return .jitsi(try JitsiTarget.parse(invitation.absoluteString))
         }
     }
 
@@ -76,6 +79,7 @@ public enum JoinDestination: Equatable, Sendable {
         case .verified(.community): return try verified(invitation, engine: .community)
         case .verified(.telemost): return try verified(invitation, engine: .telemost)
         case .verified(.trueconf): return try verified(invitation, engine: .trueconf)
+        case .verified(.jitsi): return try verified(invitation, engine: .jitsi)
         case .ambiguous:
             return try knownEngine.map { try verified(invitation, engine: $0) }
         case .unknown:
@@ -91,10 +95,10 @@ public enum JoinDestination: Equatable, Sendable {
 
 public extension JoinDestination {
     var engineKind: MeetingEngineKind {
-        switch self { case .jam: .community; case .guest: .guest; case .telemost: .telemost; case .trueconf: .trueconf }
+        switch self { case .jam: .community; case .guest: .guest; case .telemost: .telemost; case .trueconf: .trueconf; case .jitsi: .jitsi }
     }
     var roomIdentifier: String {
-        switch self { case .jam(let target): target.jamID; case .guest(let target): target.roomID; case .telemost(let target): target.roomID; case .trueconf(let target): target.roomID }
+        switch self { case .jam(let target): target.jamID; case .guest(let target): target.roomID; case .telemost(let target): target.roomID; case .trueconf(let target): target.roomID; case .jitsi(let target): target.roomID }
     }
 }
 

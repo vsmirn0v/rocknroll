@@ -220,6 +220,7 @@ public struct SiteSignInSheet: View {
                     Text(SiteAuthEngineLabel.title(for: .guest)).tag(MeetingEngineKind.guest)
                     Text(SiteAuthEngineLabel.title(for: .trueconf)).tag(MeetingEngineKind.trueconf)
                     Text(SiteAuthEngineLabel.title(for: .telemost)).tag(MeetingEngineKind.telemost)
+                    Text(SiteAuthEngineLabel.title(for: .jitsi)).tag(MeetingEngineKind.jitsi)
                 }
                 .labelsHidden()
                 .frame(maxWidth: 210)

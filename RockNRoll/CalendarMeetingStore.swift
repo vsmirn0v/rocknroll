@@ -743,6 +743,7 @@ final class CalendarMeetingStore: ObservableObject {
                     case .verified(.community): kind = .community
                     case .verified(.telemost): kind = .telemost
                     case .verified(.trueconf): kind = .trueconf
+                    case .verified(.jitsi): kind = .jitsi
                     case .ambiguous:
                         kind = self.knownEngine(url)
                         if kind == .guest { endpoint = self.resolvedEndpoints[key] }

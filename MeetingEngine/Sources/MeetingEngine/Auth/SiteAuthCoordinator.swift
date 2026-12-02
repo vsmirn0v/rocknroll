@@ -31,7 +31,7 @@ public struct ResolvedSiteCredentials: Equatable, Sendable {
                 if token.split(separator: ".").count == 3 {
                     headers["Authorization"] = "Bearer \(token)"
                 }
-            case .trueconf, .community:
+            case .trueconf, .community, .jitsi:
                 headers["Authorization"] = "Bearer \(token)"
             case .telemost:
                 headers["Authorization"] = "OAuth \(token)"
@@ -218,6 +218,19 @@ public final class SiteAuthCoordinator: ObservableObject {
             return (.community, nil)
         }
 
+        // 4. Jitsi Meet check (/config.js or /jitsi/config.js)
+        for prefix in ["", "/jitsi"] {
+            var jitsiComponents = URLComponents(url: origin, resolvingAgainstBaseURL: false)!
+            jitsiComponents.path = "\(prefix)/config.js"
+            var jitsiReq = URLRequest(url: jitsiComponents.url!, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 6)
+            jitsiReq.setValue("application/javascript, text/javascript, */*;q=0.1", forHTTPHeaderField: "Accept")
+            if let (data, response) = try? await BoundedHTTP.load(jitsiReq, session: session, maximumBytes: 262_144),
+               response.statusCode == 200,
+               JitsiServerConfig.parse(configJS: data, baseURL: jitsiComponents.url!.deletingLastPathComponent()) != nil {
+                return (.jitsi, jitsiComponents.url!.deletingLastPathComponent())
+            }
+        }
+
         if let certError = checkClientCertificateChallenge(host: host) {
             throw certError
         }
@@ -277,6 +290,15 @@ public final class SiteAuthCoordinator: ObservableObject {
             )
         case .guest:
             return try await signInGuestCredentials(
+                origin: origin,
+                originKey: originKey,
+                username: username,
+                password: password,
+                existing: existing,
+                session: session
+            )
+        case .jitsi:
+            return try await signInJitsiCredentials(
                 origin: origin,
                 originKey: originKey,
                 username: username,
@@ -360,7 +382,7 @@ public final class SiteAuthCoordinator: ObservableObject {
             let info = try await verifyTelemostOAuth(token: token, session: session)
             displayName = info.displayName ?? displayName
             username = info.username ?? username
-        case .community:
+        case .community, .jitsi:
             break
         }
 
@@ -501,7 +523,7 @@ public final class SiteAuthCoordinator: ObservableObject {
                     displayName = displayName ?? loginCookie
                 }
             }
-        case .community:
+        case .community, .jitsi:
             break
         }
 
@@ -592,6 +614,68 @@ public final class SiteAuthCoordinator: ObservableObject {
             needsReauthentication: false
         )
         return store.upsertAccount(updated, preservingCertificate: true)
+    }
+
+    private func signInJitsiCredentials(
+        origin: URL,
+        originKey: String,
+        username: String,
+        password: String,
+        existing: SiteAccountRecord?,
+        session: URLSession
+    ) async throws -> SiteAccountRecord {
+        var resolvedConfig: JitsiServerConfig?
+        for prefix in ["", "/jitsi"] {
+            var comps = URLComponents(url: origin, resolvingAgainstBaseURL: false)!
+            comps.path = "\(prefix)/config.js"
+            var req = URLRequest(url: comps.url!, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 8)
+            req.setValue("application/javascript, text/javascript, */*;q=0.1", forHTTPHeaderField: "Accept")
+            if let (data, response) = try? await BoundedHTTP.load(req, session: session, maximumBytes: 262_144),
+               response.statusCode == 200,
+               let parsed = JitsiServerConfig.parse(configJS: data, baseURL: comps.url!.deletingLastPathComponent()) {
+                resolvedConfig = parsed
+                break
+            }
+        }
+        guard let config = resolvedConfig else {
+            throw SiteAuthError.verificationFailed(L("Could not detect Jitsi Meet configuration on %@.", origin.host ?? originKey))
+        }
+        var probeTargetURL = URLComponents(url: config.configBaseURL, resolvingAgainstBaseURL: false)!
+        let trimmedBase = probeTargetURL.path.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        probeTargetURL.path = trimmedBase.isEmpty ? "/auth-probe" : "/\(trimmedBase)/auth-probe"
+        let target = try JitsiTarget.parse(probeTargetURL.url!.absoluteString)
+        let bootstrap = JitsiBootstrap(
+            target: target,
+            config: config,
+            endpointID: JitsiBootstrap.makeEndpointID(),
+            xmppDomain: config.domain,
+            authUsername: username,
+            authPassword: password,
+            displayName: username
+        )
+        let transport = JitsiTransportFactory.make(bootstrap: bootstrap, session: session)
+        do {
+            try await transport.connect()
+            await transport.close(mucOccupantJID: nil)
+        } catch {
+            await transport.close(mucOccupantJID: nil)
+            throw SiteAuthError.invalidCredentials(L("Jitsi server rejected these credentials."))
+        }
+        let record = SiteAccountRecord(
+            originKey: originKey,
+            engine: .jitsi,
+            authMethod: .credentials,
+            username: username,
+            userDisplayName: username,
+            clientCertificateID: existing?.clientCertificateID,
+            systemCertificateFingerprint: existing?.systemCertificateFingerprint,
+            tokenEndpoint: existing?.tokenEndpoint,
+            discoveredServerURL: config.configBaseURL.absoluteString,
+            tokenExpiresAt: nil,
+            lastAuthenticatedAt: Date(),
+            needsReauthentication: false
+        )
+        return store.upsertAccount(record, secret: SiteSecretPayload(savedPassword: password), preservingCertificate: true)
     }
 
     // MARK: - Silent Token Renewal & Credential Resolution

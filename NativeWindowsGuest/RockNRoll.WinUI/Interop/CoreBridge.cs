@@ -61,6 +61,38 @@ public sealed record LiveParticipantDto(
     bool HasVideo,
     bool IsSharing);
 
+public sealed record ChatMessageDto(
+    string Id,
+    string SenderId,
+    string SenderName,
+    string Text,
+    long TimestampMs)
+{
+    public override string ToString() => $"{SenderName}: {Text}";
+}
+
+public sealed record ReactionEventDto(
+    string SenderId,
+    string SenderName,
+    string Reaction,
+    long TimestampMs);
+
+public sealed record AudioDeviceDto(
+    string Id,
+    string Name,
+    bool IsDefault,
+    bool IsBluetoothHfp)
+{
+    public override string ToString() => IsDefault ? $"{Name} (Default)" : Name;
+}
+
+public sealed record CameraDeviceDto(
+    string Id,
+    string Name)
+{
+    public override string ToString() => Name;
+}
+
 public static class StartupTimingLog
 {
     private static readonly object LogLock = new();
@@ -307,6 +339,28 @@ public sealed class CoreBridge : IDisposable
         return sessionId;
     }
 
+    public (string Engine, string InvitationUrl, string RoomId, uint MaxNameScalars)? DetectJitsiDestination(string rawUrl)
+    {
+        var detected = Engine.DetectJitsiDestination(rawUrl);
+        return detected == null
+            ? null
+            : (detected.Engine.ToString(), detected.InvitationUrl, detected.RoomId, detected.DisplayNameMaxScalars);
+    }
+
+    public string JoinJitsiLive(string rawUrl, string displayName)
+    {
+        string sessionId = Engine.JoinJitsiLive(rawUrl, displayName);
+        var detected = RocknrollCoreMethods.ParseJoinDestination(rawUrl, null);
+        _library?.CreateOrUpdateSession(
+            sessionId,
+            detected.RoomId,
+            detected.InvitationUrl,
+            TimeZoneInfo.Local.Id,
+            "active"
+        );
+        return sessionId;
+    }
+
     public string JoinMuted(string rawUrl)
     {
         var dest = RocknrollCoreMethods.ParseJoinDestination(rawUrl, null);
@@ -504,6 +558,77 @@ public sealed class CoreBridge : IDisposable
         Engine.StopScreenShare(sessionId);
     }
 
+    public void StartCamera(string sessionId, uint width, uint height)
+    {
+        Engine.StartCamera(sessionId, width, height);
+    }
+
+    public void PushCameraI420(
+        string sessionId,
+        byte[] y,
+        byte[] u,
+        byte[] v,
+        uint yStride,
+        uint uStride,
+        uint vStride,
+        uint width,
+        uint height)
+    {
+        Engine.PushCameraI420(sessionId, y, u, v, yStride, uStride, vStride, width, height);
+    }
+
+    public void StopCamera(string sessionId)
+    {
+        Engine.StopCamera(sessionId);
+    }
+
+    public IReadOnlyList<VideoFrameDto> PollParticipantVideoFrames(
+        string sessionId,
+        ulong afterSequence,
+        IReadOnlyList<string> subscribedIds)
+    {
+        return Engine.PollParticipantVideoFrames(sessionId, afterSequence, subscribedIds.ToArray())
+            .Select(f => new VideoFrameDto(
+                f.Sequence,
+                f.ParticipantId,
+                f.IsScreenShare,
+                f.Width,
+                f.Height,
+                f.YStride,
+                f.UStride,
+                f.VStride,
+                f.Y,
+                f.U,
+                f.V))
+            .ToArray();
+    }
+
+    public ChatMessageDto SendChatMessage(string sessionId, string senderName, string text)
+    {
+        var m = Engine.SendChatMessage(sessionId, senderName, text);
+        return new ChatMessageDto(m.Id, m.SenderId, m.SenderName, m.Text, m.TimestampMs);
+    }
+
+    public IReadOnlyList<ChatMessageDto> DrainChatMessages(string sessionId)
+    {
+        return Engine.DrainChatMessages(sessionId)
+            .Select(m => new ChatMessageDto(m.Id, m.SenderId, m.SenderName, m.Text, m.TimestampMs))
+            .ToArray();
+    }
+
+    public bool SendReaction(string sessionId, string senderName, string reaction, double? nowSec = null)
+    {
+        double t = nowSec ?? (DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() / 1000.0);
+        return Engine.SendReaction(sessionId, senderName, reaction, t);
+    }
+
+    public IReadOnlyList<ReactionEventDto> DrainReactions(string sessionId)
+    {
+        return Engine.DrainReactions(sessionId)
+            .Select(r => new ReactionEventDto(r.SenderId, r.SenderName, r.Reaction, r.TimestampMs))
+            .ToArray();
+    }
+
     // Native Windows MediaBridge helpers
     public static int MediaBridgeVersion() => MediaBridgeNative.rnr_media_bridge_version();
 
@@ -595,6 +720,62 @@ public sealed class CoreBridge : IDisposable
         }
     }
 
+    public static string ListCameraDevicesJson()
+    {
+        char[] buf = new char[8192];
+        int len = MediaBridgeNative.rnr_camera_list_devices_json(buf, buf.Length);
+        return len > 0 ? new string(buf, 0, len) : "[]";
+    }
+
+    public static IntPtr CreateCameraCapture(string? symbolicLink) =>
+        MediaBridgeNative.rnr_camera_capture_create(string.IsNullOrEmpty(symbolicLink) ? null : symbolicLink);
+
+    public static unsafe bool CaptureCameraFrameI420(
+        IntPtr captureHandle,
+        byte[] yBuf,
+        byte[] uBuf,
+        byte[] vBuf,
+        out uint width,
+        out uint height)
+    {
+        width = 0;
+        height = 0;
+        if (captureHandle == IntPtr.Zero) return false;
+        fixed (byte* py = yBuf)
+        fixed (byte* pu = uBuf)
+        fixed (byte* pv = vBuf)
+        {
+            return MediaBridgeNative.rnr_camera_capture_frame_i420(
+                captureHandle,
+                (IntPtr)py,
+                yBuf.Length,
+                (IntPtr)pu,
+                uBuf.Length,
+                (IntPtr)pv,
+                vBuf.Length,
+                out width,
+                out height) != 0;
+        }
+    }
+
+    public static void DestroyCameraCapture(IntPtr captureHandle)
+    {
+        if (captureHandle != IntPtr.Zero)
+        {
+            MediaBridgeNative.rnr_camera_capture_destroy(captureHandle);
+        }
+    }
+
+    public static bool SetHidMuteLed(bool muted) =>
+        MediaBridgeNative.rnr_hid_telephony_set_mute_led(muted ? 1 : 0) != 0;
+
+    public static string GetDefaultWasapiEndpointId(int flow)
+    {
+        char[] buf = new char[512];
+        int len = MediaBridgeNative.rnr_wasapi_get_default_endpoint_id(flow, buf, buf.Length);
+        return len > 0 ? new string(buf, 0, len) : string.Empty;
+    }
+
     public void Dispose()
     {
         _library?.Dispose();
@@ -662,5 +843,32 @@ public sealed class CoreBridge : IDisposable
 
         [DllImport("RockNRoll.MediaBridge.dll", CallingConvention = CallingConvention.StdCall)]
         internal static extern void rnr_wgc_capture_destroy(IntPtr handle);
+
+        [DllImport("RockNRoll.MediaBridge.dll", CallingConvention = CallingConvention.StdCall, CharSet = CharSet.Unicode)]
+        internal static extern int rnr_camera_list_devices_json([Out] char[] outBuf, int outBufChars);
+
+        [DllImport("RockNRoll.MediaBridge.dll", CallingConvention = CallingConvention.StdCall, CharSet = CharSet.Unicode)]
+        internal static extern IntPtr rnr_camera_capture_create(string? symbolicLinkOrNull);
+
+        [DllImport("RockNRoll.MediaBridge.dll", CallingConvention = CallingConvention.StdCall)]
+        internal static extern int rnr_camera_capture_frame_i420(
+            IntPtr handle,
+            IntPtr yOut,
+            int yCap,
+            IntPtr uOut,
+            int uCap,
+            IntPtr vOut,
+            int vCap,
+            out uint outWidth,
+            out uint outHeight);
+
+        [DllImport("RockNRoll.MediaBridge.dll", CallingConvention = CallingConvention.StdCall)]
+        internal static extern void rnr_camera_capture_destroy(IntPtr handle);
+
+        [DllImport("RockNRoll.MediaBridge.dll", CallingConvention = CallingConvention.StdCall)]
+        internal static extern int rnr_hid_telephony_set_mute_led(int muted);
+
+        [DllImport("RockNRoll.MediaBridge.dll", CallingConvention = CallingConvention.StdCall, CharSet = CharSet.Unicode)]
+        internal static extern int rnr_wasapi_get_default_endpoint_id(int flow, [Out] char[] outBuf, int outBufChars);
     }
 }

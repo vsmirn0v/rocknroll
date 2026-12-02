@@ -15,6 +15,7 @@ pub enum MeetingEngineKind {
     Community,
     Telemost,
     Trueconf,
+    Jitsi,
 }
 
 impl MeetingEngineKind {
@@ -24,6 +25,7 @@ impl MeetingEngineKind {
             Self::Community => "community",
             Self::Telemost => "telemost",
             Self::Trueconf => "trueconf",
+            Self::Jitsi => "jitsi",
         }
     }
 
@@ -33,13 +35,14 @@ impl MeetingEngineKind {
             "community" => Some(Self::Community),
             "telemost" => Some(Self::Telemost),
             "trueconf" => Some(Self::Trueconf),
+            "jitsi" => Some(Self::Jitsi),
             _ => None,
         }
     }
 
     pub fn persistence_hint(&self) -> Option<Self> {
         match self {
-            Self::Telemost | Self::Trueconf => None,
+            Self::Telemost | Self::Trueconf | Self::Jitsi => None,
             other => Some(*other),
         }
     }
@@ -51,6 +54,7 @@ pub enum MeetingEngineEvidence {
     Community,
     Telemost,
     Trueconf,
+    Jitsi,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -486,11 +490,549 @@ impl TrueConfTarget {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JitsiTarget {
+    pub invitation_url: Url,
+    pub origin_url: Url,
+    pub base_path: String,
+    pub room_id: String,
+    pub jwt: Option<String>,
+    pub invitation_password: Option<String>,
+}
+
+impl JitsiTarget {
+    pub fn muc_room_name(&self) -> String {
+        self.room_id.to_ascii_lowercase()
+    }
+
+    pub fn config_base_url(&self) -> Url {
+        let mut url = self.origin_url.clone();
+        url.set_path(&self.base_path);
+        url
+    }
+
+    pub fn config_candidate_urls(&self) -> Vec<Url> {
+        let mut out = Vec::new();
+        if !self.base_path.is_empty() {
+            let mut sub = self.origin_url.clone();
+            sub.set_path(&format!("{}/config.js", self.base_path));
+            out.push(sub);
+        }
+        let mut root = self.origin_url.clone();
+        root.set_path("/config.js");
+        if !out.contains(&root) {
+            out.push(root);
+        }
+        out
+    }
+
+    pub fn parse(text: &str) -> Result<Self, JoinError> {
+        let target = JoinTarget::parse(text, None)?;
+        let url = target.invitation_url;
+        let segments: Vec<&str> = url
+            .path_segments()
+            .map(|s| s.filter(|p| !p.is_empty()).collect())
+            .unwrap_or_default();
+        let Some(&last) = segments.last() else {
+            return Err(JoinError::InvalidLink);
+        };
+        let is_valid_seg = |seg: &str| {
+            !seg.is_empty()
+                && seg != "."
+                && seg != ".."
+                && seg.len() <= 256
+                && !seg.contains('/')
+                && !seg.contains('\\')
+                && !seg.contains('%')
+                && !seg.contains('#')
+                && !has_control_chars(seg)
+        };
+        if !segments.iter().all(|s| is_valid_seg(s)) {
+            return Err(JoinError::InvalidLink);
+        }
+        let base_path = if segments.len() > 1 {
+            format!("/{}", segments[..segments.len() - 1].join("/"))
+        } else {
+            String::new()
+        };
+        let jwt = url
+            .query_pairs()
+            .find(|(k, v)| k == "jwt" && !v.is_empty())
+            .map(|(_, v)| v.into_owned());
+        let invitation_password = ["password", "psw"].iter().find_map(|key| {
+            url.query_pairs()
+                .find(|(k, v)| k == *key && !v.is_empty())
+                .map(|(_, v)| v.into_owned())
+        });
+        let room_id = last.to_string();
+
+        Ok(Self {
+            invitation_url: url,
+            origin_url: target.origin_url,
+            base_path,
+            room_id,
+            jwt,
+            invitation_password,
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JitsiServerConfig {
+    pub config_base_url: Url,
+    pub domain: String,
+    pub anonymous_domain: Option<String>,
+    pub muc_domain: String,
+    pub focus_domain: String,
+    pub bosh_url: Option<Url>,
+    pub websocket_url: Option<Url>,
+    pub prefer_bosh: bool,
+    pub stun_servers: Vec<String>,
+    pub source_name_signaling: bool,
+    pub prefer_sctp: bool,
+}
+
+fn strip_js_comments_preserving_strings(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let chars: Vec<char> = input.chars().collect();
+    let mut i = 0;
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+
+    while i < chars.len() {
+        let c = chars[i];
+        if let Some(q) = quote {
+            out.push(c);
+            if escaped {
+                escaped = false;
+            } else if c == '\\' {
+                escaped = true;
+            } else if c == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        if c == '\'' || c == '"' {
+            quote = Some(c);
+            out.push(c);
+            i += 1;
+            continue;
+        }
+        if c == '/' && i + 1 < chars.len() {
+            if chars[i + 1] == '/' {
+                i += 2;
+                while i < chars.len() && chars[i] != '\n' && chars[i] != '\r' {
+                    i += 1;
+                }
+                continue;
+            } else if chars[i + 1] == '*' {
+                i += 2;
+                while i + 1 < chars.len() && !(chars[i] == '*' && chars[i + 1] == '/') {
+                    i += 1;
+                }
+                i = (i + 2).min(chars.len());
+                out.push(' ');
+                continue;
+            }
+        }
+        out.push(c);
+        i += 1;
+    }
+    out
+}
+
+fn extract_balanced_braces(text: &str, open_byte_idx: usize) -> Option<&str> {
+    let mut depth = 0usize;
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    let slice = &text[open_byte_idx..];
+    for (rel_idx, ch) in slice.char_indices() {
+        if let Some(q) = quote {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == q {
+                quote = None;
+            }
+        } else if ch == '\'' || ch == '"' {
+            quote = Some(ch);
+        } else if ch == '{' {
+            depth += 1;
+        } else if ch == '}' {
+            depth -= 1;
+            if depth == 0 {
+                return Some(&slice[1..rel_idx]);
+            }
+        }
+    }
+    None
+}
+
+fn find_last_assignment_brace<'a>(text: &'a str, lhs: &str) -> Option<&'a str> {
+    let mut pos = 0usize;
+    let mut found: Option<&'a str> = None;
+    while let Some(idx) = text[pos..].find(lhs) {
+        let abs = pos + idx;
+        let prev_ok = abs == 0
+            || matches!(
+                text[..abs].chars().next_back(),
+                Some(c) if c.is_whitespace() || c == ';' || c == '{'
+            );
+        if prev_ok {
+            let after = &text[abs + lhs.len()..];
+            let trimmed = after.trim_start();
+            if let Some(rest) = trimmed.strip_prefix('=') {
+                let rest_trim = rest.trim_start();
+                if rest_trim.starts_with('{') {
+                    let brace_offset = text.len() - rest_trim.len();
+                    if let Some(body) = extract_balanced_braces(text, brace_offset) {
+                        found = Some(body);
+                    }
+                }
+            }
+        }
+        pos = abs + lhs.len();
+    }
+    found
+}
+
+fn find_first_object_prop<'a>(text: &'a str, key: &str) -> Option<&'a str> {
+    let mut pos = 0usize;
+    while let Some(idx) = text[pos..].find(key) {
+        let abs = pos + idx;
+        let prev_ok = abs == 0
+            || matches!(
+                text[..abs].chars().next_back(),
+                Some(c) if c.is_whitespace() || c == ',' || c == '{'
+            );
+        if prev_ok {
+            let after = text[abs + key.len()..].trim_start();
+            if let Some(rest) = after.strip_prefix(':') {
+                let rest_trim = rest.trim_start();
+                if rest_trim.starts_with('{') {
+                    let brace_offset = text.len() - rest_trim.len();
+                    return extract_balanced_braces(text, brace_offset);
+                }
+            }
+        }
+        pos = abs + key.len();
+    }
+    None
+}
+
+fn eval_js_string_expr(expr: &str, vars: &[(&str, &str)]) -> Option<String> {
+    let mut out = String::new();
+    let mut parsed_any = false;
+    let mut rest = expr.trim_start();
+
+    while !rest.is_empty() {
+        let first = rest.chars().next()?;
+        if first == '\'' || first == '"' {
+            let quote = first;
+            let mut chars = rest[1..].char_indices();
+            let mut part = String::new();
+            let mut escaped = false;
+            let mut end_idx = None;
+            for (idx, ch) in &mut chars {
+                if escaped {
+                    part.push(ch);
+                    escaped = false;
+                } else if ch == '\\' {
+                    escaped = true;
+                } else if ch == quote {
+                    end_idx = Some(1 + idx + ch.len_utf8());
+                    break;
+                } else {
+                    part.push(ch);
+                }
+            }
+            let consumed = end_idx?;
+            out.push_str(&part);
+            parsed_any = true;
+            rest = &rest[consumed..];
+        } else if first.is_ascii_alphabetic() || first == '_' {
+            let len = rest
+                .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                .unwrap_or(rest.len());
+            let ident = &rest[..len];
+            let (_, val) = vars.iter().find(|(k, _)| *k == ident)?;
+            out.push_str(val);
+            parsed_any = true;
+            rest = &rest[len..];
+        } else {
+            return if parsed_any { Some(out) } else { None };
+        }
+
+        rest = rest.trim_start();
+        if let Some(after_plus) = rest.strip_prefix('+') {
+            rest = after_plus.trim_start();
+            continue;
+        }
+        break;
+    }
+    if parsed_any {
+        Some(out)
+    } else {
+        None
+    }
+}
+
+fn extract_js_prop_string(text: &str, key: &str, vars: &[(&str, &str)]) -> Option<String> {
+    let mut pos = 0usize;
+    let mut found = None;
+    while let Some(idx) = text[pos..].find(key) {
+        let abs = pos + idx;
+        let prev_ok = abs == 0
+            || matches!(
+                text[..abs].chars().next_back(),
+                Some(c) if c.is_whitespace() || c == ',' || c == '{'
+            );
+        if prev_ok {
+            let after = text[abs + key.len()..].trim_start();
+            if let Some(rest) = after.strip_prefix(':') {
+                if let Some(val) = eval_js_string_expr(rest, vars) {
+                    found = Some(val);
+                }
+            }
+        }
+        pos = abs + key.len();
+    }
+    found
+}
+
+fn extract_js_assigned_string(text: &str, lhs: &str, vars: &[(&str, &str)]) -> Option<String> {
+    let mut pos = 0usize;
+    let mut found = None;
+    while let Some(idx) = text[pos..].find(lhs) {
+        let abs = pos + idx;
+        let prev_ok = abs == 0
+            || matches!(
+                text[..abs].chars().next_back(),
+                Some(c) if c.is_whitespace() || c == ';' || c == '{'
+            );
+        if prev_ok {
+            let after = text[abs + lhs.len()..].trim_start();
+            if let Some(rest) = after.strip_prefix('=') {
+                if !rest.starts_with('=') {
+                    if let Some(val) = eval_js_string_expr(rest, vars) {
+                        found = Some(val);
+                    }
+                }
+            }
+        }
+        pos = abs + lhs.len();
+    }
+    found
+}
+
+fn extract_js_var_string(text: &str, name: &str) -> Option<String> {
+    for kw in ["var ", "let ", "const "] {
+        let needle = format!("{kw}{name}");
+        if let Some(val) = extract_js_assigned_string(text, &needle, &[]) {
+            return Some(val);
+        }
+    }
+    None
+}
+
+fn extract_js_bool(text: &str, needle: &str, sep: char) -> Option<bool> {
+    let mut pos = 0usize;
+    let mut found = None;
+    while let Some(idx) = text[pos..].find(needle) {
+        let abs = pos + idx;
+        let prev_ok = abs == 0
+            || matches!(
+                text[..abs].chars().next_back(),
+                Some(c) if c.is_whitespace() || c == ';' || c == ',' || c == '{'
+            );
+        if prev_ok {
+            let after = text[abs + needle.len()..].trim_start();
+            if let Some(rest) = after.strip_prefix(sep) {
+                let val_trim = rest.trim_start();
+                if val_trim.starts_with("true") {
+                    found = Some(true);
+                } else if val_trim.starts_with("false") {
+                    found = Some(false);
+                }
+            }
+        }
+        pos = abs + needle.len();
+    }
+    found
+}
+
+fn valid_jitsi_domain(raw: &str) -> Option<String> {
+    let trimmed = raw.trim().to_ascii_lowercase();
+    if trimmed.is_empty()
+        || trimmed.len() > 253
+        || !trimmed.contains('.')
+        || trimmed
+            .chars()
+            .any(|c| c.is_whitespace() || matches!(c, '/' | '?' | '#' | '@' | ':' | '\\'))
+    {
+        return None;
+    }
+    Some(trimmed)
+}
+
+fn resolve_jitsi_endpoint_url(
+    raw: &str,
+    base_url: &Url,
+    default_scheme: &str,
+    allowed_schemes: &[&str],
+) -> Option<Url> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 2048 {
+        return None;
+    }
+    let candidate = if trimmed.starts_with("//") {
+        format!("{default_scheme}:{trimmed}")
+    } else if trimmed.starts_with('/') {
+        let mut u = base_url.clone();
+        let _ = u.set_scheme(default_scheme);
+        u.set_path(trimmed);
+        u.set_query(None);
+        u.set_fragment(None);
+        u.into()
+    } else if !trimmed.contains("://") {
+        let mut u = base_url.clone();
+        let _ = u.set_scheme(default_scheme);
+        let prefix = if u.path().ends_with('/') {
+            u.path().to_string()
+        } else {
+            format!("{}/", u.path())
+        };
+        u.set_path(&format!("{prefix}{trimmed}"));
+        u.set_query(None);
+        u.set_fragment(None);
+        u.into()
+    } else {
+        trimmed.to_string()
+    };
+
+    let url = Url::parse(&candidate).ok()?;
+    let scheme = url.scheme().to_ascii_lowercase();
+    if !allowed_schemes.contains(&scheme.as_str())
+        || url.host_str().map_or(true, |h| h.is_empty())
+        || !url.username().is_empty()
+        || url.password().is_some()
+    {
+        return None;
+    }
+    Some(url)
+}
+
+pub fn parse_jitsi_config_js(bytes: &[u8], base_url: &Url) -> Option<JitsiServerConfig> {
+    if bytes.len() > 524_288 || bytes.is_empty() {
+        return None;
+    }
+    let raw = std::str::from_utf8(bytes).ok()?;
+    let stripped = strip_js_comments_preserving_strings(raw);
+    let subdir = extract_js_var_string(&stripped, "subdir")
+        .map(|s| if s.starts_with("<!--") { String::new() } else { s })
+        .unwrap_or_default();
+    let subdomain = extract_js_var_string(&stripped, "subdomain")
+        .map(|s| if s.starts_with("<!--") { String::new() } else { s })
+        .unwrap_or_default();
+    let vars = [
+        ("subdir", subdir.as_str()),
+        ("subdomain", subdomain.as_str()),
+    ];
+
+    let config_body = find_last_assignment_brace(&stripped, "config").unwrap_or("");
+    let hosts_body = find_last_assignment_brace(&stripped, "config.hosts")
+        .or_else(|| find_first_object_prop(config_body, "hosts"))
+        .unwrap_or("");
+
+    let domain = extract_js_assigned_string(&stripped, "config.hosts.domain", &vars)
+        .or_else(|| extract_js_prop_string(hosts_body, "domain", &vars))
+        .and_then(|s| valid_jitsi_domain(&s))?;
+    let muc_domain = extract_js_assigned_string(&stripped, "config.hosts.muc", &vars)
+        .or_else(|| extract_js_prop_string(hosts_body, "muc", &vars))
+        .and_then(|s| valid_jitsi_domain(&s))?;
+    let anonymous_domain =
+        extract_js_assigned_string(&stripped, "config.hosts.anonymousdomain", &vars)
+            .or_else(|| extract_js_prop_string(hosts_body, "anonymousdomain", &vars))
+            .and_then(|s| valid_jitsi_domain(&s));
+    let focus_domain = extract_js_assigned_string(&stripped, "config.hosts.focus", &vars)
+        .or_else(|| extract_js_prop_string(hosts_body, "focus", &vars))
+        .and_then(|s| valid_jitsi_domain(&s))
+        .unwrap_or_else(|| format!("focus.{domain}"));
+
+    let bosh_url = extract_js_assigned_string(&stripped, "config.bosh", &vars)
+        .or_else(|| extract_js_prop_string(config_body, "bosh", &vars))
+        .and_then(|s| resolve_jitsi_endpoint_url(&s, base_url, "https", &["https"]));
+    let websocket_url = extract_js_assigned_string(&stripped, "config.websocket", &vars)
+        .or_else(|| extract_js_prop_string(config_body, "websocket", &vars))
+        .and_then(|s| resolve_jitsi_endpoint_url(&s, base_url, "wss", &["wss"]));
+
+    if bosh_url.is_none() && websocket_url.is_none() {
+        return None;
+    }
+
+    let prefer_bosh = extract_js_bool(&stripped, "config.preferBosh", '=')
+        .or_else(|| extract_js_bool(config_body, "preferBosh", ':'))
+        .unwrap_or(false);
+    let bridge_body = find_last_assignment_brace(&stripped, "config.bridgeChannel")
+        .or_else(|| find_first_object_prop(config_body, "bridgeChannel"))
+        .unwrap_or("");
+    let prefer_sctp = extract_js_bool(&stripped, "config.bridgeChannel.preferSctp", '=')
+        .or_else(|| extract_js_bool(bridge_body, "preferSctp", ':'))
+        .unwrap_or(false);
+    let flags_body = find_last_assignment_brace(&stripped, "config.flags")
+        .or_else(|| find_first_object_prop(config_body, "flags"))
+        .unwrap_or("");
+    let source_name_signaling = extract_js_bool(&stripped, "config.flags.sourceNameSignaling", '=')
+        .or_else(|| extract_js_bool(flags_body, "sourceNameSignaling", ':'))
+        .unwrap_or(true);
+
+    let p2p_body = find_last_assignment_brace(&stripped, "config.p2p")
+        .or_else(|| find_first_object_prop(config_body, "p2p"))
+        .unwrap_or("");
+    let mut stun_servers = Vec::new();
+    let mut pos = 0usize;
+    while let Some(idx) = p2p_body[pos..].find("urls") {
+        let abs = pos + idx;
+        let after = p2p_body[abs + 4..].trim_start();
+        if let Some(rest) = after.strip_prefix(':') {
+            if let Some(val) = eval_js_string_expr(rest, &vars) {
+                let t = val.trim().to_string();
+                if (t.starts_with("stun:")
+                    || t.starts_with("stuns:")
+                    || t.starts_with("turn:")
+                    || t.starts_with("turns:"))
+                    && !stun_servers.contains(&t)
+                {
+                    stun_servers.push(t);
+                }
+            }
+        }
+        pos = abs + 4;
+    }
+
+    Some(JitsiServerConfig {
+        config_base_url: base_url.clone(),
+        domain,
+        anonymous_domain,
+        muc_domain,
+        focus_domain,
+        bosh_url,
+        websocket_url,
+        prefer_bosh,
+        stun_servers,
+        source_name_signaling,
+        prefer_sctp,
+    })
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum JoinDestination {
     Jam(JamTarget),
     Guest(JoinTarget),
     Telemost(TelemostTarget),
     Trueconf(TrueConfTarget),
+    Jitsi(JitsiTarget),
 }
 
 impl JoinDestination {
@@ -500,6 +1042,7 @@ impl JoinDestination {
             Self::Guest(t) => &t.invitation_url,
             Self::Telemost(t) => &t.invitation_url,
             Self::Trueconf(t) => &t.invitation_url,
+            Self::Jitsi(t) => &t.invitation_url,
         }
     }
 
@@ -509,6 +1052,7 @@ impl JoinDestination {
             Self::Guest(_) => MeetingEngineKind::Guest,
             Self::Telemost(_) => MeetingEngineKind::Telemost,
             Self::Trueconf(_) => MeetingEngineKind::Trueconf,
+            Self::Jitsi(_) => MeetingEngineKind::Jitsi,
         }
     }
 
@@ -518,6 +1062,7 @@ impl JoinDestination {
             Self::Guest(t) => &t.room_id,
             Self::Telemost(t) => &t.room_id,
             Self::Trueconf(t) => &t.room_id,
+            Self::Jitsi(t) => &t.room_id,
         }
     }
 
@@ -586,6 +1131,7 @@ impl JoinDestination {
             }
             MeetingEngineKind::Telemost => Ok(Self::Telemost(TelemostTarget::parse(s)?)),
             MeetingEngineKind::Trueconf => Ok(Self::Trueconf(TrueConfTarget::parse(s)?)),
+            MeetingEngineKind::Jitsi => Ok(Self::Jitsi(JitsiTarget::parse(s)?)),
         }
     }
 
@@ -606,6 +1152,9 @@ impl JoinDestination {
             }
             MeetingEngineDetection::Verified(MeetingEngineEvidence::Trueconf) => {
                 Self::verified(invitation, MeetingEngineKind::Trueconf).map(Some)
+            }
+            MeetingEngineDetection::Verified(MeetingEngineEvidence::Jitsi) => {
+                Self::verified(invitation, MeetingEngineKind::Jitsi).map(Some)
             }
             MeetingEngineDetection::Ambiguous => known_engine
                 .map(|engine| Self::verified(invitation, engine))
@@ -732,5 +1281,68 @@ mod tests {
         .unwrap()
         .unwrap();
         assert_eq!(resolved.engine_kind(), MeetingEngineKind::Trueconf);
+    }
+
+    #[test]
+    fn parses_jitsi_targets_and_config_js_variants() {
+        let sp = JitsiTarget::parse("https://jitsi.speechpro.com/DK5").unwrap();
+        assert_eq!(sp.room_id, "DK5");
+        assert_eq!(sp.muc_room_name(), "dk5");
+        assert_eq!(sp.base_path, "");
+
+        let kc = JitsiTarget::parse("https://kachat.app/jitsi/test?jwt=abc&psw=pw").unwrap();
+        assert_eq!(kc.room_id, "test");
+        assert_eq!(kc.base_path, "/jitsi");
+        assert_eq!(kc.jwt.as_deref(), Some("abc"));
+        assert_eq!(kc.invitation_password.as_deref(), Some("pw"));
+        assert_eq!(kc.config_candidate_urls().len(), 2);
+
+        let sp_js = br#"
+        var subdir = '';
+        var subdomain = '';
+        var config = {
+            hosts: {
+                domain: 'jitsi.speechpro.com',
+                anonymousdomain: 'guest.jitsi.speechpro.com',
+                muc: 'conference.' + subdomain + 'jitsi.speechpro.com',
+            },
+            bosh: 'https://jitsi.speechpro.com/' + subdir + 'http-bind',
+            p2p: { stunServers: [ { urls: 'stun:jitsi.speechpro.com:3478' } ] }
+        };
+        "#;
+        let parsed_sp =
+            parse_jitsi_config_js(sp_js, &Url::parse("https://jitsi.speechpro.com").unwrap())
+                .unwrap();
+        assert_eq!(parsed_sp.domain, "jitsi.speechpro.com");
+        assert_eq!(
+            parsed_sp.anonymous_domain.as_deref(),
+            Some("guest.jitsi.speechpro.com")
+        );
+        assert_eq!(
+            parsed_sp.bosh_url.as_ref().map(|u| u.as_str()),
+            Some("https://jitsi.speechpro.com/http-bind")
+        );
+        assert_eq!(parsed_sp.stun_servers, vec!["stun:jitsi.speechpro.com:3478"]);
+
+        let kc_js = br#"
+        var config = {};
+        config.hosts = {};
+        config.hosts.domain = 'meet.jitsi';
+        var subdir = '';
+        config.hosts.muc = 'muc.meet.jitsi';
+        config.bosh = 'https://kachat.app/jitsi/' + subdir + 'http-bind';
+        config.websocket = 'wss://kachat.app/jitsi/' + subdir + 'xmpp-websocket';
+        config.hosts.focus = 'focus.meet.jitsi';
+        "#;
+        let parsed_kc =
+            parse_jitsi_config_js(kc_js, &Url::parse("https://kachat.app/jitsi").unwrap())
+                .unwrap();
+        assert_eq!(parsed_kc.domain, "meet.jitsi");
+        assert_eq!(parsed_kc.muc_domain, "muc.meet.jitsi");
+        assert_eq!(parsed_kc.focus_domain, "focus.meet.jitsi");
+        assert_eq!(
+            parsed_kc.websocket_url.as_ref().map(|u| u.as_str()),
+            Some("wss://kachat.app/jitsi/xmpp-websocket")
+        );
     }
 }

@@ -184,6 +184,14 @@ public struct MeetingSessionCapabilities: Equatable, Sendable {
              supportsAutonomousParticipation: false, supportsParticipantVolume: true, supportsScreenOnlyVideo: true,
              supportsIndependentCameraAndShare: true, supportsScreenShareVP9: false)
     }
+
+    public static let jitsi = Self(
+        supportsChatRead: true, supportsChatSend: true, supportsChatHistory: true,
+        supportsApprovedChatCorrelation: true, supportsReactions: true, supportsProviderTranscript: false,
+        supportsLocalTranscription: true, supportsVoiceReply: GuestSystemAudio.voiceRepliesEnabled,
+        supportsAutonomousParticipation: false, supportsParticipantVolume: false, supportsScreenOnlyVideo: true,
+        supportsIndependentCameraAndShare: true, supportsScreenShareVP9: false
+    )
 }
 
 public enum RecoveryExecutorKind: String, Sendable {

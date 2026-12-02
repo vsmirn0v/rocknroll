@@ -22,6 +22,7 @@ work/
 output/
 *.xcresult/
 CoreRust/target/
+NativeLinuxGuest/rocknroll-linux-app/target/
 NativeWindowsGuest/**/bin/
 NativeWindowsGuest/**/obj/
 NativeWindowsGuest/.vs/

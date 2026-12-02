@@ -54,14 +54,16 @@ final class MeetingEngineDetectorTests: XCTestCase {
         let invitation = URL(string: "https://rock.example.test/private-room?psw=secret&name=Alice")!
         let result = try await detector().detect(invitation)
         XCTAssertEqual(result, .verified(.guest(endpoint: URL(string: "https://backend.example.test")!)))
-        XCTAssertEqual(Fixture.received.count, 1)
-        let request = try XCTUnwrap(Fixture.received.first)
+        XCTAssertFalse(Fixture.received.isEmpty)
+        let request = try XCTUnwrap(Fixture.received.first { $0.url?.path == "/.well-known/s2b-services.json" })
         XCTAssertEqual(request.url?.path, "/.well-known/s2b-services.json")
-        XCTAssertNil(request.url?.query)
-        XCTAssertNil(request.httpBody)
-        XCTAssertNil(request.value(forHTTPHeaderField: "Referer"))
-        XCTAssertNil(request.value(forHTTPHeaderField: "Authorization"))
-        XCTAssertEqual(request.httpMethod, "GET")
+        for probed in Fixture.received {
+            XCTAssertNil(probed.url?.query)
+            XCTAssertNil(probed.httpBody)
+            XCTAssertNil(probed.value(forHTTPHeaderField: "Referer"))
+            XCTAssertNil(probed.value(forHTTPHeaderField: "Authorization"))
+            XCTAssertEqual(probed.httpMethod, "GET")
+        }
     }
 
     func testCommunityRequiresAnExplicitCompatibleProtocolAndMatchingRoom() async throws {

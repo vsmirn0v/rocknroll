@@ -26,9 +26,9 @@ use rocknroll_ai::{
     ListenModelEntry, LlmProviderKind, ModelInstallStatus,
 };
 use rocknroll_domain::{
-    compute_viewport_subscriptions, CatchUpTimeline, DiagnosticRingBuffer, JoinDestination,
-    MeetingEngineKind, MeetingInputPolicy, MeetingReaction, MissedReason, RecentRoom, RecentRooms,
-    RosterOrderCache, RosterParticipantInput, TranscriptSegment,
+    compute_viewport_subscriptions, CatchUpTimeline, DiagnosticRingBuffer, JitsiTarget,
+    JoinDestination, MeetingEngineKind, MeetingInputPolicy, MeetingReaction, MissedReason,
+    RecentRoom, RecentRooms, RosterOrderCache, RosterParticipantInput, TranscriptSegment,
 };
 use rocknroll_library::{
     default_user_data_dir, ExportMode, MeetingHistorySummary, MeetingLibraryStore,
@@ -46,7 +46,10 @@ use rocknroll_mcp::{default_mcp_socket_path, LinuxMcpSocketServer, McpProfile, M
 use rocknroll_media::{ClonedVoiceBackendRouter, VoiceBackend, VoiceReadiness};
 #[cfg(feature = "livekit-webrtc")]
 use rocknroll_providers::LiveKitRockSession;
-use rocknroll_providers::{GuestBootstrapService, JamService, UniversalMeetingEngine};
+use rocknroll_providers::{
+    GuestBootstrapService, JamService, JitsiBootstrapService, JitsiLiveSession, JitsiPreparedRoom,
+    UniversalMeetingEngine,
+};
 use rocknroll_sync::{
     run_folder_sync_bounded, CloudZoneSession, SyncPolicyOutcome, SyncZoneKind, SyncZoneRecord,
 };
@@ -110,6 +113,15 @@ impl Default for HardwareStatus {
 
 #[allow(dead_code)]
 #[derive(Debug, Clone)]
+pub struct ResolvedJoin {
+    pub dest: JoinDestination,
+    pub canonical_url: String,
+    pub livekit_creds: Option<(String, String)>,
+    pub jitsi_prepared: Option<JitsiPreparedRoom>,
+    pub label_override: Option<String>,
+}
+
+#[derive(Debug, Clone)]
 pub enum Message {
     Tick,
     JoinInputChanged(String),
@@ -118,9 +130,11 @@ pub enum Message {
     StartInstantMeeting,
     JoinSubmitted,
     JoinUrl(String),
-    JoinResolved(Result<(JoinDestination, String, Option<(String, String)>, Option<String>), String>),
+    JoinResolved(Result<ResolvedJoin, String>),
     #[cfg(feature = "livekit-webrtc")]
     LiveKitConnected(Uuid, Result<Arc<LiveKitSessionHolder>, String>),
+    JitsiConnected(Uuid, Result<Arc<JitsiLiveSession>, String>),
+    JitsiActionDone(Result<(), String>),
     InstantLeave,
     LeaveDrained(Uuid, Option<JoinDestination>),
     ToggleMute,
@@ -202,6 +216,7 @@ pub struct CallUiState {
     pub timeline: CatchUpTimeline,
     #[cfg(feature = "livekit-webrtc")]
     pub livekit: Option<Arc<LiveKitSessionHolder>>,
+    pub jitsi: Option<Arc<JitsiLiveSession>>,
     pub last_video_seq: u64,
 }
 
@@ -442,6 +457,38 @@ impl RockLinuxApp {
                             }
                         }
                     }
+                    let mut jitsi_reaction_toast: Option<String> = None;
+                    if let Some(jitsi) = call.jitsi.clone() {
+                        let live_parts = jitsi.list_participants();
+                        let mut next = Vec::with_capacity(live_parts.len() + 1);
+                        next.push(RosterParticipantInput {
+                            id: "local-self".into(),
+                            name: self.display_name.clone(),
+                            is_local: true,
+                            speaking: !call.muted,
+                            has_video: call.camera_on,
+                            is_sharing: call.screen_share_on,
+                        });
+                        for lp in live_parts {
+                            next.push(RosterParticipantInput {
+                                id: lp.id,
+                                name: lp.name,
+                                is_local: false,
+                                speaking: lp.speaking,
+                                has_video: lp.has_video,
+                                is_sharing: lp.is_sharing,
+                            });
+                        }
+                        call.ordered_ids = call.roster_cache.order(&next);
+                        call.participants = next;
+                        for chat in jitsi.drain_chat_messages() {
+                            call.chat_messages.push((chat.sender_name, chat.text));
+                        }
+                        for react in jitsi.drain_reactions() {
+                            jitsi_reaction_toast =
+                                Some(format!("{}: {}", react.sender_name, react.reaction));
+                        }
+                    }
                     for p in &call.participants {
                         if self.snapshots.latest_frame(&p.id).is_none() {
                             let frame = DecodedVideoFrame::dummy_color_bars(
@@ -452,6 +499,9 @@ impl RockLinuxApp {
                             );
                             self.snapshots.update_frame(frame);
                         }
+                    }
+                    if let Some(toast) = jitsi_reaction_toast {
+                        self.show_toast(toast);
                     }
                 }
                 return Task::done(Message::PollInstanceRequests);
@@ -500,13 +550,21 @@ impl RockLinuxApp {
                 let display = self.display_name.clone();
                 return Task::perform(resolve_join_async(raw, display), Message::JoinResolved);
             }
-            Message::JoinResolved(Ok((dest, canonical_url, creds_opt, label_override))) => {
+            Message::JoinResolved(Ok(resolved)) => {
+                let ResolvedJoin {
+                    dest,
+                    canonical_url,
+                    livekit_creds,
+                    jitsi_prepared,
+                    label_override,
+                } = resolved;
                 let engine_kind = dest.engine_kind();
                 let room_label = label_override.unwrap_or_else(|| match &dest {
                     JoinDestination::Jam(j) => format!("Jam: {}", j.jam_id),
                     JoinDestination::Guest(g) => format!("Room: {}", g.room_id),
                     JoinDestination::Telemost(t) => format!("Telemost: {}", t.room_id),
                     JoinDestination::Trueconf(tc) => format!("TrueConf: {}", tc.room_id),
+                    JoinDestination::Jitsi(js) => format!("Jitsi: {}", js.room_id),
                 });
 
                 if let Ok(parsed_url) = Url::parse(&canonical_url) {
@@ -538,20 +596,26 @@ impl RockLinuxApp {
                             async { inhibit_idle("Active Rock'n'Roll call").await.ok() },
                             |_| Message::Tick,
                         );
+                        let mut tasks = vec![inhibit_task];
+                        if let Some(prepared) = jitsi_prepared {
+                            tasks.push(Task::perform(
+                                JitsiLiveSession::connect(prepared),
+                                move |res| Message::JitsiConnected(session_id, res),
+                            ));
+                        }
                         #[cfg(feature = "livekit-webrtc")]
-                        if let Some((server_url, token)) = creds_opt {
-                            let connect_task = Task::perform(
+                        if let Some((server_url, token)) = livekit_creds {
+                            tasks.push(Task::perform(
                                 async move {
                                     LiveKitRockSession::connect(&server_url, &token)
                                         .await
                                         .map(|s| Arc::new(LiveKitSessionHolder(Mutex::new(Some(s)))))
                                 },
                                 move |res| Message::LiveKitConnected(session_id, res),
-                            );
-                            return Task::batch([inhibit_task, connect_task]);
+                            ));
                         }
-                        let _ = creds_opt;
-                        return inhibit_task;
+                        let _ = livekit_creds;
+                        return Task::batch(tasks);
                     }
                     Ok(None) => {
                         self.show_toast("Leaving previous call, queued next join…");
@@ -575,6 +639,23 @@ impl RockLinuxApp {
                 self.diagnostics.push(format!("livekit_connect_error: {e}"));
                 self.show_toast(format!("WebRTC media connect warning: {e}"));
             }
+            Message::JitsiConnected(sid, Ok(sess)) => {
+                if let Some(call) = &mut self.call {
+                    if call.active_session_id == sid {
+                        call.jitsi = Some(sess);
+                        self.show_toast("Connected live Jitsi XMPP/Jingle (muted)");
+                    }
+                }
+            }
+            Message::JitsiConnected(_sid, Err(e)) => {
+                self.diagnostics.push(format!("jitsi_connect_error: {e}"));
+                self.show_toast(format!("Jitsi live connect warning: {e}"));
+            }
+            Message::JitsiActionDone(Ok(())) => {}
+            Message::JitsiActionDone(Err(e)) => {
+                self.diagnostics.push(format!("jitsi_action_error: {e}"));
+                self.show_toast(format!("Jitsi action error: {e}"));
+            }
             Message::JoinResolved(Err(err)) => {
                 self.diagnostics.push(format!("join_error: {err}"));
                 self.show_toast(format!("Join failed: {err}"));
@@ -591,11 +672,15 @@ impl RockLinuxApp {
                     } else {
                         Task::none()
                     };
+                    let jitsi_session = call.jitsi.take();
                     #[cfg(feature = "livekit-webrtc")]
                     let livekit_holder = call.livekit.take();
                     let _ = &mut call;
                     let drain_task = Task::perform(
                         async move {
+                            if let Some(jitsi) = jitsi_session {
+                                jitsi.disconnect().await;
+                            }
                             #[cfg(feature = "livekit-webrtc")]
                             if let Some(holder) = livekit_holder {
                                 let sess = holder.0.lock().ok().and_then(|mut g| g.take());
@@ -621,6 +706,9 @@ impl RockLinuxApp {
                     call.muted = !call.muted;
                     if let Some(sess) = self.engine.session_mut(&call.active_session_id) {
                         let _ = sess.set_microphone(!call.muted);
+                    }
+                    if let Some(jitsi) = &call.jitsi {
+                        jitsi.set_microphone(!call.muted);
                     }
                     #[cfg(feature = "livekit-webrtc")]
                     if let Some(holder) = &call.livekit {
@@ -706,6 +794,13 @@ impl RockLinuxApp {
                 if let Some(call) = &mut self.call {
                     let txt = call.chat_draft.trim().to_string();
                     if !txt.is_empty() {
+                        if let Some(jitsi) = call.jitsi.clone() {
+                            call.chat_draft.clear();
+                            return Task::perform(
+                                async move { jitsi.send_chat_message(&txt).await.map(|_| ()) },
+                                Message::JitsiActionDone,
+                            );
+                        }
                         if let Some(sess) = self.engine.session_mut(&call.active_session_id) {
                             match sess.send_chat(&txt) {
                                 Ok(()) => {
@@ -719,6 +814,26 @@ impl RockLinuxApp {
                 }
             }
             Message::SendReaction(reaction) => {
+                let emoji = match reaction {
+                    MeetingReaction::Heart => "❤️",
+                    MeetingReaction::Like => "👍",
+                    MeetingReaction::Smile => "😄",
+                    MeetingReaction::Applause => "👏",
+                    MeetingReaction::Fire => "🔥",
+                    MeetingReaction::Wave => "👋",
+                    MeetingReaction::Handshake => "🤝",
+                    MeetingReaction::Thanks => "🙏",
+                    MeetingReaction::Thinking => "🤔",
+                    MeetingReaction::Sad => "😢",
+                    MeetingReaction::Dislike => "👎",
+                    MeetingReaction::Surprise => "😮",
+                };
+                if let Some(jitsi) = self.call.as_ref().and_then(|c| c.jitsi.clone()) {
+                    return Task::perform(
+                        async move { jitsi.send_reaction(emoji).await },
+                        Message::JitsiActionDone,
+                    );
+                }
                 self.show_toast(format!("Reaction sent: {:?}", reaction));
             }
             Message::NoteBodyChanged(md) => {
@@ -1119,6 +1234,7 @@ impl RockLinuxApp {
             timeline: CatchUpTimeline::default(),
             #[cfg(feature = "livekit-webrtc")]
             livekit: None,
+            jitsi: None,
             last_video_seq: 0,
         });
         self.active_tab = ActiveTab::Meeting;
@@ -1200,7 +1316,7 @@ impl RockLinuxApp {
         .align_y(Alignment::Center);
 
         let mut recents_col = column![
-            text("Recent Rooms (4-Engine Parity: Guest · Rock · Telemost · TrueConf)").size(14)
+            text("Recent Rooms (5-Engine Parity: Guest · Rock · Telemost · TrueConf · Jitsi)").size(14)
         ]
         .spacing(6);
         for item in self.recents.items.iter().take(10) {
@@ -1654,10 +1770,7 @@ async fn probe_hardware_async(data_dir: PathBuf) -> HardwareStatus {
     }
 }
 
-async fn resolve_join_async(
-    raw: String,
-    display_name: String,
-) -> Result<(JoinDestination, String, Option<(String, String)>, Option<String>), String> {
+async fn resolve_join_async(raw: String, display_name: String) -> Result<ResolvedJoin, String> {
     let dest = JoinDestination::parse(&raw, None).map_err(|e| e.to_string())?;
     let (canonical, creds_opt, label_override) = match &dest {
         JoinDestination::Jam(j) => {
@@ -1678,6 +1791,20 @@ async fn resolve_join_async(
             )
         }
         JoinDestination::Guest(target) => {
+            if let Ok(jitsi_target) = JitsiTarget::parse(target.invitation_url.as_str()) {
+                let svc = JitsiBootstrapService::new();
+                if let Ok(prepared) = svc.prepare(&jitsi_target, &display_name).await {
+                    let canonical = prepared.target.invitation_url.to_string();
+                    let label = format!("Jitsi: {}", jitsi_target.room_id);
+                    return Ok(ResolvedJoin {
+                        dest: JoinDestination::Jitsi(jitsi_target),
+                        canonical_url: canonical,
+                        livekit_creds: None,
+                        jitsi_prepared: Some(prepared),
+                        label_override: Some(label),
+                    });
+                }
+            }
             let inv = rocknroll_domain::GuestInvitation::parse(target.invitation_url.as_str())
                 .map_err(|e| e.to_string())?;
             let svc = GuestBootstrapService::new();
@@ -1696,7 +1823,13 @@ async fn resolve_join_async(
         }
         _ => (raw, None, None),
     };
-    Ok((dest, canonical, creds_opt, label_override))
+    Ok(ResolvedJoin {
+        dest,
+        canonical_url: canonical,
+        livekit_creds: creds_opt,
+        jitsi_prepared: None,
+        label_override,
+    })
 }
 
 fn render_plain_gfm(markdown: &str) -> String {

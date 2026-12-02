@@ -14,7 +14,7 @@ pub use snappy::{
     RosterParticipantInput, ViewportSubscriptionPlan,
 };
 pub use targets::{
-    decode_invitation_password, GuestInvitation, JamTarget, JoinDestination, JoinError, JoinTarget,
-    MeetingEngineDetection, MeetingEngineEvidence, MeetingEngineKind, MeetingRoomIdentity,
-    TelemostTarget, TrueConfTarget,
+    decode_invitation_password, parse_jitsi_config_js, GuestInvitation, JamTarget, JitsiServerConfig,
+    JitsiTarget, JoinDestination, JoinError, JoinTarget, MeetingEngineDetection,
+    MeetingEngineEvidence, MeetingEngineKind, MeetingRoomIdentity, TelemostTarget, TrueConfTarget,
 };

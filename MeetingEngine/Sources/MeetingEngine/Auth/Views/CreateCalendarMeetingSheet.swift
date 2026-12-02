@@ -394,6 +394,7 @@ public struct CreateCalendarMeetingSheet: View {
                         Text(L("Auto-detect")).tag(MeetingEngineKind?.none)
                         Text(SiteAuthEngineLabel.title(for: .trueconf)).tag(MeetingEngineKind?.some(.trueconf))
                         Text(SiteAuthEngineLabel.title(for: .telemost)).tag(MeetingEngineKind?.some(.telemost))
+                        Text(SiteAuthEngineLabel.title(for: .jitsi)).tag(MeetingEngineKind?.some(.jitsi))
                     }
                     .disabled(createdRoom != nil)
                 }

@@ -7,24 +7,25 @@ import XCTest
 final class UniversalMeetingEngineTests: XCTestCase {
     func testConfigurationParsesProviderFilter() {
         let all = UniversalMeetingEngine.Configuration.current(environment: [:])
-        XCTAssertEqual(all.enabledProviders, [.guest, .community, .telemost, .trueconf])
+        XCTAssertEqual(all.enabledProviders, [.guest, .community, .telemost, .trueconf, .jitsi])
 
         let subset = UniversalMeetingEngine.Configuration.current(environment: [
-            "ROCK_UNIVERSAL_PROVIDERS": "guest, trueconf",
+            "ROCK_UNIVERSAL_PROVIDERS": "guest, trueconf, jitsi",
         ])
-        XCTAssertEqual(subset.enabledProviders, [.guest, .trueconf])
+        XCTAssertEqual(subset.enabledProviders, [.guest, .trueconf, .jitsi])
     }
 
-    func testCreatesSessionsForAllFourProviders() throws {
+    func testCreatesSessionsForAllFiveProviders() throws {
         let engine = UniversalMeetingEngine(sharedAudio: nil)
         let urls = [
             "https://jazz.example.com/room-guest?psw=secret123",
             "https://rock.glowsoft.ru/jams/rock-room",
             "https://telemost.yandex.ru/j/1234567890",
             "https://trueconf.example.com/c/1234567890",
+            "https://jitsi.example.com/DK5",
         ]
-        let expectedKinds: [MeetingEngineKind] = [.guest, .community, .telemost, .trueconf]
-        let kinds = [MeetingEngineKind.guest, .community, .telemost, .trueconf]
+        let expectedKinds: [MeetingEngineKind] = [.guest, .community, .telemost, .trueconf, .jitsi]
+        let kinds = [MeetingEngineKind.guest, .community, .telemost, .trueconf, .jitsi]
 
         var retained: [MeetingSession] = []
         for ((raw, kind), expected) in zip(zip(urls, kinds), expectedKinds) {
@@ -33,7 +34,7 @@ final class UniversalMeetingEngineTests: XCTestCase {
             XCTAssertEqual(session.kind, expected)
             retained.append(session)
         }
-        XCTAssertEqual(engine.activeSessionCount, 4)
+        XCTAssertEqual(engine.activeSessionCount, 5)
 
         retained.removeAll()
         XCTAssertEqual(engine.activeSessionCount, 0)

@@ -22,7 +22,7 @@ public enum NativeDesktopRTCError: Error, Equatable, LocalizedError {
 /// (WebRTC can be stuck for seconds behind the audio device).
 @MainActor
 final class NativeDesktopRTCPeer: NSObject, LKRTCPeerConnectionDelegate {
-    enum Topology { case split, composite }
+    enum Topology { case split, composite, jitsi }
     let target: String
     let topology: Topology
     let factory: LKRTCPeerConnectionFactory
@@ -34,6 +34,7 @@ final class NativeDesktopRTCPeer: NSObject, LKRTCPeerConnectionDelegate {
     var onTrack: ((String, LKRTCVideoTrack) -> Void)?
     /// A received (not sent) audio track by transceiver mid, for local transcription.
     var onAudioTrack: ((String, LKRTCAudioTrack) -> Void)?
+    var onDataChannel: ((LKRTCDataChannel) -> Void)?
     var onState: ((LKRTCIceConnectionState) -> Void)?
     var onLocalCamera: ((LKRTCVideoTrack?) -> Void)?
     private(set) var closed = false
@@ -83,17 +84,36 @@ final class NativeDesktopRTCPeer: NSObject, LKRTCPeerConnectionDelegate {
         super.init()
         // Creation waits on WebRTC's threads too, so it runs on the native queue.
         let servers = Self.servers(ice), publisher = target == "PUBLISHER"
-        let (pc, publishing) = try await native.run("create-peer-connection") { [self] () -> (LKRTCPeerConnection, Publishing?) in
-            let config = LKRTCConfiguration(); config.sdpSemantics = .unifiedPlan
-            config.iceServers = servers
-            guard let pc = factory.peerConnection(with: config,
-                constraints: LKRTCMediaConstraints(mandatoryConstraints: nil, optionalConstraints: nil), delegate: self)
-            else { throw NativeDesktopRTCError.invalidResponse }
-            let publishing = publisher ? try Self.makePublishing(factory: factory, connection: pc, audioProfile: audioProfile) : nil
-            return (pc, publishing)
+        let jitsiAudioTrack: LKRTCAudioTrack?
+        if topology == .jitsi {
+            let created = try await native.run("create-peer-connection-jitsi") { [self] () -> (LKRTCPeerConnection, LKRTCAudioTrack) in
+                let config = LKRTCConfiguration(); config.sdpSemantics = .unifiedPlan
+                config.iceServers = servers
+                guard let pc = factory.peerConnection(with: config,
+                    constraints: LKRTCMediaConstraints(mandatoryConstraints: nil, optionalConstraints: nil), delegate: self)
+                else { throw NativeDesktopRTCError.invalidResponse }
+                let source = factory.audioSource(with: LKRTCMediaConstraints(mandatoryConstraints: audioProfile.audioConstraints, optionalConstraints: nil))
+                let track = factory.audioTrack(with: source, trackId: "microphone")
+                track.isEnabled = false
+                return (pc, track)
+            }
+            connection = created.0
+            jitsiAudioTrack = created.1
+            audioTrack = jitsiAudioTrack
+            onMicrophoneTrack?(created.1)
+        } else {
+            let (pc, publishing) = try await native.run("create-peer-connection") { [self] () -> (LKRTCPeerConnection, Publishing?) in
+                let config = LKRTCConfiguration(); config.sdpSemantics = .unifiedPlan
+                config.iceServers = servers
+                guard let pc = factory.peerConnection(with: config,
+                    constraints: LKRTCMediaConstraints(mandatoryConstraints: nil, optionalConstraints: nil), delegate: self)
+                else { throw NativeDesktopRTCError.invalidResponse }
+                let publishing = publisher ? try Self.makePublishing(factory: factory, connection: pc, audioProfile: audioProfile) : nil
+                return (pc, publishing)
+            }
+            connection = pc
+            if let publishing { installPublishing(publishing) }
         }
-        connection = pc
-        if let publishing { installPublishing(publishing) }
     }
     private static func servers(_ values: [[String: Any]]) -> [LKRTCIceServer] {
         values.compactMap { value in
@@ -317,6 +337,12 @@ final class NativeDesktopRTCPeer: NSObject, LKRTCPeerConnectionDelegate {
     }
     func setScreenTrack(_ track: LKRTCVideoTrack?) async throws {
         if track != nil { try check() }
+        if topology == .jitsi {
+            shareTrack = track
+            let transceiver = shareTransceiver
+            native.post("set-jitsi-share-track") { transceiver?.sender.track = track }
+            return
+        }
         if topology == .composite {
             shareTrack = track
             if !closed {
@@ -419,9 +445,107 @@ final class NativeDesktopRTCPeer: NSObject, LKRTCPeerConnectionDelegate {
     }
     func accept(_ fields: [String: Any]) async throws {
         try check()
-        guard let sdp = fields["sdp"] as? String, topology == .composite || fields["pcSeq"] as? Int == sequence else { throw NativeDesktopRTCError.invalidResponse }
+        guard let sdp = fields["sdp"] as? String, topology == .composite || topology == .jitsi || fields["pcSeq"] as? Int == sequence else { throw NativeDesktopRTCError.invalidResponse }
         try await setDescription(.init(type: .answer, sdp: sdp), local: false); try await flushRemote()
         if shareTrack != nil { configureSender(topology == .composite ? videoTransceiver : shareTransceiver, sharing: true) }
+    }
+
+    func applyJitsiRemoteOffer(_ sdp: String, audioMid: String?, cameraMid: String?, shareMid: String?) async throws -> String {
+        try check()
+        let connection = connection!, micTrack = audioTrack, camTrack = videoTrack, scnTrack = shareTrack
+        let hasLocalOffer = try await native.run("jitsi-check-state") { connection.signalingState == .haveLocalOffer }
+        try check()
+        if hasLocalOffer {
+            try await setDescription(.init(type: .rollback, sdp: ""), local: true)
+        }
+        try await setDescription(.init(type: .offer, sdp: sdp), local: false)
+        let (aTrans, vTrans, sTrans, reports) = try await native.run("jitsi-attach-transceivers") { () -> (LKRTCRtpTransceiver?, LKRTCRtpTransceiver?, LKRTCRtpTransceiver?, [TrackReport]) in
+            var aOut: LKRTCRtpTransceiver?
+            var vOut: LKRTCRtpTransceiver?
+            var sOut: LKRTCRtpTransceiver?
+            for transceiver in connection.transceivers {
+                if let audioMid, transceiver.mid == audioMid {
+                    aOut = transceiver
+                    if let micTrack {
+                        transceiver.sender.track = micTrack
+                        if transceiver.sender.streamIds.isEmpty { transceiver.sender.streamIds = ["stream"] }
+                    }
+                    var err: NSError?
+                    transceiver.setDirection(.sendOnly, error: &err)
+                } else if let cameraMid, transceiver.mid == cameraMid {
+                    vOut = transceiver
+                    transceiver.sender.track = camTrack
+                    if camTrack != nil && transceiver.sender.streamIds.isEmpty { transceiver.sender.streamIds = ["stream"] }
+                    var err: NSError?
+                    transceiver.setDirection(camTrack != nil ? .sendOnly : .inactive, error: &err)
+                } else if let shareMid, transceiver.mid == shareMid {
+                    sOut = transceiver
+                    transceiver.sender.track = scnTrack
+                    if scnTrack != nil && transceiver.sender.streamIds.isEmpty { transceiver.sender.streamIds = ["stream-screen"] }
+                    var err: NSError?
+                    transceiver.setDirection(scnTrack != nil ? .sendOnly : .inactive, error: &err)
+                }
+            }
+            return (aOut, vOut, sOut, connection.transceivers.compactMap(Self.trackReport))
+        }
+        try check()
+        if let aTrans { audioTransceiver = aTrans }
+        if let vTrans { videoTransceiver = vTrans }
+        if let sTrans { shareTransceiver = sTrans }
+        reports.forEach(deliver)
+        let answer = try await description(offer: false)
+        try await setDescription(answer, local: true)
+        try await flushRemote()
+        return answer.sdp
+    }
+
+    func renegotiateJitsiLocal(remoteSDPBuilder: (String) -> String) async throws -> String {
+        try check()
+        let connection = connection!
+        let camTrack = videoTrack, scnTrack = shareTrack, micTrack = audioTrack
+        let vTrans = videoTransceiver, sTrans = shareTransceiver, aTrans = audioTransceiver
+        let factory = factory
+        let (updatedShare) = try await native.run("jitsi-update-local-tracks") { () -> LKRTCRtpTransceiver? in
+            if let aTrans, !aTrans.isStopped, let micTrack {
+                aTrans.sender.track = micTrack
+            }
+            if let vTrans, !vTrans.isStopped {
+                vTrans.sender.track = camTrack
+                if camTrack != nil && vTrans.sender.streamIds.isEmpty { vTrans.sender.streamIds = ["stream"] }
+                var err: NSError?
+                vTrans.setDirection(camTrack != nil ? .sendOnly : .inactive, error: &err)
+            }
+            var currentShare = sTrans
+            if let scnTrack {
+                if let existing = currentShare, !existing.isStopped {
+                    existing.sender.track = scnTrack
+                    if existing.sender.streamIds.isEmpty { existing.sender.streamIds = ["stream"] }
+                    var err: NSError?
+                    existing.setDirection(.sendOnly, error: &err)
+                } else {
+                    let options = LKRTCRtpTransceiverInit()
+                    options.direction = .sendOnly
+                    options.streamIds = ["stream-screen"]
+                    if let created = connection.addTransceiver(with: scnTrack, init: options) {
+                        Self.preferH264(created, factory: factory)
+                        currentShare = created
+                    }
+                }
+            } else if let existing = currentShare, !existing.isStopped {
+                existing.sender.track = nil
+                var err: NSError?
+                existing.setDirection(.inactive, error: &err)
+            }
+            return currentShare
+        }
+        try check()
+        shareTransceiver = updatedShare
+        let localOffer = try await description(offer: true)
+        try await setDescription(localOffer, local: true)
+        let syntheticAnswer = remoteSDPBuilder(localOffer.sdp)
+        try await setDescription(.init(type: .answer, sdp: syntheticAnswer), local: false)
+        if scnTrack != nil { configureSender(shareTransceiver, sharing: true) }
+        return localOffer.sdp
     }
     private func description(offer: Bool) async throws -> LKRTCSessionDescription {
         let connection = connection!
@@ -480,7 +604,7 @@ final class NativeDesktopRTCPeer: NSObject, LKRTCPeerConnectionDelegate {
         closed = true; microphoneEnabled = false; hasLocalDescription = false; iceState = .closed
         let microphone = audioTrack; native.post("close-microphone") { microphone?.isEnabled = false }
         shareTrack = nil; applyVideo()
-        onCandidate = nil; onTrack = nil; onAudioTrack = nil; onState = nil
+        onCandidate = nil; onTrack = nil; onAudioTrack = nil; onDataChannel = nil; onState = nil
         var clean = true
         do { try await setCamera(false) } catch { clean = false }
         onLocalCamera = nil; localCandidates = []; remoteCandidates = []
@@ -524,7 +648,12 @@ final class NativeDesktopRTCPeer: NSObject, LKRTCPeerConnectionDelegate {
         }
     }
     nonisolated func peerConnection(_ pc: LKRTCPeerConnection, didRemove candidates: [LKRTCIceCandidate]) {}
-    nonisolated func peerConnection(_ pc: LKRTCPeerConnection, didOpen dataChannel: LKRTCDataChannel) {}
+    nonisolated func peerConnection(_ pc: LKRTCPeerConnection, didOpen dataChannel: LKRTCDataChannel) {
+        Task { @MainActor [weak self] in
+            guard let self, !closed else { return }
+            self.onDataChannel?(dataChannel)
+        }
+    }
     nonisolated func peerConnection(_ pc: LKRTCPeerConnection, didAdd receiver: LKRTCRtpReceiver, streams: [LKRTCMediaStream]) {
         // Delegate callbacks run on WebRTC's signaling thread: native reads happen here.
         if startReceivedAudioMuted, let track = receiver.track as? LKRTCAudioTrack {

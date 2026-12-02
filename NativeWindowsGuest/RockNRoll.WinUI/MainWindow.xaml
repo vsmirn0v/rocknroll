@@ -80,12 +80,41 @@
                         <Grid.RowDefinitions>
                             <RowDefinition Height="*" />
                             <RowDefinition Height="Auto" />
+                            <RowDefinition Height="Auto" />
                         </Grid.RowDefinitions>
                         <Border Grid.Row="0" CornerRadius="8" Background="#121216"
                                 BorderThickness="1" BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}">
-                            <SwapChainPanel x:Name="PrimaryVideoPanel" />
+                            <Grid>
+                                <SwapChainPanel x:Name="PrimaryVideoPanel" />
+                                <WebView2 x:Name="ProviderWebView" Visibility="Collapsed" />
+                            </Grid>
                         </Border>
-                        <TextBlock x:Name="RosterStripText" Grid.Row="1"
+                        <Grid x:Name="VideoTilesStrip" Grid.Row="1" Visibility="Collapsed" ColumnSpacing="6" Height="82">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*" />
+                                <ColumnDefinition Width="*" />
+                                <ColumnDefinition Width="*" />
+                            </Grid.ColumnDefinitions>
+                            <Border Grid.Column="0" CornerRadius="6" Background="#18181D" BorderThickness="1" BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}">
+                                <Grid>
+                                    <SwapChainPanel x:Name="Tile1Panel" />
+                                    <TextBlock x:Name="Tile1Label" Text="Tile 1" Margin="6,2" VerticalAlignment="Bottom" Style="{StaticResource CaptionTextBlockStyle}" />
+                                </Grid>
+                            </Border>
+                            <Border Grid.Column="1" CornerRadius="6" Background="#18181D" BorderThickness="1" BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}">
+                                <Grid>
+                                    <SwapChainPanel x:Name="Tile2Panel" />
+                                    <TextBlock x:Name="Tile2Label" Text="Tile 2" Margin="6,2" VerticalAlignment="Bottom" Style="{StaticResource CaptionTextBlockStyle}" />
+                                </Grid>
+                            </Border>
+                            <Border Grid.Column="2" CornerRadius="6" Background="#18181D" BorderThickness="1" BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}">
+                                <Grid>
+                                    <SwapChainPanel x:Name="Tile3Panel" />
+                                    <TextBlock x:Name="Tile3Label" Text="Tile 3" Margin="6,2" VerticalAlignment="Bottom" Style="{StaticResource CaptionTextBlockStyle}" />
+                                </Grid>
+                            </Border>
+                        </Grid>
+                        <TextBlock x:Name="RosterStripText" Grid.Row="2"
                                    Text="Participants: not connected"
                                    Style="{StaticResource CaptionTextBlockStyle}" />
                     </Grid>
@@ -95,12 +124,45 @@
                             <RowDefinition Height="*" />
                             <RowDefinition Height="Auto" />
                         </Grid.RowDefinitions>
-                        <TextBlock Grid.Row="0" Text="Notes" Style="{StaticResource SubtitleTextBlockStyle}" />
-                        <TextBox x:Name="NotesEditorBox" Grid.Row="1" AcceptsReturn="True" TextWrapping="Wrap"
-                                 PlaceholderText="Markdown notes (auto-saved off UI thread)..."
-                                 TextChanged="OnNotesChanged" />
-                        <Button x:Name="ExportObsidianButton" Grid.Row="2" Content="Export to Obsidian"
-                                Click="OnExportObsidianClicked" HorizontalAlignment="Stretch" IsEnabled="False" />
+                        <StackPanel Grid.Row="0" Orientation="Horizontal" Spacing="6">
+                            <ToggleButton x:Name="RightModeNotesButton" Content="Notes" IsChecked="True" Click="OnRightModeChanged" />
+                            <ToggleButton x:Name="RightModeChatButton" Content="Chat" IsChecked="False" Click="OnRightModeChanged" />
+                        </StackPanel>
+
+                        <Grid x:Name="NotesSection" Grid.Row="1" RowSpacing="8">
+                            <Grid.RowDefinitions>
+                                <RowDefinition Height="*" />
+                                <RowDefinition Height="Auto" />
+                            </Grid.RowDefinitions>
+                            <TextBox x:Name="NotesEditorBox" Grid.Row="0" AcceptsReturn="True" TextWrapping="Wrap"
+                                     PlaceholderText="Markdown notes (auto-saved off UI thread)..."
+                                     TextChanged="OnNotesChanged" />
+                            <Button x:Name="ExportObsidianButton" Grid.Row="1" Content="Export to Obsidian"
+                                    Click="OnExportObsidianClicked" HorizontalAlignment="Stretch" IsEnabled="False" />
+                        </Grid>
+
+                        <Grid x:Name="ChatSection" Grid.Row="1" Visibility="Collapsed" RowSpacing="6">
+                            <Grid.RowDefinitions>
+                                <RowDefinition Height="*" />
+                                <RowDefinition Height="Auto" />
+                            </Grid.RowDefinitions>
+                            <ListView x:Name="ChatMessagesList" Grid.Row="0" SelectionMode="None" />
+                            <Grid Grid.Row="1" ColumnSpacing="6">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="*" />
+                                    <ColumnDefinition Width="Auto" />
+                                </Grid.ColumnDefinitions>
+                                <TextBox x:Name="ChatInputBox" Grid.Column="0" MaxLength="2000" PlaceholderText="Message room..." />
+                                <Button x:Name="SendChatButton" Grid.Column="1" Content="Send" Click="OnSendChatClicked" IsEnabled="False" />
+                            </Grid>
+                        </Grid>
+
+                        <StackPanel Grid.Row="2" Orientation="Horizontal" Spacing="4">
+                            <Button x:Name="ReactLikeButton" Content="👍" Tag="👍" Click="OnReactionClicked" IsEnabled="False" ToolTipService.ToolTip="Like" />
+                            <Button x:Name="ReactApplauseButton" Content="👏" Tag="👏" Click="OnReactionClicked" IsEnabled="False" ToolTipService.ToolTip="Applause" />
+                            <Button x:Name="ReactFireButton" Content="🔥" Tag="🔥" Click="OnReactionClicked" IsEnabled="False" ToolTipService.ToolTip="Fire" />
+                            <Button x:Name="ReactHeartButton" Content="❤️" Tag="❤️" Click="OnReactionClicked" IsEnabled="False" ToolTipService.ToolTip="Heart" />
+                        </StackPanel>
                     </Grid>
                 </Grid>
 
@@ -136,8 +198,9 @@
                 </Grid>
 
                 <!-- 3: Devices & Sync -->
-                <Grid x:Name="DevicesPanel" Visibility="Collapsed" RowSpacing="10">
+                <Grid x:Name="DevicesPanel" Visibility="Collapsed" RowSpacing="8">
                     <Grid.RowDefinitions>
+                        <RowDefinition Height="Auto" />
                         <RowDefinition Height="Auto" />
                         <RowDefinition Height="Auto" />
                         <RowDefinition Height="*" />
@@ -146,8 +209,18 @@
                         <Button Content="Refresh Hardware &amp; Power" Click="OnRefreshDevicesClicked" />
                         <Button Content="Run E2EE Folder Sync" Click="OnRunSyncClicked" />
                     </StackPanel>
-                    <TextBlock x:Name="SyncStatusText" Grid.Row="1" Text="Sync idle" Style="{StaticResource BodyTextBlockStyle}" />
-                    <TextBox x:Name="DevicesDiagnosticsBox" Grid.Row="2" IsReadOnly="True" AcceptsReturn="True"
+                    <Grid Grid.Row="1" ColumnSpacing="8">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*" />
+                            <ColumnDefinition Width="*" />
+                            <ColumnDefinition Width="*" />
+                        </Grid.ColumnDefinitions>
+                        <ComboBox x:Name="MicDeviceCombo" Grid.Column="0" Header="Microphone" HorizontalAlignment="Stretch" SelectionChanged="OnDeviceSelectionChanged" />
+                        <ComboBox x:Name="SpeakerDeviceCombo" Grid.Column="1" Header="Speaker" HorizontalAlignment="Stretch" SelectionChanged="OnDeviceSelectionChanged" />
+                        <ComboBox x:Name="CameraDeviceCombo" Grid.Column="2" Header="Camera" HorizontalAlignment="Stretch" SelectionChanged="OnDeviceSelectionChanged" />
+                    </Grid>
+                    <TextBlock x:Name="SyncStatusText" Grid.Row="2" Text="Sync idle" Style="{StaticResource BodyTextBlockStyle}" />
+                    <TextBox x:Name="DevicesDiagnosticsBox" Grid.Row="3" IsReadOnly="True" AcceptsReturn="True"
                              TextWrapping="Wrap" ScrollViewer.VerticalScrollBarVisibility="Auto" />
                 </Grid>
             </Grid>

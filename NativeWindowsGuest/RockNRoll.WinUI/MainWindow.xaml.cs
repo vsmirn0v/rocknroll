@@ -2,6 +2,7 @@ using Microsoft.UI.Dispatching;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using RockNRoll.WinUI.Interop;
+using System.Collections.ObjectModel;
 using System.Diagnostics;
 using System.Globalization;
 using System.Runtime.InteropServices;
@@ -16,15 +17,21 @@ public sealed partial class MainWindow : Window
 
     private readonly CoreBridge _core = new();
     private readonly Stopwatch _launchStopwatch;
+    private readonly ObservableCollection<string> _chatItems = new();
     private string? _activeSessionId;
     private string? _activeInvitationUrl;
+    private string _activeEngineKind = "Community";
     private FloatingPipWindow? _pipWindow;
     private IntPtr _primaryRenderer = IntPtr.Zero;
+    private readonly IntPtr[] _tileRenderers = new IntPtr[3];
+    private string? _selectedCameraId;
+    private bool _populatingDevices;
     private readonly DispatcherQueueTimer _toastTimer;
     private CancellationTokenSource? _notesDebounceCts;
     private CancellationTokenSource? _historySearchCts;
     private CancellationTokenSource? _mediaPumpCts;
     private CancellationTokenSource? _shareCaptureCts;
+    private CancellationTokenSource? _cameraCaptureCts;
     private long _historySearchGeneration;
     private long _historySelectionGeneration;
     private bool _libraryReady;
@@ -33,6 +40,7 @@ public sealed partial class MainWindow : Window
     {
         _launchStopwatch = launchStopwatch ?? Stopwatch.StartNew();
         InitializeComponent();
+        ChatMessagesList.ItemsSource = _chatItems;
         var workArea = Microsoft.UI.Windowing.DisplayArea.GetFromWindowId(
             AppWindow.Id,
             Microsoft.UI.Windowing.DisplayAreaFallback.Primary).WorkArea;
@@ -88,29 +96,138 @@ public sealed partial class MainWindow : Window
 
     private void InitializeHardwareDiagnosticsBackground()
     {
-        string hwSummary = CollectHardwareDiagnostics();
+        var (hwSummary, mics, speakers, cameras, defMic, defSpk) = CollectHardwareSnapshot();
         StartupTimingLog.Record("hardware-probe", _launchStopwatch.ElapsedMilliseconds);
-        DispatcherQueue.TryEnqueue(() => DevicesDiagnosticsBox.Text = hwSummary);
+        DispatcherQueue.TryEnqueue(() =>
+        {
+            DevicesDiagnosticsBox.Text = hwSummary;
+            ApplyDeviceLists(mics, speakers, cameras, defMic, defSpk);
+        });
     }
 
-    private static string CollectHardwareDiagnostics()
+    private void ApplyDeviceLists(
+        IReadOnlyList<AudioDeviceDto> mics,
+        IReadOnlyList<AudioDeviceDto> speakers,
+        IReadOnlyList<CameraDeviceDto> cameras,
+        string defMicId,
+        string defSpkId)
+    {
+        _populatingDevices = true;
+        try
+        {
+            MicDeviceCombo.ItemsSource = mics;
+            MicDeviceCombo.SelectedIndex = SelectDeviceIndex(mics, defMicId);
+            SpeakerDeviceCombo.ItemsSource = speakers;
+            SpeakerDeviceCombo.SelectedIndex = SelectDeviceIndex(speakers, defSpkId);
+            CameraDeviceCombo.ItemsSource = cameras;
+            if (cameras.Count > 0)
+            {
+                CameraDeviceCombo.SelectedIndex = 0;
+                _selectedCameraId = cameras[0].Id;
+            }
+            else
+            {
+                _selectedCameraId = null;
+            }
+        }
+        finally
+        {
+            _populatingDevices = false;
+        }
+    }
+
+    private static int SelectDeviceIndex(IReadOnlyList<AudioDeviceDto> list, string preferredId)
+    {
+        for (int i = 0; i < list.Count; i++)
+        {
+            if ((!string.IsNullOrEmpty(preferredId) && list[i].Id == preferredId) || list[i].IsDefault)
+            {
+                return i;
+            }
+        }
+        return list.Count > 0 ? 0 : -1;
+    }
+
+    private static (
+        string Summary,
+        IReadOnlyList<AudioDeviceDto> Mics,
+        IReadOnlyList<AudioDeviceDto> Speakers,
+        IReadOnlyList<CameraDeviceDto> Cameras,
+        string DefaultMicId,
+        string DefaultSpeakerId) CollectHardwareSnapshot()
     {
         try
         {
             string cap = CoreBridge.EnumerateWasapiEndpointsJson(1);
             string ren = CoreBridge.EnumerateWasapiEndpointsJson(0);
+            string cams = CoreBridge.ListCameraDevicesJson();
+            string defMic = CoreBridge.GetDefaultWasapiEndpointId(1);
+            string defSpk = CoreBridge.GetDefaultWasapiEndpointId(0);
             string wgc = CoreBridge.ListCaptureSourcesJson();
             var pwr = CoreBridge.GetPowerStatus();
             int hid = CoreBridge.GetHidTelephonyDeviceCount();
             string pwrLine = pwr == null
                 ? "Power: unknown"
                 : $"Power: {(pwr.PluggedIn ? "AC Plugged" : "Battery")} | {pwr.BatteryPercent}% | Saver={pwr.PowerSaver}";
-            return $"{pwrLine}\r\nHID Telephony Headsets: {hid}\r\n\r\nWASAPI Capture:\r\n{cap}\r\n\r\nWASAPI Render:\r\n{ren}\r\n\r\nWGC Sources:\r\n{wgc}";
+            string summary = $"{pwrLine}\r\nHID Telephony Headsets: {hid}\r\n\r\nCameras:\r\n{cams}\r\n\r\nWASAPI Capture:\r\n{cap}\r\n\r\nWASAPI Render:\r\n{ren}\r\n\r\nWGC Sources:\r\n{wgc}";
+            return (
+                summary,
+                ParseAudioDevices(cap),
+                ParseAudioDevices(ren),
+                ParseCameraDevices(cams),
+                defMic,
+                defSpk);
         }
         catch (Exception ex)
         {
-            return $"Native MediaBridge probe unavailable: {ex.Message}";
+            return (
+                $"Native MediaBridge probe unavailable: {ex.Message}",
+                Array.Empty<AudioDeviceDto>(),
+                Array.Empty<AudioDeviceDto>(),
+                Array.Empty<CameraDeviceDto>(),
+                string.Empty,
+                string.Empty);
         }
+    }
+
+    private static IReadOnlyList<AudioDeviceDto> ParseAudioDevices(string json)
+    {
+        var list = new List<AudioDeviceDto>();
+        try
+        {
+            using var doc = JsonDocument.Parse(json);
+            foreach (var el in doc.RootElement.EnumerateArray())
+            {
+                string id = el.TryGetProperty("id", out var pId) ? pId.GetString() ?? "" : "";
+                string name = el.TryGetProperty("name", out var pName) ? pName.GetString() ?? "" : "";
+                bool def = el.TryGetProperty("isDefault", out var pDef) && pDef.GetBoolean();
+                bool hfp = el.TryGetProperty("isBluetoothHfp", out var pHfp) && pHfp.GetBoolean();
+                if (!string.IsNullOrEmpty(name)) list.Add(new AudioDeviceDto(id, name, def, hfp));
+            }
+        }
+        catch
+        {
+        }
+        return list;
+    }
+
+    private static IReadOnlyList<CameraDeviceDto> ParseCameraDevices(string json)
+    {
+        var list = new List<CameraDeviceDto>();
+        try
+        {
+            using var doc = JsonDocument.Parse(json);
+            foreach (var el in doc.RootElement.EnumerateArray())
+            {
+                string id = el.TryGetProperty("id", out var pId) ? pId.GetString() ?? "" : "";
+                string name = el.TryGetProperty("name", out var pName) ? pName.GetString() ?? "" : "";
+                if (!string.IsNullOrEmpty(name)) list.Add(new CameraDeviceDto(id, name));
+            }
+        }
+        catch
+        {
+        }
+        return list;
     }
 
     public void HandleDeepLink(string url)
@@ -178,6 +295,15 @@ public sealed partial class MainWindow : Window
             try
             {
                 var parsed = _core.ParseDestination(rawUrl, null);
+                if (parsed.Engine == "Guest")
+                {
+                    var jitsi = _core.DetectJitsiDestination(parsed.InvitationUrl);
+                    if (jitsi.HasValue)
+                    {
+                        parsed = jitsi.Value;
+                    }
+                }
+
                 if (parsed.Engine == "Community" && _core.IsLiveKitWebRtcEnabled)
                 {
                     try
@@ -189,6 +315,19 @@ public sealed partial class MainWindow : Window
                     {
                         sessionId = _core.JoinMuted(parsed.InvitationUrl);
                         modeNote = $"Local muted session (live room unreachable: {liveEx.Message})";
+                    }
+                }
+                else if (parsed.Engine == "Jitsi")
+                {
+                    try
+                    {
+                        sessionId = _core.JoinJitsiLive(parsed.InvitationUrl, displayName);
+                        modeNote = "Connected live muted via Jitsi XMPP/Jingle";
+                    }
+                    catch (Exception jitsiEx)
+                    {
+                        sessionId = _core.JoinMuted(parsed.InvitationUrl);
+                        modeNote = $"Local muted Jitsi session (live room unreachable: {jitsiEx.Message})";
                     }
                 }
                 else
@@ -205,6 +344,8 @@ public sealed partial class MainWindow : Window
                 {
                     _activeSessionId = sessionId;
                     _activeInvitationUrl = parsed.InvitationUrl;
+                    _activeEngineKind = parsed.Engine;
+                    _chatItems.Clear();
                     JoinButton.IsEnabled = true;
                     MicToggle.IsEnabled = true;
                     MicToggle.IsChecked = false;
@@ -217,10 +358,27 @@ public sealed partial class MainWindow : Window
                     ShareToggle.Content = "Share";
                     LeaveButton.IsEnabled = true;
                     ExportObsidianButton.IsEnabled = _libraryReady;
+                    SendChatButton.IsEnabled = true;
+                    ReactLikeButton.IsEnabled = true;
+                    ReactApplauseButton.IsEnabled = true;
+                    ReactFireButton.IsEnabled = true;
+                    ReactHeartButton.IsEnabled = true;
 
-                    EnsurePrimaryRendererInitialized();
-                    PresentInitialFrame(sessionId);
-                    StartMediaPump(sessionId, displayName);
+                    if (parsed.Engine == "Community" || parsed.Engine == "Jitsi")
+                    {
+                        ProviderWebView.Visibility = Visibility.Collapsed;
+                        PrimaryVideoPanel.Visibility = Visibility.Visible;
+                        EnsurePrimaryRendererInitialized();
+                        EnsureTileRenderersInitialized();
+                        PresentInitialFrame(sessionId);
+                        StartMediaPump(sessionId, displayName);
+                    }
+                    else
+                    {
+                        PrimaryVideoPanel.Visibility = Visibility.Collapsed;
+                        VideoTilesStrip.Visibility = Visibility.Collapsed;
+                        _ = OpenProviderWebViewAsync(parsed.InvitationUrl);
+                    }
 
                     RosterStripText.Text = $"Participants ({ordered.Count}): {displayName} (muted)";
 
@@ -249,12 +407,29 @@ public sealed partial class MainWindow : Window
     private void EnsurePrimaryRendererInitialized()
     {
         if (_primaryRenderer != IntPtr.Zero) return;
+        _primaryRenderer = CreatePanelRenderer(PrimaryVideoPanel);
+    }
+
+    private void EnsureTileRenderersInitialized()
+    {
+        SwapChainPanel[] panels = [Tile1Panel, Tile2Panel, Tile3Panel];
+        for (int i = 0; i < panels.Length; i++)
+        {
+            if (_tileRenderers[i] == IntPtr.Zero)
+            {
+                _tileRenderers[i] = CreatePanelRenderer(panels[i]);
+            }
+        }
+    }
+
+    private static IntPtr CreatePanelRenderer(SwapChainPanel panel)
+    {
         try
         {
-            IntPtr panelPtr = WinRT.MarshalInspectable<SwapChainPanel>.FromManaged(PrimaryVideoPanel);
+            IntPtr panelPtr = WinRT.MarshalInspectable<SwapChainPanel>.FromManaged(panel);
             try
             {
-                _primaryRenderer = CoreBridge.CreateRenderer(panelPtr);
+                return CoreBridge.CreateRenderer(panelPtr);
             }
             finally
             {
@@ -263,7 +438,41 @@ public sealed partial class MainWindow : Window
         }
         catch
         {
-            // Safe when running without MediaBridge or D3D11 hardware.
+            return IntPtr.Zero;
+        }
+    }
+
+    private static unsafe void PresentI420IntoRenderer(
+        IntPtr renderer,
+        byte[] y,
+        byte[] u,
+        byte[] v,
+        int yStride,
+        int uStride,
+        int vStride,
+        uint width,
+        uint height)
+    {
+        if (renderer == IntPtr.Zero) return;
+        fixed (byte* py = y)
+        fixed (byte* pu = u)
+        fixed (byte* pv = v)
+        {
+            CoreBridge.PresentI420Frame(renderer, (IntPtr)py, (IntPtr)pu, (IntPtr)pv, yStride, uStride, vStride, width, height);
+        }
+    }
+
+    private async Task OpenProviderWebViewAsync(string url)
+    {
+        try
+        {
+            ProviderWebView.Visibility = Visibility.Visible;
+            await ProviderWebView.EnsureCoreWebView2Async();
+            ProviderWebView.Source = new Uri(url);
+        }
+        catch (Exception ex)
+        {
+            ShowToast($"WebView2 provider unavailable: {ex.Message}");
         }
     }
 
@@ -303,6 +512,7 @@ public sealed partial class MainWindow : Window
         _ = Task.Run(() =>
         {
             bool active = _core.SetMicrophone(sessionId, wantUnmute);
+            try { CoreBridge.SetHidMuteLed(!active); } catch { }
             DispatcherQueue.TryEnqueue(() =>
             {
                 if (_activeSessionId != sessionId) return;
@@ -315,9 +525,23 @@ public sealed partial class MainWindow : Window
 
     private void OnCameraToggled(object sender, RoutedEventArgs e)
     {
+        if (_activeSessionId == null)
+        {
+            CameraToggle.IsChecked = false;
+            return;
+        }
         bool on = CameraToggle.IsChecked == true;
-        CameraToggle.Content = on ? "Cam: Live" : "Cam: Off";
-        ShowToast(on ? "Camera enabled" : "Camera stopped");
+        if (on)
+        {
+            CameraToggle.Content = "Cam: Live";
+            StartCameraLoop(_activeSessionId);
+        }
+        else
+        {
+            StopCameraLoop(_activeSessionId);
+            CameraToggle.Content = "Cam: Off";
+            ShowToast("Camera stopped");
+        }
     }
 
     private void OnShareToggled(object sender, RoutedEventArgs e)
@@ -350,8 +574,10 @@ public sealed partial class MainWindow : Window
         _ = Task.Run(async () =>
         {
             ulong lastSeq = 0;
+            ulong lastTileSeq = 0;
             int ticks = 0;
             string lastRosterSummary = string.Empty;
+            string[] subscribedCameras = Array.Empty<string>();
 
             while (!cts.Token.IsCancellationRequested)
             {
@@ -361,28 +587,16 @@ public sealed partial class MainWindow : Window
                     if (frame != null)
                     {
                         lastSeq = frame.Sequence;
-                        IntPtr renderer = Volatile.Read(ref _primaryRenderer);
-                        if (renderer != IntPtr.Zero)
-                        {
-                            unsafe
-                            {
-                                fixed (byte* py = frame.Y)
-                                fixed (byte* pu = frame.U)
-                                fixed (byte* pv = frame.V)
-                                {
-                                    CoreBridge.PresentI420Frame(
-                                        renderer,
-                                        (IntPtr)py,
-                                        (IntPtr)pu,
-                                        (IntPtr)pv,
-                                        (int)frame.YStride,
-                                        (int)frame.UStride,
-                                        (int)frame.VStride,
-                                        frame.Width,
-                                        frame.Height);
-                                }
-                            }
-                        }
+                        PresentI420IntoRenderer(
+                            Volatile.Read(ref _primaryRenderer),
+                            frame.Y,
+                            frame.U,
+                            frame.V,
+                            (int)frame.YStride,
+                            (int)frame.UStride,
+                            (int)frame.VStride,
+                            frame.Width,
+                            frame.Height);
                         _pipWindow?.PresentI420Frame(
                             frame.Y,
                             frame.U,
@@ -394,12 +608,67 @@ public sealed partial class MainWindow : Window
                             frame.Height);
                     }
 
+                    var tileFrames = _core.PollParticipantVideoFrames(sessionId, lastTileSeq, subscribedCameras);
+                    if (tileFrames.Count > 0)
+                    {
+                        int slot = 0;
+                        foreach (var tf in tileFrames)
+                        {
+                            if (tf.Sequence > lastTileSeq) lastTileSeq = tf.Sequence;
+                            if (slot < _tileRenderers.Length)
+                            {
+                                IntPtr tileRenderer = Volatile.Read(ref _tileRenderers[slot]);
+                                PresentI420IntoRenderer(
+                                    tileRenderer,
+                                    tf.Y,
+                                    tf.U,
+                                    tf.V,
+                                    (int)tf.YStride,
+                                    (int)tf.UStride,
+                                    (int)tf.VStride,
+                                    tf.Width,
+                                    tf.Height);
+                                int capturedSlot = slot;
+                                string badge = tf.IsScreenShare ? $"{tf.ParticipantId} (screen)" : tf.ParticipantId;
+                                DispatcherQueue.TryEnqueue(() =>
+                                {
+                                    if (_activeSessionId != sessionId) return;
+                                    VideoTilesStrip.Visibility = Visibility.Visible;
+                                    TextBlock[] labels = [Tile1Label, Tile2Label, Tile3Label];
+                                    labels[capturedSlot].Text = badge;
+                                });
+                            }
+                            slot++;
+                        }
+                    }
+
+                    if ((ticks % 5) == 0)
+                    {
+                        var incomingChat = _core.DrainChatMessages(sessionId);
+                        var incomingReactions = _core.DrainReactions(sessionId);
+                        if (incomingChat.Count > 0 || incomingReactions.Count > 0)
+                        {
+                            DispatcherQueue.TryEnqueue(() =>
+                            {
+                                if (_activeSessionId != sessionId) return;
+                                foreach (var msg in incomingChat)
+                                {
+                                    _chatItems.Add(msg.ToString());
+                                }
+                                foreach (var r in incomingReactions)
+                                {
+                                    ShowToast($"{r.SenderName}: {r.Reaction}");
+                                }
+                            });
+                        }
+                    }
+
                     if ((ticks % 30) == 0)
                     {
                         var remote = _core.ListLiveParticipants(sessionId);
                         var allInputs = new List<ParticipantInputDto>(1 + remote.Count)
                         {
-                            new("local", localDisplayName, true, false, false, _shareCaptureCts != null)
+                            new("local", localDisplayName, true, false, _cameraCaptureCts != null, _shareCaptureCts != null)
                         };
                         foreach (var p in remote)
                         {
@@ -408,6 +677,7 @@ public sealed partial class MainWindow : Window
                         var ordered = _core.OrderParticipants(allInputs);
                         var sharingIds = allInputs.Where(x => x.IsSharing).Select(x => x.Id).ToArray();
                         var plan = _core.ComputeVideoSubscriptions(ordered, 0, 9, sharingIds.FirstOrDefault(), null, sharingIds);
+                        subscribedCameras = plan.SubscribedCameraIds.ToArray();
                         string summary = $"Participants ({ordered.Count}) · Video subs: {plan.SubscribedCameraIds.Count} cam / {plan.SubscribedShareIds.Count} share";
                         if (summary != lastRosterSummary)
                         {
@@ -530,6 +800,176 @@ public sealed partial class MainWindow : Window
         }
     }
 
+    private void StartCameraLoop(string sessionId)
+    {
+        StopCameraLoop(null);
+        var cts = new CancellationTokenSource();
+        _cameraCaptureCts = cts;
+        string? cameraId = _selectedCameraId;
+
+        _ = Task.Run(async () =>
+        {
+            IntPtr capture = IntPtr.Zero;
+            bool camStarted = false;
+            try
+            {
+                capture = CoreBridge.CreateCameraCapture(cameraId);
+                if (capture == IntPtr.Zero)
+                {
+                    DispatcherQueue.TryEnqueue(() =>
+                    {
+                        CameraToggle.IsChecked = false;
+                        CameraToggle.Content = "Cam: Off";
+                        ShowToast("No webcam detected");
+                    });
+                    return;
+                }
+
+                const int maxW = 1920;
+                const int maxH = 1080;
+                byte[] yBuf = new byte[maxW * maxH];
+                byte[] uBuf = new byte[(maxW / 2) * (maxH / 2)];
+                byte[] vBuf = new byte[(maxW / 2) * (maxH / 2)];
+
+                while (!cts.Token.IsCancellationRequested)
+                {
+                    if (CoreBridge.CaptureCameraFrameI420(capture, yBuf, uBuf, vBuf, out uint w, out uint h) && w >= 2 && h >= 2)
+                    {
+                        int yLen = (int)(w * h);
+                        int uvLen = (int)((w / 2) * (h / 2));
+                        byte[] yFrame = yBuf.AsSpan(0, yLen).ToArray();
+                        byte[] uFrame = uBuf.AsSpan(0, uvLen).ToArray();
+                        byte[] vFrame = vBuf.AsSpan(0, uvLen).ToArray();
+
+                        if (!camStarted)
+                        {
+                            _core.StartCamera(sessionId, w, h);
+                            camStarted = true;
+                            DispatcherQueue.TryEnqueue(() => ShowToast($"Camera streaming ({w}x{h})"));
+                        }
+                        _core.PushCameraI420(sessionId, yFrame, uFrame, vFrame, w, w / 2, w / 2, w, h);
+                    }
+                    await Task.Delay(42, cts.Token);
+                }
+            }
+            catch (OperationCanceledException)
+            {
+                // Stopped normally.
+            }
+            catch (Exception ex)
+            {
+                DispatcherQueue.TryEnqueue(() =>
+                {
+                    CameraToggle.IsChecked = false;
+                    CameraToggle.Content = "Cam: Off";
+                    ShowToast($"Camera error: {ex.Message}");
+                });
+            }
+            finally
+            {
+                if (capture != IntPtr.Zero)
+                {
+                    CoreBridge.DestroyCameraCapture(capture);
+                }
+                if (camStarted)
+                {
+                    try { _core.StopCamera(sessionId); } catch { }
+                }
+            }
+        }, cts.Token);
+    }
+
+    private void StopCameraLoop(string? sessionId)
+    {
+        var cts = Interlocked.Exchange(ref _cameraCaptureCts, null);
+        cts?.Cancel();
+        cts?.Dispose();
+        if (sessionId != null)
+        {
+            _ = Task.Run(() =>
+            {
+                try { _core.StopCamera(sessionId); } catch { }
+            });
+        }
+    }
+
+    private void OnRightModeChanged(object sender, RoutedEventArgs e)
+    {
+        bool showChat = ReferenceEquals(sender, RightModeChatButton);
+        RightModeNotesButton.IsChecked = !showChat;
+        RightModeChatButton.IsChecked = showChat;
+        NotesSection.Visibility = showChat ? Visibility.Collapsed : Visibility.Visible;
+        ChatSection.Visibility = showChat ? Visibility.Visible : Visibility.Collapsed;
+    }
+
+    private void OnSendChatClicked(object sender, RoutedEventArgs e)
+    {
+        string? sessionId = _activeSessionId;
+        if (sessionId == null) return;
+        string text = ChatInputBox.Text.Trim();
+        if (string.IsNullOrEmpty(text)) return;
+        string senderName = string.IsNullOrWhiteSpace(DisplayNameBox.Text) ? "Windows Guest" : DisplayNameBox.Text.Trim();
+        ChatInputBox.Text = string.Empty;
+
+        _ = Task.Run(() =>
+        {
+            try
+            {
+                var sent = _core.SendChatMessage(sessionId, senderName, text);
+                if (_activeEngineKind == "Community")
+                {
+                    DispatcherQueue.TryEnqueue(() => _chatItems.Add(sent.ToString()));
+                }
+            }
+            catch (Exception ex)
+            {
+                DispatcherQueue.TryEnqueue(() => ShowToast($"Chat send failed: {ex.Message}"));
+            }
+        });
+    }
+
+    private void OnReactionClicked(object sender, RoutedEventArgs e)
+    {
+        string? sessionId = _activeSessionId;
+        if (sessionId == null) return;
+        if (sender is not FrameworkElement el || el.Tag is not string reaction) return;
+        string senderName = string.IsNullOrWhiteSpace(DisplayNameBox.Text) ? "Windows Guest" : DisplayNameBox.Text.Trim();
+
+        _ = Task.Run(() =>
+        {
+            try
+            {
+                bool sent = _core.SendReaction(sessionId, senderName, reaction);
+                if (sent)
+                {
+                    DispatcherQueue.TryEnqueue(() => ShowToast($"Sent reaction {reaction}"));
+                }
+            }
+            catch (Exception ex)
+            {
+                DispatcherQueue.TryEnqueue(() => ShowToast($"Reaction error: {ex.Message}"));
+            }
+        });
+    }
+
+    private void OnDeviceSelectionChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (_populatingDevices) return;
+        if (ReferenceEquals(sender, CameraDeviceCombo) && CameraDeviceCombo.SelectedItem is CameraDeviceDto cam)
+        {
+            _selectedCameraId = cam.Id;
+            ShowToast($"Selected camera: {cam.Name}");
+        }
+        else if (ReferenceEquals(sender, MicDeviceCombo) && MicDeviceCombo.SelectedItem is AudioDeviceDto mic)
+        {
+            ShowToast($"Microphone: {mic.Name}");
+        }
+        else if (ReferenceEquals(sender, SpeakerDeviceCombo) && SpeakerDeviceCombo.SelectedItem is AudioDeviceDto spk)
+        {
+            ShowToast($"Speaker: {spk.Name}");
+        }
+    }
+
     private static IntPtr FindPrimaryCaptureMonitorHandle()
     {
         try
@@ -594,6 +1034,7 @@ public sealed partial class MainWindow : Window
         _mediaPumpCts?.Cancel();
         _mediaPumpCts = null;
         StopScreenShareLoop(null);
+        StopCameraLoop(null);
 
         // Instant Leave (`763b3ad4`): update UI & hide PiP synchronously before draining network.
         MicToggle.IsEnabled = false;
@@ -607,16 +1048,25 @@ public sealed partial class MainWindow : Window
         ShareToggle.Content = "Share";
         LeaveButton.IsEnabled = false;
         ExportObsidianButton.IsEnabled = false;
+        SendChatButton.IsEnabled = false;
+        ReactLikeButton.IsEnabled = false;
+        ReactApplauseButton.IsEnabled = false;
+        ReactFireButton.IsEnabled = false;
+        ReactHeartButton.IsEnabled = false;
+        VideoTilesStrip.Visibility = Visibility.Collapsed;
+        PrimaryVideoPanel.Visibility = Visibility.Visible;
+        ProviderWebView.Visibility = Visibility.Collapsed;
+        if (ProviderWebView.CoreWebView2 != null)
+        {
+            ProviderWebView.Source = new Uri("about:blank");
+        }
+        try { CoreBridge.SetHidMuteLed(true); } catch { }
         RosterStripText.Text = "Participants: not connected";
 
         _pipWindow?.Close();
         _pipWindow = null;
 
-        IntPtr renderer = Interlocked.Exchange(ref _primaryRenderer, IntPtr.Zero);
-        if (renderer != IntPtr.Zero)
-        {
-            CoreBridge.DestroyRendererAsync(renderer);
-        }
+        ReleaseRenderersAsync();
 
         if (dispatchNativeLeave && departingId != null)
         {
@@ -783,8 +1233,12 @@ public sealed partial class MainWindow : Window
     {
         _ = Task.Run(() =>
         {
-            string summary = CollectHardwareDiagnostics();
-            DispatcherQueue.TryEnqueue(() => DevicesDiagnosticsBox.Text = summary);
+            var (summary, mics, speakers, cameras, defMic, defSpk) = CollectHardwareSnapshot();
+            DispatcherQueue.TryEnqueue(() =>
+            {
+                DevicesDiagnosticsBox.Text = summary;
+                ApplyDeviceLists(mics, speakers, cameras, defMic, defSpk);
+            });
         });
     }
 
@@ -878,12 +1332,26 @@ public sealed partial class MainWindow : Window
             _historySearchCts?.Cancel();
             _mediaPumpCts?.Cancel();
             StopScreenShareLoop(null);
-            IntPtr renderer = Interlocked.Exchange(ref _primaryRenderer, IntPtr.Zero);
-            if (renderer != IntPtr.Zero)
-            {
-                CoreBridge.DestroyRendererAsync(renderer);
-            }
+            StopCameraLoop(null);
+            ReleaseRenderersAsync();
             _core.Dispose();
+        }
+    }
+
+    private void ReleaseRenderersAsync()
+    {
+        IntPtr renderer = Interlocked.Exchange(ref _primaryRenderer, IntPtr.Zero);
+        if (renderer != IntPtr.Zero)
+        {
+            CoreBridge.DestroyRendererAsync(renderer);
+        }
+        for (int i = 0; i < _tileRenderers.Length; i++)
+        {
+            IntPtr tr = Interlocked.Exchange(ref _tileRenderers[i], IntPtr.Zero);
+            if (tr != IntPtr.Zero)
+            {
+                CoreBridge.DestroyRendererAsync(tr);
+            }
         }
     }
 }

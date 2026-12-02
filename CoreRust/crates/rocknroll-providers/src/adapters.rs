@@ -84,3 +84,20 @@ impl ProviderAdapter for TrueConfAdapter {
     }
     fn disconnect(&mut self) {}
 }
+
+pub struct JitsiAdapter;
+impl ProviderAdapter for JitsiAdapter {
+    fn capabilities(&self) -> ProviderCapabilities {
+        ProviderCapabilities {
+            can_read_chat: true,
+            can_send_chat: true,
+            supports_reactions: true,
+            supports_live_transcript: false,
+            screen_share_replaces_camera: false,
+        }
+    }
+    fn connect(&mut self, _destination: &JoinDestination) -> Result<(), SessionError> {
+        Ok(())
+    }
+    fn disconnect(&mut self) {}
+}

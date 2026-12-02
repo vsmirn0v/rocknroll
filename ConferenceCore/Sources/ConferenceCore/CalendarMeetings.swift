@@ -1,11 +1,16 @@
 import Foundation
 
-public enum MeetingEngineKind: String, Codable, Sendable { case guest, community, telemost, trueconf }
+public enum MeetingEngineKind: String, Codable, Sendable { case guest, community, telemost, trueconf, jitsi }
 
 public extension MeetingEngineKind {
     /// Older clients must still decode the shared history/cloud schema. Retain
     /// invitations for newer engines and discover their capability on rejoin.
-    var persistenceHint: Self? { self == .telemost || self == .trueconf ? nil : self }
+    var persistenceHint: Self? {
+        switch self {
+        case .guest, .community: return self
+        case .telemost, .trueconf, .jitsi: return nil
+        }
+    }
 }
 
 /// Stable room matching independent of invitation passwords and guest path variants.

@@ -36,6 +36,7 @@ enum SiteAuthEngineLabel {
         case .trueconf: return L("TrueConf Server")
         case .telemost: return L("Yandex Telemost")
         case .community: return L("Rock Jam")
+        case .jitsi: return L("Jitsi Meet")
         }
     }
 }

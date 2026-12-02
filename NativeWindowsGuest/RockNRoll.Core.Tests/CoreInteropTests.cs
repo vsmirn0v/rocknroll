@@ -41,6 +41,14 @@ public sealed class CoreInteropTests
     }
 
     [Fact]
+    public void ExposesJitsiEngineVariantAndValidationOverUniFfi()
+    {
+        Assert.Contains("Jitsi", Enum.GetNames<FfiEngineKind>());
+        using var bridge = new CoreBridge();
+        Assert.Throws<CoreFfiException.InvalidInput>(() => bridge.JoinJitsiLive("not a valid url", "Win"));
+    }
+
+    [Fact]
     public void CaptureGateRejectsStaleUnmuteOverUniFfi()
     {
         using var gate = new CaptureGateHandle(true);
@@ -114,7 +122,7 @@ public sealed class CoreInteropTests
             var completed = bridge.RunFolderSyncOnce(syncDir, "pw", activeCall: false, timeoutMs: 5000);
             Assert.Equal("completed", completed.Status);
 
-            // Screen share & video frame loopback round-trip over UniFFI
+            // Screen share & camera video frame loopback + chat & reaction round-trip over UniFFI
             bridge.StartScreenShare(sid, 4, 4);
             bridge.PushScreenShareI420(sid, new byte[16], new byte[4], new byte[4], 4, 2, 2, 4, 4);
             var polled = bridge.PollLatestVideoFrame(sid, 0);
@@ -123,6 +131,25 @@ public sealed class CoreInteropTests
             Assert.Equal(4u, polled.Width);
             Assert.Null(bridge.PollLatestVideoFrame(sid, polled.Sequence));
             bridge.StopScreenShare(sid);
+
+            bridge.StartCamera(sid, 4, 4);
+            bridge.PushCameraI420(sid, new byte[16], new byte[4], new byte[4], 4, 2, 2, 4, 4);
+            var tileFrames = bridge.PollParticipantVideoFrames(sid, 0, ["local"]);
+            Assert.Single(tileFrames);
+            Assert.False(tileFrames[0].IsScreenShare);
+            bridge.StopCamera(sid);
+
+            Assert.ThrowsAny<Exception>(() => bridge.SendChatMessage(sid, "Win", new string('x', 2001)));
+            var sentChat = bridge.SendChatMessage(sid, "Win", "Hello WinUI");
+            Assert.Equal("Hello WinUI", sentChat.Text);
+            var drainedChat = bridge.DrainChatMessages(sid);
+            Assert.Single(drainedChat);
+            Assert.Empty(bridge.DrainChatMessages(sid));
+
+            Assert.True(bridge.SendReaction(sid, "Win", "👍", nowSec: 20.0));
+            Assert.False(bridge.SendReaction(sid, "Win", "🔥", nowSec: 20.1));
+            Assert.True(bridge.SendReaction(sid, "Win", "🔥", nowSec: 20.5));
+            Assert.Equal(2, bridge.DrainReactions(sid).Count);
 
             // Instant leave immediately hides session from visible UI
             bridge.StartInstantLeave(sid);
@@ -142,7 +169,15 @@ public sealed class CoreInteropTests
             return;
         }
 
-        Assert.Equal(3, CoreBridge.MediaBridgeVersion());
+        Assert.Equal(4, CoreBridge.MediaBridgeVersion());
+
+        string camJson = CoreBridge.ListCameraDevicesJson();
+        using var camDoc = JsonDocument.Parse(camJson);
+        Assert.Equal(JsonValueKind.Array, camDoc.RootElement.ValueKind);
+
+        string defRender = CoreBridge.GetDefaultWasapiEndpointId(0);
+        Assert.NotNull(defRender);
+        _ = CoreBridge.SetHidMuteLed(true);
 
         string capJson = CoreBridge.ListCaptureSourcesJson();
         using var capDoc = JsonDocument.Parse(capJson);

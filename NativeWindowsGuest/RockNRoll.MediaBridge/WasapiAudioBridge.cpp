@@ -242,6 +242,38 @@ __declspec(dllexport) int __stdcall rnr_wasapi_enumerate_json(int flow, wchar_t*
     return toCopy;
 }
 
+__declspec(dllexport) int __stdcall rnr_wasapi_get_default_endpoint_id(int flow, wchar_t* outBuf, int outBufChars) {
+    if (!outBuf || outBufChars <= 0) return -1;
+    outBuf[0] = L'\0';
+
+    HRESULT coHr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    bool shouldUninit = (coHr == S_OK || coHr == S_FALSE);
+
+    std::wstring resultId;
+    Microsoft::WRL::ComPtr<IMMDeviceEnumerator> enumerator;
+    if (SUCCEEDED(CoCreateInstance(
+            __uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL, IID_PPV_ARGS(&enumerator))) && enumerator) {
+        EDataFlow dataFlow = (flow == 0) ? eRender : eCapture;
+        Microsoft::WRL::ComPtr<IMMDevice> dev;
+        if (SUCCEEDED(enumerator->GetDefaultAudioEndpoint(dataFlow, eCommunications, &dev)) && dev) {
+            LPWSTR rawId = nullptr;
+            if (SUCCEEDED(dev->GetId(&rawId)) && rawId) {
+                resultId = rawId;
+                CoTaskMemFree(rawId);
+            }
+        }
+    }
+
+    if (shouldUninit) {
+        CoUninitialize();
+    }
+
+    int toCopy = static_cast<int>(std::min<size_t>(resultId.size(), static_cast<size_t>(outBufChars - 1)));
+    wmemcpy(outBuf, resultId.c_str(), static_cast<size_t>(toCopy));
+    outBuf[toCopy] = L'\0';
+    return toCopy;
+}
+
 __declspec(dllexport) int __stdcall rnr_power_status(int* outPluggedIn, int* outBatteryPercent, int* outPowerSaver) {
     SYSTEM_POWER_STATUS sps{};
     if (!GetSystemPowerStatus(&sps)) {

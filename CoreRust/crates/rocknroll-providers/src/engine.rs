@@ -1,5 +1,5 @@
 use crate::adapters::{
-    GuestAdapter, ProviderAdapter, ProviderCapabilities, RockAdapter, TelemostAdapter,
+    GuestAdapter, JitsiAdapter, ProviderAdapter, ProviderCapabilities, RockAdapter, TelemostAdapter,
     TrueConfAdapter,
 };
 use rocknroll_domain::{JoinDestination, MeetingEngineKind};
@@ -187,6 +187,7 @@ impl UniversalMeetingEngine {
             MeetingEngineKind::Guest => Box::new(GuestAdapter),
             MeetingEngineKind::Telemost => Box::new(TelemostAdapter),
             MeetingEngineKind::Trueconf => Box::new(TrueConfAdapter),
+            MeetingEngineKind::Jitsi => Box::new(JitsiAdapter),
         };
         let session = MeetingSession {
             id,
@@ -298,6 +299,19 @@ mod tests {
         tc_sess.set_camera(true).unwrap();
         tc_sess.set_screen_share(true).unwrap();
         assert!(!tc_sess.intent.camera_enabled);
+
+        let jitsi = JoinDestination::verified(
+            &"https://jitsi.example.com/DK5".parse().unwrap(),
+            MeetingEngineKind::Jitsi,
+        )
+        .unwrap();
+        let jitsi_id = engine.create_session(jitsi).unwrap();
+        let jitsi_sess = engine.session_mut(&jitsi_id).unwrap();
+        jitsi_sess.connect_fresh().unwrap();
+        assert!(jitsi_sess.capabilities().can_send_chat);
+        assert!(jitsi_sess.capabilities().supports_reactions);
+        assert!(!jitsi_sess.capabilities().screen_share_replaces_camera);
+        jitsi_sess.send_chat("hello jitsi").unwrap();
     }
 
     #[test]

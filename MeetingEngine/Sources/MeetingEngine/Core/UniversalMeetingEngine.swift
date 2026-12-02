@@ -4,7 +4,7 @@ import LiveKitWebRTC
 
 @MainActor public final class UniversalMeetingEngine {
     public struct Configuration: Equatable {
-        private static let allProviders: Set<MeetingEngineKind> = [.guest, .community, .telemost, .trueconf]
+        private static let allProviders: Set<MeetingEngineKind> = [.guest, .community, .telemost, .trueconf, .jitsi]
         public let enabledProviders: Set<MeetingEngineKind>
 
         public init(enabledProviders: Set<MeetingEngineKind>) {
@@ -87,6 +87,8 @@ import LiveKitWebRTC
                 adapter = TelemostAdapter(chat: chat ?? ChatStore(), sharedAudio: sharedAudio)
             case .trueconf:
                 adapter = TrueConfAdapter(sharedAudio: sharedAudio)
+            case .jitsi:
+                adapter = JitsiAdapter(chat: chat ?? ChatStore(), sharedAudio: sharedAudio)
             }
         }
         let session = MeetingSession(id: id, kind: destination.engineKind, adapter: adapter, exclusiveTalk: exclusiveTalk) { [weak self] sessionID in

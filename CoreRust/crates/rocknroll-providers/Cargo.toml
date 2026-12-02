@@ -5,12 +5,13 @@ edition.workspace = true
 license.workspace = true
 
 [features]
-livekit-webrtc = ["rocknroll-media/livekit-webrtc", "dep:livekit", "dep:futures-util"]
+livekit-webrtc = ["rocknroll-media/livekit-webrtc", "dep:livekit"]
 livekit-native-tls = ["livekit?/native-tls"]
 livekit-rustls = ["livekit?/rustls-tls-native-roots", "livekit?/rustls-tls-webpki-roots"]
 
 [dependencies]
-futures-util = { version = "0.3", optional = true }
+base64.workspace = true
+futures-util = "0.3"
 livekit = { workspace = true, optional = true }
 rocknroll-domain.workspace = true
 rocknroll-media.workspace = true

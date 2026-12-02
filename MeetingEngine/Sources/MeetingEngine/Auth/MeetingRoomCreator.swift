@@ -157,6 +157,8 @@ public final class MeetingRoomCreator {
             return try await createTrueConfRoom(origin: origin, title: effectiveTitle, options: options)
         case .telemost:
             return try await createTelemostRoom(origin: origin, title: effectiveTitle, options: options)
+        case .jitsi:
+            return try await createJitsiRoom(origin: origin, title: effectiveTitle)
         case .community:
             throw RoomCreationError.unsupportedEngine(.community)
         }
@@ -552,6 +554,45 @@ public final class MeetingRoomCreator {
             title: title,
             invitationURL: target.invitationURL,
             destination: .telemost(target)
+        )
+    }
+
+    // MARK: - Jitsi Meet
+
+    private func createJitsiRoom(origin: URL, title: String) async throws -> CreatedMeetingRoom {
+        let session = makeSession(origin)
+        defer { session.finishTasksAndInvalidate() }
+        var baseURL: URL?
+        for prefix in ["", "/jitsi"] {
+            var comps = URLComponents(url: origin, resolvingAgainstBaseURL: false)!
+            comps.path = "\(prefix)/config.js"
+            var req = URLRequest(url: comps.url!, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 8)
+            req.setValue("application/javascript, text/javascript, */*;q=0.1", forHTTPHeaderField: "Accept")
+            if let (data, response) = try? await BoundedHTTP.load(req, session: session, maximumBytes: 262_144),
+               response.statusCode == 200,
+               JitsiServerConfig.parse(configJS: data, baseURL: comps.url!.deletingLastPathComponent()) != nil {
+                baseURL = comps.url!.deletingLastPathComponent()
+                break
+            }
+        }
+        guard let baseURL else {
+            throw RoomCreationError.invalidResponse
+        }
+        let slug = "rock-" + String(UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased().prefix(10))
+        var roomComps = URLComponents(url: baseURL, resolvingAgainstBaseURL: false)!
+        let trimmedBase = roomComps.path.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        roomComps.path = trimmedBase.isEmpty ? "/\(slug)" : "/\(trimmedBase)/\(slug)"
+        guard let roomURL = roomComps.url,
+              let target = try? JitsiTarget.parse(roomURL.absoluteString) else {
+            throw RoomCreationError.invalidResponse
+        }
+        return CreatedMeetingRoom(
+            origin: origin,
+            engine: .jitsi,
+            roomID: target.roomID,
+            title: title,
+            invitationURL: target.invitationURL,
+            destination: .jitsi(target)
         )
     }
 

@@ -17,6 +17,7 @@ public extension JoinDestination {
         case .guest: MeetingEngineKind.guest.inputPolicy
         case .telemost: MeetingEngineKind.telemost.inputPolicy
         case .trueconf: MeetingEngineKind.trueconf.inputPolicy
+        case .jitsi: MeetingEngineKind.jitsi.inputPolicy
         }
     }
 }

@@ -68,6 +68,7 @@ CONCRETE_ADAPTER_SYMBOLS = (
     "GuestAdapter",
     "TelemostAdapter",
     "TrueConfAdapter",
+    "JitsiAdapter",
     "RockAdapter",
 )
 
@@ -239,7 +240,8 @@ def main() -> int:
     engine_path = ROOT / "MeetingEngine/Sources/MeetingEngine/Core/UniversalMeetingEngine.swift"
     engine_text = engine_path.read_text(encoding="utf-8", errors="replace")
     for required in ("case .guest:", "GuestAdapter(", "case .community:", "RockAdapter(",
-                     "case .telemost:", "TelemostAdapter(", "case .trueconf:", "TrueConfAdapter("):
+                     "case .telemost:", "TelemostAdapter(", "case .trueconf:", "TrueConfAdapter(",
+                     "case .jitsi:", "JitsiAdapter("):
         if required not in engine_text:
             failures.append(f"UniversalMeetingEngine.swift missing `{required}`")
 
@@ -253,7 +255,7 @@ def main() -> int:
         "(0 obsolete/legacy/Mac-shim paths, 0 ConferenceCore imports in Guest providers, "
         "LiveKit imports confined on macOS/MeetingEngine, 0 concrete adapter or legacy SDK "
         "references across Mac/iOS boundaries, ConferenceModel wired to UniversalMeetingEngine "
-        "+ IOSMeetingSessionController, and all 4 providers routed through UniversalMeetingEngine)."
+        "+ IOSMeetingSessionController, and all 5 providers routed through UniversalMeetingEngine)."
     )
     return 0
 

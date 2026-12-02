@@ -306,8 +306,9 @@ struct JoinView: View {
                                 isPresented: Binding(get: { model.engineSelection != nil },
                                                      set: { if !$0 { model.dismissEngineSelection() } }),
                                 titleVisibility: .visible) {
-                Button(L("Guest meeting")) { model.chooseEngine(community: false) }
-                Button(L("Community jam")) { model.chooseEngine(community: true) }
+                Button(L("Guest meeting")) { model.chooseEngine(.guest) }
+                Button(L("Community jam")) { model.chooseEngine(.community) }
+                Button(L("Jitsi Meet")) { model.chooseEngine(.jitsi) }
                 Button(L("Cancel"), role: .cancel) { model.dismissEngineSelection() }
             } message: {
                 Text(L("This website supports two meeting engines. Choose how to join."))

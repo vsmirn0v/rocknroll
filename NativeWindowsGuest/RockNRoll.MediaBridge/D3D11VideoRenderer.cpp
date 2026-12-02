@@ -251,7 +251,7 @@ bool D3D11VideoRenderer::CaptureRawSnapshotBGRA(
 extern "C" {
 
 __declspec(dllexport) int __stdcall rnr_media_bridge_version() {
-    return 3;
+    return 4;
 }
 
 __declspec(dllexport) void* __stdcall rnr_renderer_create(void* swapChainPanelNative) {

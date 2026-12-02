@@ -38,5 +38,6 @@ private:
 
 extern "C" {
 __declspec(dllexport) int __stdcall rnr_wasapi_enumerate_json(int flow, wchar_t* outBuf, int outBufChars);
+__declspec(dllexport) int __stdcall rnr_wasapi_get_default_endpoint_id(int flow, wchar_t* outBuf, int outBufChars);
 __declspec(dllexport) int __stdcall rnr_power_status(int* outPluggedIn, int* outBatteryPercent, int* outPowerSaver);
 }

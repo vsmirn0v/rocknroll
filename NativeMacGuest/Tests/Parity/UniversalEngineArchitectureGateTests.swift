@@ -37,6 +37,7 @@ import XCTest
             (.community, "https://custom.example.test/jams/gate-rock", .liveKitSDK, false),
             (.telemost, "https://telemost.yandex.ru/j/12345678901234", .nativeAdapterSupervisor, false),
             (.trueconf, "https://custom.example.test/c/gate-trueconf?password=secret", .nativeAdapterSupervisor, false),
+            (.jitsi, "https://custom.example.test/jitsi/gate-jitsi", .nativeAdapterSupervisor, false),
         ]
 
         var sessions: [MeetingSession] = []
@@ -52,15 +53,15 @@ import XCTest
             XCTAssertEqual(session.ownershipDiagnostics["exclusiveTalk"] as? Bool, entry.exclusiveTalk)
         }
 
-        XCTAssertEqual(Set(sessions.map(\.id)).count, 4)
+        XCTAssertEqual(Set(sessions.map(\.id)).count, 5)
         XCTAssertTrue(engine.busy)
-        XCTAssertEqual(engine.activeSessionCount, 4)
+        XCTAssertEqual(engine.activeSessionCount, 5)
 
         let diag = engine.ownershipDiagnostics
         XCTAssertEqual(diag["engine"] as? String, "universal-meeting-engine")
-        XCTAssertEqual(diag["activeSessionCount"] as? Int, 4)
+        XCTAssertEqual(diag["activeSessionCount"] as? Int, 5)
         let diagSessions = try XCTUnwrap(diag["sessions"] as? [[String: Any]])
-        XCTAssertEqual(diagSessions.count, 4)
+        XCTAssertEqual(diagSessions.count, 5)
         XCTAssertTrue(diagSessions.contains {
             $0["provider"] as? String == "guest" && $0["exclusiveTalk"] as? Bool == true
         })

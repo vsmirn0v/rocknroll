@@ -5,6 +5,7 @@ public enum MeetingEngineEvidence: Equatable, Sendable {
     case community
     case telemost
     case trueconf
+    case jitsi
 }
 
 public enum MeetingEngineDetection: Equatable, Sendable {
@@ -53,8 +54,10 @@ public actor MeetingEngineDetector {
         let guest = try JoinTarget.parse(invitation.absoluteString)
         let community = try? JamTarget.parseCompatibleInvitation(invitation.absoluteString)
         let trueconf = try? TrueConfTarget.parse(invitation.absoluteString)
-        // Community evidence is room-specific; guest-only results are origin-specific.
-        let key = community?.invitationURL ?? trueconf?.invitationURL ?? guest.originURL
+        let jitsi = try? JitsiTarget.parse(invitation.absoluteString)
+        // Community/TrueConf evidence is room-specific; subpath Jitsi is base-path-specific; guest-only results are origin-specific.
+        let jitsiKey = jitsi.flatMap { $0.basePath.isEmpty ? nil : $0.configBaseURL }
+        let key = community?.invitationURL ?? trueconf?.invitationURL ?? jitsiKey ?? guest.originURL
         if let cached = cache[key], cached.expires > now() { return cached.evidence }
 
         let session = self.session, timeout = self.timeout, serviceName = self.serviceName
@@ -69,6 +72,7 @@ public actor MeetingEngineDetector {
                                                       session: session, timeout: timeout) }
             group.addTask { await Self.probeTrueConf(trueconf, allowAuthenticated: allowAuthTrueConf,
                                                      session: session, timeout: timeout) }
+            group.addTask { await Self.probeJitsi(jitsi, session: session, timeout: timeout) }
             var results: [MeetingEngineEvidence?] = []
             for await result in group { results.append(result) }
             return results
@@ -95,6 +99,9 @@ public actor MeetingEngineDetector {
         guard let target = try? JoinTarget.parse(invitation.absoluteString) else { return }
         cache.removeValue(forKey: target.originURL)
         cache.removeValue(forKey: invitation)
+        if let jitsi = try? JitsiTarget.parse(invitation.absoluteString) {
+            cache.removeValue(forKey: jitsi.configBaseURL)
+        }
     }
 
     public func invalidateOrigin(_ origin: URL) {
@@ -172,11 +179,50 @@ public actor MeetingEngineDetector {
         } catch { return nil }
     }
 
+    private static let jitsiMIMETypes: Set<String> = [
+        "application/javascript",
+        "text/javascript",
+        "application/x-javascript",
+        "text/plain"
+    ]
+
+    private static func probeJitsi(_ target: JitsiTarget?, session: URLSession,
+                                   timeout: TimeInterval) async -> MeetingEngineEvidence? {
+        guard let target else { return nil }
+        let deadline = Date().addingTimeInterval(timeout)
+        for candidate in target.configCandidateURLs {
+            guard !Task.isCancelled else { return nil }
+            let remaining = deadline.timeIntervalSinceNow
+            guard remaining > 0.05 else { return nil }
+            let baseURL = candidate.deletingLastPathComponent()
+            do {
+                let (data, response) = try await load(
+                    candidate,
+                    session: session,
+                    timeout: remaining,
+                    maximumBytes: 262_144,
+                    acceptHeader: "application/javascript, text/javascript, */*;q=0.1",
+                    allowedMIMETypes: jitsiMIMETypes
+                )
+                guard response.statusCode == 200,
+                      JitsiServerConfig.parse(configJS: data, baseURL: baseURL) != nil else {
+                    continue
+                }
+                return .jitsi
+            } catch {
+                continue
+            }
+        }
+        return nil
+    }
+
     private static func load(_ url: URL, session: URLSession, timeout: TimeInterval,
-                             maximumBytes: Int) async throws -> (Data, HTTPURLResponse) {
+                             maximumBytes: Int,
+                             acceptHeader: String = "application/json",
+                             allowedMIMETypes: Set<String> = ["application/json"]) async throws -> (Data, HTTPURLResponse) {
         var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData,
                                  timeoutInterval: timeout)
-        request.setValue("application/json", forHTTPHeaderField: "Accept")
+        request.setValue(acceptHeader, forHTTPHeaderField: "Accept")
         request.setValue("no-store", forHTTPHeaderField: "Cache-Control")
         return try await withThrowingTaskGroup(of: (Data, HTTPURLResponse).self) { group in
             group.addTask { try await BoundedHTTP.load(request, session: session, maximumBytes: maximumBytes) }
@@ -186,7 +232,8 @@ public actor MeetingEngineDetector {
             }
             defer { group.cancelAll() }
             guard let result = try await group.next() else { throw CancellationError() }
-            guard result.1.mimeType?.lowercased() == "application/json" else {
+            let mime = result.1.mimeType?.lowercased() ?? ""
+            guard allowedMIMETypes.contains(mime) else {
                 throw EndpointDiscoveryError.invalidDiscovery
             }
             return result

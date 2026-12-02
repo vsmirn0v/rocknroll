@@ -291,7 +291,7 @@ import UniformTypeIdentifiers
         switch kind {
         case .guest: return true
         case .community: return listenStore.transcribesRock
-        case .telemost, .trueconf: return listenStore.transcribesExternal
+        case .telemost, .trueconf, .jitsi: return listenStore.transcribesExternal
         }
     }
     func updateLocalTranscription() {
@@ -1436,7 +1436,7 @@ import UniformTypeIdentifiers
         } else {
             switch kind {
             case .guest: recovery = "guest-session"
-            case .telemost, .trueconf: recovery = "external-session"
+            case .telemost, .trueconf, .jitsi: recovery = "external-session"
             case .community: recovery = "livekit-sdk"
             }
         }

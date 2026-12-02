@@ -2174,12 +2174,14 @@ final class ConferenceModel: ObservableObject {
     func registerMeetingUnderlay(_ view: UIView) { _ = view }
 
     func chooseEngine(community: Bool) {
+        chooseEngine(community ? .community : .guest)
+    }
+
+    func chooseEngine(_ engine: MeetingEngineKind) {
         guard let selection = engineSelection, let request = engineChoiceRequest else { return }
         dismissEngineSelection()
         do {
-            let target: JoinDestination = community
-                ? .jam(try JamTarget.parseCompatibleInvitation(selection.invitation.absoluteString))
-                : request.target
+            let target: JoinDestination = try JoinDestination.verified(selection.invitation, engine: engine)
             startJoin(
                 target,
                 nameOverride: request.name,

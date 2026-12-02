@@ -1,0 +1,11 @@
+config.hosts = config.hosts || {};
+config.hosts.domain = 'meet.jitsi';
+config.hosts.muc = 'muc.meet.jitsi';
+config.hosts.focus = 'focus.meet.jitsi';
+config.bosh = 'https://kachat.app/jitsi/http-bind';
+config.websocket = 'wss://kachat.app/jitsi/xmpp-websocket';
+config.flags = config.flags || {};
+config.flags.sourceNameSignaling = true;
+config.flags.sendMultipleVideoStreams = true;
+config.flags.receiveMultipleVideoStreams = true;
+config.p2p = config.p2p || { enabled: true };
