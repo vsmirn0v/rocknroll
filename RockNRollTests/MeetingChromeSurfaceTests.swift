@@ -122,7 +122,7 @@ final class MeetingChromeSurfaceTests: XCTestCase {
                 button.layoutIfNeeded()
                 let symbol = button.subviews.compactMap { $0 as? UIImageView }.first { $0.bounds.size == CGSize(width: 26, height: 26) }
                 XCTAssertNotNil(symbol, "The existing 26-point optical symbol slot must remain")
-                XCTAssertEqual(button.configuration?.title, ["Video", "Audio", "Mic", "Reactions", "Leave"][index])
+                XCTAssertEqual(button.configuration?.title, ["Share", "Video", "Audio", "Mic", "Reactions", "Leave"][index])
                 XCTAssertEqual(button.configuration?.baseForegroundColor, .white)
             }
             let surfaces = descendants(toolbar).compactMap { $0 as? MeetingChromeContainer }.filter { !$0.isHidden }
@@ -200,7 +200,7 @@ final class MeetingChromeSurfaceTests: XCTestCase {
         let root = try XCTUnwrap(native.view)
         let toolbar = try XCTUnwrap(descendants(root).compactMap { $0 as? CallToolbar }.first)
         let items = toolbar.accessibilityElements?.compactMap { $0 as? UIView } ?? []
-        XCTAssertEqual(items.count, 5)
+        XCTAssertEqual(items.count, 6)
         let audioButton = try XCTUnwrap(items.first { $0.accessibilityIdentifier == "call.output" } as? AlignedCallButton)
         XCTAssertEqual(audioButton.accessibilityLabel, L("Audio"))
         var expectsLegacy = true
@@ -209,7 +209,7 @@ final class MeetingChromeSurfaceTests: XCTestCase {
         XCTAssertEqual(!broadcast.isHidden, expectsLegacy)
         if expectsLegacy {
             XCTAssertEqual(broadcast.layer.mask?.opacity, 0)
-            XCTAssertFalse(broadcast.isUserInteractionEnabled)
+            XCTAssertTrue(broadcast.isUserInteractionEnabled)
         }
     }
 
@@ -243,7 +243,7 @@ final class MeetingChromeSurfaceTests: XCTestCase {
     }
 
     private func actions() -> [AlignedCallButton] {
-        ["Video", "Audio", "Mic", "Reactions", "Leave"].map { title in
+        ["Share", "Video", "Audio", "Mic", "Reactions", "Leave"].map { title in
             let button = AlignedCallButton(frame: .zero)
             button.configuration = .plain()
             button.configuration?.title = title

@@ -16,9 +16,14 @@ final class MeetingAccessUITests: XCTestCase {
             let previous = app.buttons["Previous participants"], next = app.buttons["Next participants"]
             let view = app.buttons["call.view"], more = app.buttons["call.more"]
             let aligned = NSPredicate { _, _ in
-                previous.exists && next.exists && view.exists && more.exists && next.isHittable && view.isHittable && more.isHittable &&
-                    abs(next.frame.midY - view.frame.midY) < 1 && abs(view.frame.midY - more.frame.midY) < 1 &&
-                    next.frame.maxX + 7 <= view.frame.minX
+                guard previous.exists && next.exists && view.exists && more.exists &&
+                        next.isHittable && view.isHittable && more.isHittable &&
+                        abs(view.frame.midY - more.frame.midY) < 1 else { return false }
+                if orientation.isLandscape {
+                    return abs(next.frame.midY - view.frame.midY) < 1 && next.frame.maxX + 7 <= view.frame.minX
+                }
+                // In portrait, View and More live in Deck 2 of the top header while gallery pagination sits above the bottom bar.
+                return view.frame.maxX <= more.frame.minX + 0.5 && next.frame.minY > view.frame.maxY
             }
             XCTAssertEqual(XCTWaiter.wait(for: [XCTNSPredicateExpectation(predicate: aligned, object: nil)], timeout: 10), .completed)
             for button in [previous, next, view, more] {

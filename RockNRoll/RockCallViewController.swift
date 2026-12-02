@@ -339,7 +339,8 @@ final class RockCallViewController: UIViewController, UIScrollViewDelegate, UICo
     var sharingAvailable = true {
         didSet {
             share.isEnabled = sharingAvailable || isSharingScreen
-            sharePicker.isUserInteractionEnabled = false
+            sharePicker.isUserInteractionEnabled = sharingAvailable
+            broadcastAppearance.isEnabled = sharingAvailable
             studio?.screenSharingAvailable = supportsSharing && sharingAvailable
             configureMoreMenu()
         }
@@ -630,7 +631,7 @@ final class RockCallViewController: UIViewController, UIScrollViewDelegate, UICo
         let sharedKey = currentPrimaryKey.flatMap { streamPinTargets[$0]?.isScreenShare == true ? $0 : nil }
         let sharing = effectiveLayoutMode == .speaker && currentPrimaryTarget?.isScreenShare == true
         let hostAccessInHeader = geometry.compactHeader && !large && !geometry.rail && geometry.fold == nil &&
-            view.bounds.width < CallPresentationGeometry.singleRowWidth && textCapture == nil && !gallery
+            view.bounds.width < CallPresentationGeometry.singleRowWidth && textCapture == nil
         accessControls.hostsViewAndMoreInHeader = hostAccessInHeader
         if hostAccessInHeader {
             compactHeader.hostAccessButtons(view: accessControls.viewButton, more: accessControls.moreButton)
@@ -647,8 +648,14 @@ final class RockCallViewController: UIViewController, UIScrollViewDelegate, UICo
         let pin = currentPrimaryKey.flatMap { videoTiles[$0]?.pin }
         accessControls.setSharePin(from: (sharing && !gallery && textCapture == nil) ? pin : nil)
         let accessWidth = MeetingAccessGeometry.availableAccessWidth(base: geometry, gallery: gallery)
+        let galleryParticipantCount = displayedSnapshot?.remoteParticipants.isEmpty == false
+            ? (displayedSnapshot?.participants.count ?? 0) : 0
+        let estimatedGalleryPages = gallery && galleryParticipantCount > 1
+            ? MeetingTileLayout.gallery(count: galleryParticipantCount, size: geometry.stage.size, largeText: large).pageCount
+            : 1
         let access = MeetingAccessGeometry(base: geometry, bounds: view.bounds, insets: view.safeAreaInsets,
             accessSize: accessControls.fittingSize(availableWidth: accessWidth), largeText: large, gallery: gallery,
+            hasGalleryPagination: estimatedGalleryPages > 1,
             focusedShare: sharing && textCapture == nil,
             isRightToLeft: view.effectiveUserInterfaceLayoutDirection == .rightToLeft)
         toolbar.frame = access.toolbar
@@ -744,9 +751,12 @@ final class RockCallViewController: UIViewController, UIScrollViewDelegate, UICo
         }
         refreshLayoutControls()
         layoutControls.isHidden = !layoutAvailable || focus.hidden || !gallery || (tiles.pagination?.pageCount ?? 1) <= 1
-        if gallery {
-            layoutControls.frame = CGRect(origin: access.pagination.origin,
-                size: layoutControls.fittingSize(availableWidth: access.pagination.width))
+        if gallery && !layoutControls.isHidden {
+            let size = layoutControls.fittingSize(availableWidth: access.pagination.width)
+            let x = access.access.isEmpty
+                ? floor(access.pagination.midX - size.width / 2)
+                : access.pagination.minX
+            layoutControls.frame = CGRect(x: x, y: access.pagination.minY, width: size.width, height: size.height)
         }
         streamScroll.layoutIfNeeded()
         tiles.layoutIfNeeded()
@@ -1299,15 +1309,20 @@ final class RockCallViewController: UIViewController, UIScrollViewDelegate, UICo
         configure(camera, symbol: "video.slash.fill", label: L("Start video"), title: L("Cam off"))
         camera.circleStyle = .neutral
         configure(share, symbol: "rectangle.on.rectangle", label: L("Share screen"), title: L("Share"))
+        share.circleStyle = .neutral
         share.isHidden = usesBroadcastPicker
         sharePicker.isHidden = !usesBroadcastPicker
         shareTitle.isHidden = true
         sharePicker.preferredExtension = Bundle.main.bundleIdentifier.map { "\($0).broadcast" }
         sharePicker.showsMicrophoneButton = false
         sharePicker.tintColor = accent
-        sharePicker.isAccessibilityElement = false
-        sharePicker.isUserInteractionEnabled = false
-        sharePicker.alpha = 0.01
+        sharePicker.isAccessibilityElement = true
+        sharePicker.accessibilityTraits = .button
+        sharePicker.accessibilityLabel = L("Share screen")
+        sharePicker.isUserInteractionEnabled = sharingAvailable
+        shareTitle.text = L("Share")
+        shareTitle.font = .preferredFont(forTextStyle: .caption2)
+        shareTitle.textColor = accent
         microphone.configuration?.baseForegroundColor = .systemRed
         camera.configuration?.baseForegroundColor = .label
         configure(flipCamera, symbol: "arrow.triangle.2.circlepath.camera", label: L("Flip camera"))
@@ -1433,7 +1448,7 @@ final class RockCallViewController: UIViewController, UIScrollViewDelegate, UICo
             StudioShortcut.install(on: camera, pane: .camera, model: studio)
             StudioShortcut.install(on: speaker, pane: .sound, model: studio, devices: true)
         }
-        if !supportsSharing { share.isEnabled = false; sharePicker.isHidden = true }
+        if !supportsSharing { share.isHidden = false; share.isEnabled = false; sharePicker.isHidden = true }
         conversationButton.isHidden = false
         share.addAction(UIAction { [weak self] _ in
             guard let self else { return }
@@ -1500,9 +1515,42 @@ final class RockCallViewController: UIViewController, UIScrollViewDelegate, UICo
         audioControl.accessibilityIdentifier = "call.output"
         audioControl.addAction(UIAction { [weak self] _ in self?.openPlaybackControls() }, for: .touchUpInside)
         if let studio { StudioShortcut.install(on: audioControl, pane: .sound, model: studio, devices: true) }
+        let shareControl = UIView()
+        for item in [share, sharePicker, shareTitle] {
+            item.translatesAutoresizingMaskIntoConstraints = false
+            shareControl.addSubview(item)
+        }
+        if let studio {
+            // The container also receives holds on the system broadcast button.
+            StudioShortcut.install(on: shareControl, pane: .presenter, model: studio,
+                accessibilityTargets: [share, sharePicker])
+        }
+        NSLayoutConstraint.activate([
+            share.leadingAnchor.constraint(equalTo: shareControl.leadingAnchor),
+            share.trailingAnchor.constraint(equalTo: shareControl.trailingAnchor),
+            share.topAnchor.constraint(equalTo: shareControl.topAnchor),
+            share.bottomAnchor.constraint(equalTo: shareControl.bottomAnchor),
+            sharePicker.centerXAnchor.constraint(equalTo: shareControl.centerXAnchor),
+            sharePicker.centerYAnchor.constraint(equalTo: shareControl.centerYAnchor),
+            sharePicker.widthAnchor.constraint(greaterThanOrEqualToConstant: 44),
+            sharePicker.heightAnchor.constraint(greaterThanOrEqualToConstant: 44),
+            shareTitle.centerXAnchor.constraint(equalTo: shareControl.centerXAnchor),
+            shareTitle.bottomAnchor.constraint(equalTo: shareControl.bottomAnchor, constant: -4)
+        ])
+        configure(broadcastAppearance, symbol: "rectangle.on.rectangle", label: L("Share screen"), title: L("Share"))
+        broadcastAppearance.circleStyle = .neutral
         MeetingChromeSurface.hidePickerArtwork(in: sharePicker)
-        sharePicker.frame = CGRect(x: 0, y: 0, width: 1, height: 1)
-        view.addSubview(sharePicker)
+        broadcastAppearance.isUserInteractionEnabled = false
+        broadcastAppearance.accessibilityElementsHidden = true
+        broadcastAppearance.isHidden = sharePicker.isHidden
+        broadcastAppearance.translatesAutoresizingMaskIntoConstraints = false
+        shareControl.addSubview(broadcastAppearance)
+        NSLayoutConstraint.activate([
+            broadcastAppearance.leadingAnchor.constraint(equalTo: shareControl.leadingAnchor),
+            broadcastAppearance.trailingAnchor.constraint(equalTo: shareControl.trailingAnchor),
+            broadcastAppearance.topAnchor.constraint(equalTo: shareControl.topAnchor),
+            broadcastAppearance.bottomAnchor.constraint(equalTo: shareControl.bottomAnchor)
+        ])
         configureStageShareBanners()
         if let studio {
             presenterObserver = studio.presenter.$running
@@ -1512,7 +1560,7 @@ final class RockCallViewController: UIViewController, UIScrollViewDelegate, UICo
                     self?.configureMoreMenu()
                 }
         }
-        let bar = CallToolbar(camera: camera, audio: audioControl,
+        let bar = CallToolbar(share: shareControl, camera: camera, audio: audioControl,
                               microphone: microphone, reactions: reactionsButton, leave: leave)
         toolbar = bar
         statusLabel.font = .preferredFont(forTextStyle: .footnote)
@@ -1568,7 +1616,7 @@ final class RockCallViewController: UIViewController, UIScrollViewDelegate, UICo
             bar.widthAnchor.constraint(equalTo: view.safeAreaLayoutGuide.widthAnchor, constant: -16).withPriority(.defaultHigh),
             bar.widthAnchor.constraint(lessThanOrEqualToConstant: 520),
             bar.bottomAnchor.constraint(equalTo: view.safeAreaLayoutGuide.bottomAnchor, constant: -4),
-            bar.heightAnchor.constraint(equalToConstant: 62),
+            bar.heightAnchor.constraint(equalToConstant: 64),
             shareOffer.centerXAnchor.constraint(equalTo: streamScroll.centerXAnchor),
             shareOffer.topAnchor.constraint(equalTo: streamScroll.topAnchor, constant: 12),
             shareOffer.leadingAnchor.constraint(greaterThanOrEqualTo: streamScroll.leadingAnchor, constant: 8),
@@ -2948,9 +2996,10 @@ final class RockCallViewController: UIViewController, UIScrollViewDelegate, UICo
         share.isHidden = usesBroadcastPicker && !enabled
         sharePicker.isHidden = !usesBroadcastPicker || enabled
         shareTitle.isHidden = true
-        broadcastAppearance.isHidden = true
+        broadcastAppearance.isHidden = sharePicker.isHidden
         share.configuration?.image = UIImage(systemName: enabled ? "rectangle.slash" : "rectangle.on.rectangle")
         updateControlTitles()
+        share.circleStyle = enabled ? .activeAccent : .neutral
         share.configuration?.baseForegroundColor = enabled ? accent : .label
         share.accessibilityLabel = enabled ? L("Stop sharing screen") : L("Share screen")
         view.setNeedsLayout()

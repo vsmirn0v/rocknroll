@@ -432,11 +432,24 @@ final class CallPresentationTests: XCTestCase {
         let access = try XCTUnwrap(descendants(call.view).compactMap { $0 as? MeetingAccessControls }.first)
         pager.onLayout?(.grid); call.view.layoutIfNeeded()
         XCTAssertFalse(pager.isHidden)
+        let header = try XCTUnwrap(descendants(call.view).compactMap { $0 as? CompactCallHeader }.first)
         for size in [CGSize(width: 375, height: 812), CGSize(width: 812, height: 375), CGSize(width: 375, height: 812)] {
             window.frame.size = size; call.view.frame = window.bounds
             call.view.setNeedsLayout(); call.view.layoutIfNeeded(); pager.layoutIfNeeded(); access.layoutIfNeeded()
-            XCTAssertEqual(pager.frame.midY, access.frame.midY, accuracy: 0.5)
-            XCTAssertLessThanOrEqual(pager.frame.maxX + 8, access.frame.minX)
+            if size.width < size.height {
+                XCTAssertTrue(access.hostsViewAndMoreInHeader)
+                XCTAssertTrue(access.isHidden)
+                XCTAssertTrue(access.viewButton.isDescendant(of: header))
+                XCTAssertTrue(access.moreButton.isDescendant(of: header))
+                let viewFrame = access.viewButton.convert(access.viewButton.bounds, to: window)
+                let moreFrame = access.moreButton.convert(access.moreButton.bounds, to: window)
+                XCTAssertEqual(viewFrame.midY, moreFrame.midY, accuracy: 0.5)
+                XCTAssertGreaterThan(pager.frame.minY, moreFrame.maxY)
+            } else {
+                XCTAssertFalse(access.hostsViewAndMoreInHeader)
+                XCTAssertEqual(pager.frame.midY, access.frame.midY, accuracy: 0.5)
+                XCTAssertLessThanOrEqual(pager.frame.maxX + 8, access.frame.minX)
+            }
             for button in [pager.previous, pager.nextPage, access.viewButton, access.moreButton] where button.isEnabled {
                 let point = button.convert(CGPoint(x: button.bounds.midX, y: button.bounds.midY), to: window)
                 var hit = window.hitTest(point, with: nil)
@@ -446,14 +459,15 @@ final class CallPresentationTests: XCTestCase {
             pager.nextPage.sendActions(for: .touchUpInside)
             XCTAssertTrue(pager.previous.isEnabled)
         }
-        let anchor = access.frame
+        let moreAnchor = access.moreButton.convert(access.moreButton.bounds, to: window)
         roster(2)
         XCTAssertTrue(pager.isHidden)
-        XCTAssertEqual(access.frame, anchor, "Losing the second page must not move View/More")
+        XCTAssertEqual(access.moreButton.convert(access.moreButton.bounds, to: window), moreAnchor,
+            "Losing the second page must not move View/More")
         roster(80)
         XCTAssertFalse(pager.isHidden)
         XCTAssertFalse(pager.previous.isEnabled, "A reduced roster must clamp to the first page")
-        XCTAssertEqual(access.frame, anchor)
+        XCTAssertEqual(access.moreButton.convert(access.moreButton.bounds, to: window), moreAnchor)
     }
 
     private func settleUI() async {

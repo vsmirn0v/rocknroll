@@ -6,10 +6,10 @@ import XCTest
 @MainActor
 final class MeetingAccessTests: XCTestCase {
     func testPrimaryControlsKeepThumbOrderAndAccessibleTraversal() {
-        let camera = UIButton(), audio = UIButton(), mic = UIButton(), reactions = UIButton(), leave = UIButton()
-        let expected = [camera, audio, mic, reactions, leave]
-        let toolbar = CallToolbar(camera: camera, audio: audio, microphone: mic, reactions: reactions, leave: leave)
-        for (size, rail, large) in [(CGSize(width: 304, height: 62), false, false),
+        let share = UIButton(), camera = UIButton(), audio = UIButton(), mic = UIButton(), reactions = UIButton(), leave = UIButton()
+        let expected = [share, camera, audio, mic, reactions, leave]
+        let toolbar = CallToolbar(share: share, camera: camera, audio: audio, microphone: mic, reactions: reactions, leave: leave)
+        for (size, rail, large) in [(CGSize(width: 304, height: 64), false, false),
                                    (CGSize(width: 56, height: 284), true, false),
                                    (CGSize(width: 304, height: 220), false, true)] {
             toolbar.frame = CGRect(origin: .zero, size: size)
@@ -26,10 +26,34 @@ final class MeetingAccessTests: XCTestCase {
             }
             if !large {
                 XCTAssertEqual(expected.sorted { rail ? $0.frame.minY < $1.frame.minY : $0.frame.minX < $1.frame.minX }, expected)
-                if !rail {
-                    XCTAssertEqual(mic.frame.midX, toolbar.bounds.midX, accuracy: 1.5)
-                }
             }
+        }
+    }
+
+    func testPortraitSoloAndGalleryHostViewAndMoreInTopHeaderWithoutBottomPill() throws {
+        for size in [CGSize(width: 320, height: 568), CGSize(width: 390, height: 844), CGSize(width: 430, height: 932)] {
+            let call = RockCallViewController(title: "Встреча (Виталий Смирнов (СДБ))", catchUp: CatchUpStore(), chat: ChatStore())
+            call.loadViewIfNeeded()
+            call.view.frame = CGRect(origin: .zero, size: size)
+            call.view.layoutIfNeeded()
+
+            let header = try XCTUnwrap(descendants(call.view).compactMap { $0 as? CompactCallHeader }.first)
+            let toolbar = try XCTUnwrap(descendants(call.view).compactMap { $0 as? CallToolbar }.first)
+            let access = try XCTUnwrap(descendants(call.view).compactMap { $0 as? MeetingAccessControls }.first)
+
+            XCTAssertTrue(access.hostsViewAndMoreInHeader, "Portrait solo/gallery must host View and More in header at \(size)")
+            XCTAssertTrue(access.isHidden, "Floating bottom-right pill must be hidden when View and More are in header at \(size)")
+            XCTAssertTrue(access.viewButton.isDescendant(of: header))
+            XCTAssertTrue(access.moreButton.isDescendant(of: header))
+            XCTAssertFalse(access.viewButton.isHidden)
+            XCTAssertFalse(access.moreButton.isHidden)
+
+            let viewFrame = call.view.convert(access.viewButton.bounds, from: access.viewButton)
+            let moreFrame = call.view.convert(access.moreButton.bounds, from: access.moreButton)
+            XCTAssertTrue(header.frame.contains(moreFrame))
+            XCTAssertGreaterThanOrEqual(viewFrame.width, 44)
+            XCTAssertGreaterThanOrEqual(moreFrame.width, 44)
+            XCTAssertEqual(toolbar.accessibilityElements?.count, 6)
         }
     }
 
@@ -59,7 +83,7 @@ final class MeetingAccessTests: XCTestCase {
                 let controls = MeetingAccessControls()
                 child.view.addSubview(controls)
                 let large = category.isAccessibilityCategory
-                let buttons = (0..<5).map { _ in AlignedCallButton() }
+                let buttons = (0..<6).map { _ in AlignedCallButton() }
                 let toolbar = CallToolbar(items: buttons)
                 toolbar.arrange(rail: false, largeText: large)
                 let base = CallPresentationGeometry(bounds: bounds, insets: .zero, headerHeight: 80,
@@ -97,7 +121,7 @@ final class MeetingAccessTests: XCTestCase {
 
     func testPortraitScreenShareUsesDetachedSharePillAndKeepsEachActionHittable() throws {
         let host = UIView()
-        let items = (0..<5).map { _ in UIButton(type: .system) }
+        let items = (0..<6).map { _ in UIButton(type: .system) }
         let toolbar = CallToolbar(items: items)
         let access = MeetingAccessControls()
         host.addSubview(toolbar)

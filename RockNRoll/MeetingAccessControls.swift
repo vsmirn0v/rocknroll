@@ -277,13 +277,13 @@ struct MeetingAccessGeometry {
         return max(88, width - (gallery ? 160 : 0))
     }
     init(base: CallPresentationGeometry, bounds: CGRect, insets: UIEdgeInsets, accessSize: CGSize, largeText: Bool,
-         gallery: Bool = false, focusedShare: Bool = false, isRightToLeft: Bool = false) {
+         gallery: Bool = false, hasGalleryPagination: Bool = true, focusedShare: Bool = false, isRightToLeft: Bool = false) {
         let safe = CallPresentationGeometry.safeContentRect(bounds: bounds, insets: insets)
         combinedShareDock = false
         detachedSharePill = focusedShare && !gallery && base.fold == nil && bounds.height > bounds.width &&
             safe.width >= 228 && safe.width < CallPresentationGeometry.singleRowWidth
         inline = !detachedSharePill && accessSize != .zero && base.fold == nil && !gallery && !base.rail && !largeText && accessSize.height <= 48 && safe.width >= 360 + accessSize.width + 8
-        if accessSize == .zero && !gallery && base.fold == nil {
+        if accessSize == .zero && (!gallery || !hasGalleryPagination) && base.fold == nil {
             toolbar = base.toolbar
             access = .zero
             pagination = .zero
@@ -307,16 +307,25 @@ struct MeetingAccessGeometry {
                 height: max(0, pagination.minY - base.stage.minY - 8)) : base.stage
         } else if gallery {
             toolbar = base.toolbar
-            let y = base.rail ? safe.maxY - accessSize.height : toolbar.minY - accessSize.height - 8
-            if isRightToLeft && !base.rail {
-                access = CGRect(x: base.stage.minX, y: y, width: accessSize.width, height: accessSize.height)
-                pagination = CGRect(x: access.maxX + 8, y: y, width: max(0, base.stage.maxX - access.maxX - 8), height: accessSize.height)
+            if accessSize == .zero {
+                let rowHeight: CGFloat = 44
+                let y = base.rail ? safe.maxY - rowHeight : toolbar.minY - rowHeight - 8
+                access = .zero
+                pagination = CGRect(x: base.stage.minX, y: y, width: base.stage.width, height: rowHeight)
+                stage = CGRect(x: base.stage.minX, y: base.stage.minY, width: base.stage.width,
+                    height: max(0, y - base.stage.minY - 8))
             } else {
-                access = CGRect(x: base.stage.maxX - accessSize.width, y: y, width: accessSize.width, height: accessSize.height)
-                pagination = CGRect(x: base.stage.minX, y: y, width: max(0, access.minX - base.stage.minX - 8), height: accessSize.height)
+                let y = base.rail ? safe.maxY - accessSize.height : toolbar.minY - accessSize.height - 8
+                if isRightToLeft && !base.rail {
+                    access = CGRect(x: base.stage.minX, y: y, width: accessSize.width, height: accessSize.height)
+                    pagination = CGRect(x: access.maxX + 8, y: y, width: max(0, base.stage.maxX - access.maxX - 8), height: accessSize.height)
+                } else {
+                    access = CGRect(x: base.stage.maxX - accessSize.width, y: y, width: accessSize.width, height: accessSize.height)
+                    pagination = CGRect(x: base.stage.minX, y: y, width: max(0, access.minX - base.stage.minX - 8), height: accessSize.height)
+                }
+                stage = CGRect(x: base.stage.minX, y: base.stage.minY, width: base.stage.width,
+                    height: max(0, y - base.stage.minY - 8))
             }
-            stage = CGRect(x: base.stage.minX, y: base.stage.minY, width: base.stage.width,
-                height: max(0, y - base.stage.minY - 8))
         } else if base.rail {
             pagination = .zero
             toolbar = base.toolbar

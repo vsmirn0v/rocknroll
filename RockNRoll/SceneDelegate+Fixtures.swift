@@ -23,6 +23,12 @@ extension SceneDelegate {
                 window.rootViewController = MeetingGalleryFixture()
                 return true
             }
+            if fixture == "chrome-full" {
+                window.rootViewController = FullChromeFixtureViewController(
+                    scenario: ProcessInfo.processInfo.environment["CONFERENCE_TEST_CHROME_SCENARIO"] ?? "solo-local"
+                )
+                return true
+            }
             if fixture == "participant-badges" {
                 window.rootViewController = ParticipantBadgeFixture()
                 return true
@@ -573,6 +579,73 @@ private final class GuestCallFixtureViewController: UIViewController {
         frameTimer?.invalidate()
         if let track = shareTrack {
             Task { try? await track.stop() }
+        }
+    }
+}
+
+@MainActor
+private final class FullChromeFixtureViewController: UIViewController {
+    private let scenario: String
+    private let store = CatchUpStore()
+    private let chat = ChatStore()
+    private lazy var call = RockCallViewController(
+        title: scenario == "busy-multi" ? "Infra daily [OnPrem]" : "Встреча (Виталий Смирнов (СДБ))",
+        catchUp: store,
+        chat: chat,
+        invitationURL: URL(string: "https://salutejazz.ru/auxdzr"),
+        roomIdentifier: "salutejazz.ru/auxdzr"
+    )
+
+    init(scenario: String) {
+        self.scenario = scenario
+        super.init(nibName: nil, bundle: nil)
+    }
+    required init?(coder: NSCoder) { nil }
+
+    override func viewDidLoad() {
+        super.viewDidLoad()
+        call.onMinimize = {}
+        call.onOpenAssistant = {}
+        call.onJoinAnotherMeeting = {}
+        addChild(call)
+        call.view.frame = view.bounds
+        call.view.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        view.addSubview(call.view)
+        call.didMove(toParent: self)
+
+        if scenario == "busy-multi" {
+            let id1 = UUID(), id2 = UUID()
+            call.activeMeetingsForSwitcher = [
+                .init(id: id1, title: "Infra daily [OnPrem]", subtitle: "16", isCurrent: true, isTalk: true),
+                .init(id: id2, title: "CTO Sync", subtitle: "5", isCurrent: false, isTalk: false)
+            ]
+            call.updateAssistantBadge(mode: .follow, isPaused: false, alertCount: 0)
+            call.setTranscriptionIndicator(.local(modelTitle: "GigaAM"))
+            call.setMicrophone(true)
+            let now = Date()
+            chat.replace([
+                ChatEntry(id: "1", sender: "Галина", text: "Открыла доску Kanban", sentAt: now.addingTimeInterval(-60), isOwn: false),
+                ChatEntry(id: "2", sender: "Роман", text: "Обновим статусы по релизу", sentAt: now.addingTimeInterval(-30), isOwn: false),
+                ChatEntry(id: "3", sender: "Полина", text: "Готово!", sentAt: now, isOwn: false)
+            ])
+            let names = ["Виталий Смирнов", "Роман Тюрин", "Полина", "Алексей Волков", "Олег Никитин", "Елена Соколова",
+                         "Галина", "Дмитрий", "Мария", "Иван", "Анна", "Сергей", "Никита", "Ольга", "Павел", "Татьяна"]
+            call.render(snapshot: CallMediaSnapshot(participants: names.enumerated().map { idx, name in
+                CallParticipant(id: "p\(idx)", name: name, isLocal: idx == 0,
+                                microphoneOn: idx == 0 || idx == 1, cameraOn: false,
+                                screenShareOn: false, isSpeaking: idx == 1, videoTracks: [])
+            }))
+        } else {
+            call.activeMeetingsForSwitcher = [
+                .init(id: UUID(), title: "Встреча (Виталий Смирнов (СДБ))", subtitle: "1", isCurrent: true, isTalk: true)
+            ]
+            call.updateAssistantBadge(mode: .off, isPaused: false, alertCount: 0)
+            call.setTranscriptionIndicator(.local(modelTitle: "GigaAM"))
+            call.render(snapshot: CallMediaSnapshot(participants: [
+                CallParticipant(id: "local", name: "Виталий Смирнов", isLocal: true,
+                                microphoneOn: false, cameraOn: false, screenShareOn: false,
+                                isSpeaking: false, videoTracks: [])
+            ]))
         }
     }
 }

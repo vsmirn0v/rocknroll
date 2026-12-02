@@ -212,7 +212,7 @@ final class AlignedCallButton: MeetingMenuButton {
         super.init(frame: frame)
         circleBackdrop.isUserInteractionEnabled = false
         circleBackdrop.isAccessibilityElement = false
-        circleBackdrop.layer.cornerCurve = .continuous
+        circleBackdrop.layer.cornerCurve = .circular
         circleBackdrop.isHidden = true
         symbolView.contentMode = .scaleAspectFit
         symbolView.isUserInteractionEnabled = false
@@ -277,7 +277,9 @@ final class AlignedCallButton: MeetingMenuButton {
         circleBackdrop.isHidden = !showCircle
         if showCircle {
             let maxSide = min(bounds.width, bounds.height)
-            let desiredSide: CGFloat = isHeroCenter ? 52 : 44
+            let desiredSide: CGFloat = isHeroCenter
+                ? (bounds.width >= 54 ? 52 : 48)
+                : (bounds.width >= 52 ? 46 : 44)
             let side = min(maxSide, desiredSide)
             circleBackdrop.frame = CGRect(x: bounds.midX - side / 2, y: bounds.midY - side / 2, width: side, height: side)
             circleBackdrop.layer.cornerRadius = side / 2
@@ -315,8 +317,8 @@ final class AlignedCallButton: MeetingMenuButton {
 }
 
 final class CallToolbar: UIView {
-    private let surface = MeetingChromeContainer(radius: 30)
-    private let endSurface = MeetingChromeContainer(radius: 30)
+    private let surface = MeetingChromeContainer(radius: 32)
+    private let endSurface = MeetingChromeContainer(radius: 32)
     private let leaveDivider = UIView()
     private let shareDivider = UIView()
     private var shareRowHeight: CGFloat = 0
@@ -327,7 +329,7 @@ final class CallToolbar: UIView {
     var largeText = false { didSet { if oldValue != largeText { setNeedsLayout() } } }
     var preferredHeight: CGFloat {
         let font = MeetingControlMetrics.captionFont(for: traitCollection)
-        return largeText ? CGFloat((items.count + 1) / 2) * max(64, ceil(font.lineHeight) + 40) + 10 : 62
+        return largeText ? CGFloat((items.count + 1) / 2) * max(64, ceil(font.lineHeight) + 40) + 10 : 64
     }
     init(items: [UIView]) {
         self.items = items
@@ -348,14 +350,14 @@ final class CallToolbar: UIView {
         surface.contentView.addSubview(shareDivider)
         items.forEach { $0.translatesAutoresizingMaskIntoConstraints = true; surface.contentView.addSubview($0) }
         accessibilityElements = items
-        layer.cornerRadius = 30
+        layer.cornerRadius = 32
         accessibilityIdentifier = "Meeting toolbar"
     }
     required init?(coder: NSCoder) { nil }
     /// Supplemental tools use MeetingAccessControls, outside the primary sequence.
-    convenience init(camera: UIView, audio: UIView, microphone: UIView,
+    convenience init(share: UIView, camera: UIView, audio: UIView, microphone: UIView,
                      reactions: UIView, leave: UIView) {
-        self.init(items: [camera, audio, microphone, reactions, leave])
+        self.init(items: [share, camera, audio, microphone, reactions, leave])
     }
     func arrange(rail: Bool, largeText: Bool) { self.rail = rail; self.largeText = largeText }
     func placeAccessControls(_ access: MeetingAccessControls, geometry: MeetingAccessGeometry, in host: UIView) {
@@ -375,7 +377,7 @@ final class CallToolbar: UIView {
         let separated = separatesLast && !rail && !largeText && items.count > 1
         endSurface.isHidden = !separated
         let destructiveCircle = (items.last as? AlignedCallButton)?.circleStyle == .destructiveFilled
-        leaveDivider.isHidden = separated || largeText || items.count < 2 || destructiveCircle || items.count == 5
+        leaveDivider.isHidden = separated || largeText || items.count < 2 || destructiveCircle
         if separated {
             let ltrEnd = CGRect(x: bounds.maxX - 54, y: 0, width: 54, height: bounds.height)
             let ltrSurface = CGRect(x: 0, y: 0, width: ltrEnd.minX - 8 - inlineAccessWidth, height: bounds.height)
@@ -405,7 +407,8 @@ final class CallToolbar: UIView {
         shareDivider.frame = .zero
         let columns = rail ? (largeText ? 2 : 1) : largeText ? 2 : items.count
         let rows = (items.count + columns - 1) / columns
-        let area = bounds.inset(by: UIEdgeInsets(top: 4, left: 6, bottom: 4, right: 6))
+        let horizontalInset: CGFloat = (rail || bounds.width <= 320) ? 6 : 8
+        let area = bounds.inset(by: UIEdgeInsets(top: 4, left: horizontalInset, bottom: 4, right: horizontalInset))
         let extent = rail ? area.height : area.width
         let usesGap = !leaveDivider.isHidden && !largeText && items.count > 1 && extent >= CGFloat(items.count) * 44 + 6
         let gap: CGFloat = usesGap ? 6 : 0
@@ -523,11 +526,11 @@ final class MeetingHeaderShortcut: MeetingMenuButton {
 
     func fittingPillWidth() -> CGFloat {
         let symbolW: CGFloat = 16
-        guard let text = value.text, !text.isEmpty else { return 36 }
+        guard let text = value.text, !text.isEmpty else { return 38 }
         let font = UIFont.monospacedDigitSystemFont(ofSize: 12, weight: .semibold)
         let textW = ceil((text as NSString).size(withAttributes: [.font: font]).width)
         let badgeExtra: CGFloat = badgeStyle ? 10 : 0
-        return max(44, ceil(14 + symbolW + 5 + textW + badgeExtra))
+        return max(46, ceil(16 + symbolW + 5 + textW + badgeExtra))
     }
 
     override func point(inside point: CGPoint, with event: UIEvent?) -> Bool {
@@ -547,7 +550,7 @@ final class MeetingHeaderShortcut: MeetingMenuButton {
         valuePill.isHidden = !pillMode || !badgeStyle || value.text == nil
         guard pillMode else { return }
 
-        let pillHeight: CGFloat = min(30, max(24, bounds.height - 8))
+        let pillHeight: CGFloat = min(32, max(26, bounds.height - 10))
         let pillFrame = CGRect(x: 0, y: floor((bounds.height - pillHeight) / 2), width: bounds.width, height: pillHeight)
         pillBackground.frame = pillFrame
         pillBackground.layer.cornerRadius = pillHeight / 2
@@ -759,6 +762,9 @@ final class CompactCallHeader: UIView {
             view.isHidden = true
             identitySurface.contentView.addSubview(view)
         }
+        transcriptPill.backgroundColor = UIColor.white.withAlphaComponent(0.09)
+        transcriptPill.layer.borderWidth = 1
+        transcriptPill.layer.borderColor = UIColor.white.withAlphaComponent(0.08).cgColor
         transcriptPill.isUserInteractionEnabled = false
         transcriptPill.isAccessibilityElement = false
         transcriptPill.layer.cornerCurve = .continuous
@@ -1255,16 +1261,15 @@ final class CompactCallHeader: UIView {
         // Priority allocation for Deck 2: reserve More trailing-first so it never clips off-screen.
         let deckY = topHeight + 1
         let deckHeight = max(44, bounds.height - deckY - 1)
-        let sideInset: CGFloat = 6
-        let gap: CGFloat = 4
-        let innerWidth = max(0, bounds.width - sideInset * 2)
+        let pillH: CGFloat = min(32, max(26, deckHeight - 10))
+        let pillY = floor(deckY + (deckHeight - pillH) / 2)
 
         var candidates: [(button: UIButton, width: CGFloat, isTrailing: Bool, priority: Int)] = []
 
         if let hostedViewButton {
             hostedViewButton.configuration?.title = nil
             (hostedViewButton as? MeetingMenuButton)?.boundedSymbolSide = 17
-            candidates.append((hostedViewButton, 40, true, 0))
+            candidates.append((hostedViewButton, 44, true, 0))
         }
         if available.contains(transcript) {
             candidates.append((transcript, 38, false, 1))
@@ -1279,15 +1284,31 @@ final class CompactCallHeader: UIView {
             candidates.append((assistant, assistant.fittingPillWidth(), false, 4))
         }
         if showSwitcher {
-            candidates.append((switcher, max(44, switcher.fittingPillWidth()), false, 5))
+            candidates.append((switcher, max(46, switcher.fittingPillWidth()), false, 5))
         }
 
-        let totalCandidateWidth = candidates.enumerated().reduce(CGFloat(0)) { sum, pair in
-            sum + pair.element.width + (pair.offset > 0 ? gap : 0)
+        let leadingCandidates = candidates.filter { !$0.isTrailing }
+        let trailingCandidatesWidth = candidates.filter { $0.isTrailing }.reduce(CGFloat(0)) { $0 + $1.width }
+        let moreWidth: CGFloat = 44
+        let comfortableLeadingWidth = leadingCandidates.enumerated().reduce(CGFloat(0)) { sum, pair in
+            sum + pair.element.width + (pair.offset > 0 ? 6 : 0)
         }
+        let hasHostedMore = hostedMoreButton != nil
+        let comfortableTrailingTotal = (hasHostedMore ? moreWidth : 0) + trailingCandidatesWidth
+        let comfortableRequired = 10 + comfortableLeadingWidth +
+            ((!leadingCandidates.isEmpty && comfortableTrailingTotal > 0) ? 6 : 0) +
+            comfortableTrailingTotal + (hasHostedMore ? 7 : 10)
+        let comfortable = comfortableRequired <= bounds.width
+        let sideInset: CGFloat = comfortable ? 10 : 6
+        let trailingButtonInset: CGFloat = comfortable ? 7 : 4
+        let gap: CGFloat = comfortable ? 6 : 4
+        let innerWidth = max(0, bounds.width - sideInset - trailingButtonInset)
+
+        let totalCandidateWidth = leadingCandidates.enumerated().reduce(CGFloat(0)) { sum, pair in
+            sum + pair.element.width + (pair.offset > 0 ? gap : 0)
+        } + trailingCandidatesWidth + ((!leadingCandidates.isEmpty && trailingCandidatesWidth > 0) ? gap : 0)
         let needsStandaloneOverflow = hostedMoreButton == nil && hasStandaloneOverflow && totalCandidateWidth > innerWidth
         let trailingMore: UIButton? = hostedMoreButton ?? (needsStandaloneOverflow ? overflow : nil)
-        let moreWidth: CGFloat = 44
         if let hostedMoreButton {
             hostedMoreButton.isHidden = false
             hostedMoreButton.configuration?.title = nil
@@ -1295,14 +1316,24 @@ final class CompactCallHeader: UIView {
         }
         overflow.isHidden = !needsStandaloneOverflow
 
-        var remaining = max(0, innerWidth - (trailingMore != nil ? (moreWidth + gap) : 0))
-
+        let hasTrailingMore = trailingMore != nil
+        var remaining = max(0, innerWidth - (hasTrailingMore ? moreWidth : 0))
         var fitted = Set<ObjectIdentifier>()
+        var fittedLeadingCount = 0
+        var hasTrailingGroup = hasTrailingMore
         for entry in candidates.sorted(by: { $0.priority < $1.priority }) {
-            let needed = entry.width + (fitted.isEmpty ? 0 : gap)
+            let needed: CGFloat
+            if entry.isTrailing {
+                needed = entry.width
+            } else if fittedLeadingCount == 0 {
+                needed = entry.width + (hasTrailingGroup ? gap : 0)
+            } else {
+                needed = entry.width + gap
+            }
             if needed <= remaining {
                 fitted.insert(ObjectIdentifier(entry.button))
                 remaining -= needed
+                if entry.isTrailing { hasTrailingGroup = true } else { fittedLeadingCount += 1 }
             }
         }
 
@@ -1339,21 +1370,20 @@ final class CompactCallHeader: UIView {
             let x = rtl ? cursorX - w : cursorX
             entry.frame = CGRect(x: x, y: deckY, width: w, height: deckHeight)
             if entry === transcript {
-                let pillH: CGFloat = min(30, max(24, deckHeight - 8))
                 let pillFrame = CGRect(x: 0, y: floor((deckHeight - pillH) / 2), width: w, height: pillH)
                 transcriptPill.frame = pillFrame
                 transcriptPill.layer.cornerRadius = pillH / 2
                 transcript.sendSubviewToBack(transcriptPill)
-                transcriptDot.frame = CGRect(x: rtl ? 4 : w - 10, y: pillFrame.minY + 4, width: 6, height: 6)
+                transcriptDot.frame = CGRect(x: rtl ? 5 : w - 11, y: pillFrame.minY + 4, width: 6, height: 6)
             }
             cursorX = rtl ? (x - gap) : (x + w + gap)
         }
 
         // Lay out pinned trailing buttons ([hostedViewButton] + [hostedMoreButton]).
-        let pillH: CGFloat = min(30, max(24, deckHeight - 8))
-        let pillY = floor(deckY + (deckHeight - pillH) / 2)
+        // Each button has a full 44x44 touch target; their 38x32 visual pills sit centered inside,
+        // yielding a crisp 6pt visual gap between View and More with zero frame overlap.
         if let trailingMore, !trailingMore.isHidden {
-            let moreX = rtl ? sideInset : bounds.width - sideInset - moreWidth
+            let moreX = rtl ? trailingButtonInset : bounds.width - trailingButtonInset - moreWidth
             trailingMore.frame = CGRect(x: moreX, y: deckY, width: moreWidth, height: deckHeight)
             hostedMorePill.isHidden = hostedMoreButton == nil
             hostedMorePill.frame = CGRect(x: moreX + 3, y: pillY, width: moreWidth - 6, height: pillH)
@@ -1363,11 +1393,11 @@ final class CompactCallHeader: UIView {
             hostedMorePill.isHidden = true
         }
         if let hostedViewButton, showHostedView {
-            let viewW: CGFloat = 40
-            let viewX = rtl ? (sideInset + moreWidth + gap) : (bounds.width - sideInset - moreWidth - gap - viewW)
+            let viewW: CGFloat = 44
+            let viewX = rtl ? (trailingButtonInset + moreWidth) : (bounds.width - trailingButtonInset - moreWidth - viewW)
             hostedViewButton.frame = CGRect(x: viewX, y: deckY, width: viewW, height: deckHeight)
             hostedViewPill.isHidden = false
-            hostedViewPill.frame = CGRect(x: viewX + 1, y: pillY, width: viewW - 2, height: pillH)
+            hostedViewPill.frame = CGRect(x: viewX + 3, y: pillY, width: viewW - 6, height: pillH)
             hostedViewPill.layer.cornerRadius = pillH / 2
             identitySurface.contentView.insertSubview(hostedViewPill, belowSubview: hostedViewButton)
         } else {
