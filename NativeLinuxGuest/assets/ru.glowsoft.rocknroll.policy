@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE policyconfig PUBLIC
+ "-//freedesktop//DTD PolicyKit Policy Configuration 1.0//EN"
+ "http://www.freedesktop.org/standards/PolicyKit/1/policyconfig.dtd">
+<policyconfig>
+  <vendor>Glowsoft</vendor>
+  <vendor_url>https://rock.glowsoft.ru</vendor_url>
+  <action id="ru.glowsoft.rocknroll.install-hid-udev-rule">
+    <description>Enable USB headset physical mute button &amp; LED sync for Rock'n'Roll</description>
+    <message>Authentication is required to install /etc/udev/rules.d/70-rocknroll-hid.rules</message>
+    <defaults>
+      <allow_any>auth_admin</allow_any>
+      <allow_inactive>auth_admin</allow_inactive>
+      <allow_active>auth_admin_keep</allow_active>
+    </defaults>
+  </action>
+</policyconfig>

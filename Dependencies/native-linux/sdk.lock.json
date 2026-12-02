@@ -1,0 +1,56 @@
+{
+  "schemaVersion": 1,
+  "platform": "linux",
+  "glibcBaseline": "2.31",
+  "upstream": {
+    "branch": "branch-heads/8103",
+    "commit": "95554e4a0c5c343fdc989387d9d0ce18e2a2294b",
+    "depsSHA256": "d060df2421433efe13a0ab4f227174676f0b07f3c10a4be13b81d8dbe761a86f",
+    "sourceArchiveSHA256": "2a719753e99c2c84f5c8365eccbc6cbe77dd19a8da68ab7758faf56c25309074"
+  },
+  "patches": [
+    "Experiments/WebRTCM157/linux/desktop-audio-gate-linux.patch",
+    "Experiments/WebRTCM157/linux/screen-detail-budget-linux.patch",
+    "Experiments/WebRTCM157/linux/synthetic-audio-source-linux.patch",
+    "Experiments/WebRTCM157/linux/livekit-deps-linux.patch",
+    "CoreRust/vendor/webrtc-sys/libwebrtc/patches/add_licenses.patch",
+    "CoreRust/vendor/webrtc-sys/libwebrtc/patches/fix_license_json_parsing.patch",
+    "CoreRust/vendor/webrtc-sys/libwebrtc/patches/fix_desktop_capture_compile.patch",
+    "CoreRust/vendor/webrtc-sys/libwebrtc/patches/fix_pipewire_utils_compile.patch",
+    "CoreRust/vendor/webrtc-sys/libwebrtc/patches/disable_crel.patch",
+    "CoreRust/vendor/webrtc-sys/libwebrtc/patches/david_disable_gun_source_macro.patch",
+    "CoreRust/vendor/webrtc-sys/libwebrtc/patches/disable_sme_for_libyuv.patch"
+  ],
+  "targets": {
+    "linux-x64": {
+      "status": "verified",
+      "arch": "x64",
+      "archivePath": "/Volumes/HQ/VMs/artifacts/webrtc-m157-linux/LiveKitWebRTC-m157-linux-x64.tar.gz",
+      "sha256": "76864d7452e655e7b0c9b7fed0b40bfe1bd284007cdb73acc79a3ac035df2617",
+      "webrtcLibSha256": "da98f0e17b94a1bf7b0432c3e4fda5432f83019f5730cc4f33172098fb5860e0",
+      "verifiedExports": [
+        "lk_rtc_set_application_capture_muted",
+        "lk_rtc_application_capture_state",
+        "lk_rtc_unmute_application_capture_if_state",
+        "__cxa_throw",
+        "__libcpp_verbose_abort"
+      ],
+      "unitTestsPassed": 8
+    },
+    "linux-arm64": {
+      "status": "verified",
+      "arch": "arm64",
+      "archivePath": "/Volumes/HQ/VMs/artifacts/webrtc-m157-linux/LiveKitWebRTC-m157-linux-arm64.tar.gz",
+      "sha256": "8f3d1a62914d1c4775b5e1a1c7da0675fcbb6f269d97e1fc2ea1ada5762d5b45",
+      "webrtcLibSha256": "1b1dfca7dd3f3b073c14843d56c442b0bc1405375d610c3cdfecdde84c00eb26",
+      "verifiedExports": [
+        "lk_rtc_set_application_capture_muted",
+        "lk_rtc_application_capture_state",
+        "lk_rtc_unmute_application_capture_if_state",
+        "__cxa_throw",
+        "__libcpp_verbose_abort"
+      ],
+      "unitTestsPassed": 8
+    }
+  }
+}

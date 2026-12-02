@@ -9,7 +9,11 @@ name = "rocknroll_core"
 crate-type = ["cdylib", "rlib"]
 
 [features]
-livekit-webrtc = ["rocknroll-media/livekit-webrtc", "rocknroll-providers/livekit-webrtc"]
+livekit-webrtc = [
+    "rocknroll-media/livekit-webrtc",
+    "rocknroll-providers/livekit-webrtc",
+    "rocknroll-providers/livekit-native-tls",
+]
 
 [dependencies]
 chrono.workspace = true

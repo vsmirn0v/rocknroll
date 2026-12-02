@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Name=Rock’n’Roll
+GenericName=Meeting & Notes Client
+Comment=Native cross-engine meeting client and notes workspace
+Exec=rocknroll %u
+Icon=ru.glowsoft.rocknroll
+Terminal=false
+Categories=AudioVideo;Network;VideoConference;
+MimeType=x-scheme-handler/conferenceguest;
+StartupWMClass=rocknroll
+StartupNotify=true
+Keywords=meeting;conference;livekit;notes;obsidian;

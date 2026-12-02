@@ -1,0 +1,2 @@
+# Rock'n'Roll USB headset / speakerphone HID telephony mute & LED sync
+SUBSYSTEM=="hidraw", ATTRS{bInterfaceClass}=="03", TAG+="uaccess"

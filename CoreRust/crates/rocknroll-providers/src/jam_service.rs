@@ -59,9 +59,7 @@ impl Default for JamService {
 
 impl JamService {
     pub fn new() -> Self {
-        let client = Client::builder()
-            .timeout(Duration::from_secs(12))
-            .build()
+        let client = crate::tls::build_http_client(Duration::from_secs(12))
             .expect("reqwest client builder should succeed");
         Self { client }
     }

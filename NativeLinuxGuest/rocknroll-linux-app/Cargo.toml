@@ -1,0 +1,44 @@
+[package]
+name = "rocknroll-linux-app"
+version = "0.3.0"
+edition = "2021"
+license = "Apache-2.0"
+
+[[bin]]
+name = "rocknroll"
+path = "src/main.rs"
+
+[features]
+default = []
+livekit-webrtc = ["rocknroll-media/livekit-webrtc", "rocknroll-providers/livekit-webrtc", "rocknroll-providers/livekit-rustls"]
+
+[dependencies]
+chrono = { version = "0.4", features = ["serde"] }
+hex = "0.4"
+iced = { version = "0.13", default-features = false, features = ["wgpu", "tiny-skia", "tokio", "advanced", "image", "multi-window", "canvas"] }
+pulldown-cmark = { version = "0.12", default-features = false }
+reqwest = { version = "0.12", default-features = false, features = ["json", "http2", "rustls-tls-native-roots", "rustls-tls-webpki-roots"] }
+rocknroll-ai = { path = "../../CoreRust/crates/rocknroll-ai" }
+rocknroll-domain = { path = "../../CoreRust/crates/rocknroll-domain" }
+rocknroll-library = { path = "../../CoreRust/crates/rocknroll-library" }
+rocknroll-linux-platform = { path = "../../CoreRust/crates/rocknroll-linux-platform" }
+rocknroll-mcp = { path = "../../CoreRust/crates/rocknroll-mcp" }
+rocknroll-media = { path = "../../CoreRust/crates/rocknroll-media" }
+rocknroll-providers = { path = "../../CoreRust/crates/rocknroll-providers" }
+rocknroll-sync = { path = "../../CoreRust/crates/rocknroll-sync" }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.10"
+tokio = { version = "1.45", features = ["rt-multi-thread", "macros", "sync", "time", "io-util", "io-std", "process"] }
+url = { version = "2.5", features = ["serde"] }
+uuid = { version = "1.17", features = ["v4", "serde"] }
+velopack = "1.2.161"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
+
+[dev-dependencies]
+tempfile = "3.20"
+
+[patch.crates-io]
+webrtc-sys = { path = "../../CoreRust/vendor/webrtc-sys" }

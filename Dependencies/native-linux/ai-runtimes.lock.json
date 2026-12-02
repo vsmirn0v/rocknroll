@@ -1,0 +1,57 @@
+{
+  "schemaVersion": 1,
+  "platform": "linux",
+  "ed25519PublicKeyHex": "c07ed8ff68f71511047f91654c303246b7b19d0e1e01ed9976432a95173de19f",
+  "baseRuntimes": {
+    "onnxRuntime": {
+      "version": "1.20.1",
+      "executionProviders": ["WebGPU/Vulkan", "CPU"],
+      "linkage": "static"
+    },
+    "llamaCpp": {
+      "backend": "ggml-vulkan+cpu",
+      "linkage": "static"
+    }
+  },
+  "optionalDownloadablePacks": {
+    "ort-cuda12": {
+      "description": "Optional Ed25519-verified NVIDIA CUDA 12 EP pack stored under ~/.local/share/rocknroll/runtimes/ort-cuda12/",
+      "cudaRequirement": ">= 12.2",
+      "driverFallback": "WebGPU/Vulkan or CPU",
+      "targets": {
+        "linux-x64": {
+          "status": "catalog-ready",
+          "ed25519KeyHex": "c07ed8ff68f71511047f91654c303246b7b19d0e1e01ed9976432a95173de19f"
+        },
+        "linux-arm64": {
+          "status": "catalog-ready",
+          "ed25519KeyHex": "c07ed8ff68f71511047f91654c303246b7b19d0e1e01ed9976432a95173de19f"
+        }
+      }
+    },
+    "chromium-headless-shell": {
+      "description": "Optional Ed25519-verified CDP browser runtime used only if no Chromium/Chrome/Brave/Edge binary is detected for Assistant Board.",
+      "transport": "--remote-debugging-pipe",
+      "targets": {
+        "linux-x64": {
+          "status": "catalog-ready",
+          "ed25519KeyHex": "c07ed8ff68f71511047f91654c303246b7b19d0e1e01ed9976432a95173de19f"
+        },
+        "linux-arm64": {
+          "status": "catalog-ready",
+          "ed25519KeyHex": "c07ed8ff68f71511047f91654c303246b7b19d0e1e01ed9976432a95173de19f"
+        }
+      }
+    }
+  },
+  "listenModelsCatalog": {
+    "source": "NativeMacGuest/Transcription/ListenModels.json",
+    "models": [
+      "silero-vad",
+      "gigaam-v3-rnnt-punct",
+      "gigaam-v3-e2e-ctc",
+      "gigaam-v4-onnx-int8",
+      "whisper-large-v3-turbo"
+    ]
+  }
+}

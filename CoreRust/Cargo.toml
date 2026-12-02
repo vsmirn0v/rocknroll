@@ -8,6 +8,8 @@ members = [
     "crates/rocknroll-sync",
     "crates/rocknroll-mcp",
     "crates/rocknroll-ffi",
+    "crates/rocknroll-linux-platform",
+    "crates/rocknroll-ai",
     "bins/rocknroll-mcp",
     "bins/rock-voice-worker",
 ]
@@ -31,8 +33,8 @@ unicode-normalization = "0.1"
 rusqlite = { version = "0.32", features = ["bundled"] }
 ring = "0.17"
 tokio = { version = "1.45", features = ["rt-multi-thread", "macros", "sync", "time", "io-util", "io-std", "process"] }
-reqwest = { version = "0.12", default-features = false, features = ["json", "http2", "native-tls"] }
-livekit = { version = "0.12.1", default-features = false, features = ["native", "native-tls"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "http2"] }
+livekit = { version = "0.12.1", default-features = false, features = ["native"] }
 uniffi = "0.31"
 tempfile = "3.20"
 
@@ -42,6 +44,7 @@ rocknroll-media = { path = "crates/rocknroll-media" }
 rocknroll-providers = { path = "crates/rocknroll-providers" }
 rocknroll-sync = { path = "crates/rocknroll-sync" }
 rocknroll-mcp = { path = "crates/rocknroll-mcp" }
+rocknroll-linux-platform = { path = "crates/rocknroll-linux-platform" }
 
 [patch.crates-io]
 webrtc-sys = { path = "vendor/webrtc-sys" }

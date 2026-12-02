@@ -16,6 +16,23 @@
 
 #include "api/crypto/frame_crypto_transformer.h"
 
+#if defined(__linux__)
+// LiveKit's Linux libwebrtc.a archive prefixes BoringSSL exports via boringssl_prefix_symbols.txt.
+#define EVP_AEAD_CTX_cleanup LK_EVP_AEAD_CTX_cleanup
+#define EVP_AEAD_CTX_init LK_EVP_AEAD_CTX_init
+#define EVP_AEAD_CTX_open LK_EVP_AEAD_CTX_open
+#define EVP_AEAD_CTX_seal LK_EVP_AEAD_CTX_seal
+#define EVP_AEAD_CTX_zero LK_EVP_AEAD_CTX_zero
+#define EVP_AEAD_max_overhead LK_EVP_AEAD_max_overhead
+#define EVP_aead_aes_128_gcm LK_EVP_aead_aes_128_gcm
+#define EVP_aead_aes_256_gcm LK_EVP_aead_aes_256_gcm
+#define EVP_aes_128_cbc LK_EVP_aes_128_cbc
+#define EVP_aes_256_cbc LK_EVP_aes_256_cbc
+#define EVP_sha256 LK_EVP_sha256
+#define HKDF LK_HKDF
+#define PKCS5_PBKDF2_HMAC LK_PKCS5_PBKDF2_HMAC
+#endif
+
 #include <openssl/aes.h>
 #include <openssl/digest.h>
 #include <openssl/err.h>

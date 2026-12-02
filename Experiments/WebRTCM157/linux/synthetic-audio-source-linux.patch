@@ -1,0 +1,383 @@
+diff --git a/api/audio_options.cc b/api/audio_options.cc
+index faab98d..6b9658e 100644
+--- a/api/audio_options.cc
++++ b/api/audio_options.cc
+@@ -60,6 +60,7 @@ void AudioOptions::SetAll(const AudioOptions& change) {
+   SetFrom(&audio_network_adaptor, change.audio_network_adaptor);
+   SetFrom(&audio_network_adaptor_config, change.audio_network_adaptor_config);
+   SetFrom(&init_recording_on_send, change.init_recording_on_send);
++  SetFrom(&synthetic_external_source, change.synthetic_external_source);
+ }
+ 
+ bool AudioOptions::operator==(const AudioOptions& o) const {
+@@ -81,7 +82,8 @@ bool AudioOptions::operator==(const AudioOptions& o) const {
+              o.audio_jitter_buffer_min_delay_ms &&
+          audio_network_adaptor == o.audio_network_adaptor &&
+          audio_network_adaptor_config == o.audio_network_adaptor_config &&
+-         init_recording_on_send == o.init_recording_on_send;
++         init_recording_on_send == o.init_recording_on_send &&
++         synthetic_external_source == o.synthetic_external_source;
+ }
+ 
+ std::string AudioOptions::ToString() const {
+@@ -107,6 +109,7 @@ std::string AudioOptions::ToString() const {
+                 audio_jitter_buffer_min_delay_ms);
+   ToStringIfSet(&result, "audio_network_adaptor", audio_network_adaptor);
+   ToStringIfSet(&result, "init_recording_on_send", init_recording_on_send);
++  ToStringIfSet(&result, "synthetic_external_source", synthetic_external_source);
+   result << "}";
+   return result.Release();
+ }
+diff --git a/api/audio_options.h b/api/audio_options.h
+index 4a80a92..b8080a4 100644
+--- a/api/audio_options.h
++++ b/api/audio_options.h
+@@ -66,6 +66,9 @@ struct RTC_EXPORT AudioOptions {
+   // true.
+   // TODO(webrtc:13566): Remove this option. See issue for details.
+   std::optional<bool> init_recording_on_send;
++  // Drives this audio send stream exclusively from an application-supplied
++  // synthetic AudioSourceInterface::AddSink feeder instead of AudioState/ADM.
++  std::optional<bool> synthetic_external_source;
+ };
+ 
+ }  //  namespace webrtc
+diff --git a/audio/audio_send_stream.cc b/audio/audio_send_stream.cc
+index 7bf655c..f59b5b9 100644
+--- a/audio/audio_send_stream.cc
++++ b/audio/audio_send_stream.cc
+@@ -370,10 +370,15 @@ void AudioSendStream::Start() {
+   } else {
+     rtp_rtcp_module_->SetAsPartOfAllocation(false);
+   }
++  audio_capture_race_checker_.Reset();
++  channel_send_->ResetAudioThreadRaceChecker();
+   channel_send_->StartSend();
+   sending_ = true;
+-  audio_state()->AddSendingStream(this, encoder_sample_rate_hz_,
+-                                  encoder_num_channels_);
++  if (!uses_external_audio_source_) {
++    audio_state()->AddSendingStream(this, encoder_sample_rate_hz_,
++                                    encoder_num_channels_);
++    registered_in_audio_state_ = true;
++  }
+ }
+ 
+ void AudioSendStream::Stop() {
+@@ -385,7 +390,35 @@ void AudioSendStream::Stop() {
+   RemoveBitrateObserver();
+   channel_send_->StopSend();
+   sending_ = false;
+-  audio_state()->RemoveSendingStream(this);
++  if (registered_in_audio_state_) {
++    audio_state()->RemoveSendingStream(this);
++    registered_in_audio_state_ = false;
++  }
++  audio_capture_race_checker_.Reset();
++  channel_send_->ResetAudioThreadRaceChecker();
++}
++
++void AudioSendStream::SetUsesExternalAudioSource(bool external) {
++  RTC_DCHECK_RUN_ON(&worker_thread_checker_);
++  if (uses_external_audio_source_ == external) {
++    return;
++  }
++  uses_external_audio_source_ = external;
++  audio_capture_race_checker_.Reset();
++  channel_send_->ResetAudioThreadRaceChecker();
++  if (!sending_) {
++    return;
++  }
++  if (external) {
++    if (registered_in_audio_state_) {
++      audio_state()->RemoveSendingStream(this);
++      registered_in_audio_state_ = false;
++    }
++  } else if (!registered_in_audio_state_) {
++    audio_state()->AddSendingStream(this, encoder_sample_rate_hz_,
++                                    encoder_num_channels_);
++    registered_in_audio_state_ = true;
++  }
+ }
+ 
+ void AudioSendStream::SendAudioData(std::unique_ptr<AudioFrame> audio_frame) {
+diff --git a/audio/audio_send_stream.h b/audio/audio_send_stream.h
+index 635d0de..65d52a1 100644
+--- a/audio/audio_send_stream.h
++++ b/audio/audio_send_stream.h
+@@ -93,6 +93,7 @@ class AudioSendStream final : public webrtc::AudioSendStream,
+                    SetParametersCallback callback) override;
+   void Start() override;
+   void Stop() override;
++  void SetUsesExternalAudioSource(bool external) override;
+   void SendAudioData(std::unique_ptr<AudioFrame> audio_frame) override;
+   bool SendTelephoneEvent(int payload_type,
+                           int payload_frequency,
+@@ -179,6 +180,10 @@ class AudioSendStream final : public webrtc::AudioSendStream,
+   int encoder_sample_rate_hz_ RTC_GUARDED_BY(worker_thread_checker_) = 0;
+   size_t encoder_num_channels_ RTC_GUARDED_BY(worker_thread_checker_) = 0;
+   bool sending_ RTC_GUARDED_BY(worker_thread_checker_) = false;
++  bool uses_external_audio_source_ RTC_GUARDED_BY(worker_thread_checker_) =
++      false;
++  bool registered_in_audio_state_ RTC_GUARDED_BY(worker_thread_checker_) =
++      false;
+   mutable Mutex audio_level_lock_;
+   // Keeps track of audio level, total audio energy and total samples duration.
+   // https://w3c.github.io/webrtc-stats/#dom-rtcaudiohandlerstats-totalaudioenergy
+diff --git a/audio/channel_send.cc b/audio/channel_send.cc
+index aebef26..930ef3b 100644
+--- a/audio/channel_send.cc
++++ b/audio/channel_send.cc
+@@ -163,6 +163,7 @@ class ChannelSend : public ChannelSendInterface,
+ 
+   // Muting, Volume and Level.
+   void SetInputMute(bool enable) override;
++  void ResetAudioThreadRaceChecker() override;
+ 
+   // CSRCs.
+   void SetCsrcs(std::span<const uint32_t> csrcs) override;
+@@ -720,6 +721,11 @@ bool ChannelSend::InputMute() const {
+   return input_mute_;
+ }
+ 
++void ChannelSend::ResetAudioThreadRaceChecker() {
++  RTC_DCHECK_RUN_ON(worker_thread_);
++  audio_thread_race_checker_.Reset();
++}
++
+ void ChannelSend::SetCsrcs(std::span<const uint32_t> csrcs) {
+   RTC_DCHECK_RUN_ON(worker_thread_);
+   std::vector<uint32_t> csrcs_copy(
+diff --git a/audio/channel_send.h b/audio/channel_send.h
+index 360e1f7..b31857c 100644
+--- a/audio/channel_send.h
++++ b/audio/channel_send.h
+@@ -102,6 +102,7 @@ class ChannelSendInterface {
+ 
+   virtual void ProcessAndEncodeAudio(
+       std::unique_ptr<AudioFrame> audio_frame) = 0;
++  virtual void ResetAudioThreadRaceChecker() {}
+   virtual RtpRtcpInterface* GetRtpRtcp() const = 0;
+ 
+   virtual void StartSend() = 0;
+diff --git a/call/audio_send_stream.h b/call/audio_send_stream.h
+index 40bfd81..22c8b34 100644
+--- a/call/audio_send_stream.h
++++ b/call/audio_send_stream.h
+@@ -193,6 +193,10 @@ class AudioSendStream : public AudioSender {
+   // When a stream is stopped, it can't receive, process or deliver packets.
+   virtual void Stop() = 0;
+ 
++  // Marks whether audio frames arrive exclusively from an external source
++  // rather than AudioState/ADM hardware capture.
++  virtual void SetUsesExternalAudioSource(bool /*external*/) {}
++
+   // TODO(solenberg): Make payload_type a config property instead.
+   virtual bool SendTelephoneEvent(int payload_type,
+                                   int payload_frequency,
+diff --git a/media/engine/webrtc_voice_engine.cc b/media/engine/webrtc_voice_engine.cc
+index 52140c4..42f4a8d 100644
+--- a/media/engine/webrtc_voice_engine.cc
++++ b/media/engine/webrtc_voice_engine.cc
+@@ -1001,6 +1001,23 @@ class WebRtcVoiceSendChannel::WebRtcAudioSendStream : public AudioSource::Sink {
+     UpdateSendState();
+   }
+ 
++  bool uses_external_source() const {
++    RTC_DCHECK_RUN_ON(&worker_thread_checker_);
++    return uses_external_source_;
++  }
++
++  void SetUsesExternalAudioSource(bool external) {
++    RTC_DCHECK_RUN_ON(&worker_thread_checker_);
++    if (uses_external_source_ == external) {
++      return;
++    }
++    uses_external_source_ = external;
++    audio_capture_race_checker_.Reset();
++    if (stream_) {
++      stream_->SetUsesExternalAudioSource(external);
++    }
++  }
++
+   void SetMuted(bool muted) {
+     RTC_DCHECK_RUN_ON(&worker_thread_checker_);
+     RTC_DCHECK(stream_);
+@@ -1044,6 +1061,7 @@ class WebRtcVoiceSendChannel::WebRtcAudioSendStream : public AudioSource::Sink {
+       source_->SetSink(nullptr);
+       source_ = nullptr;
+     }
++    audio_capture_race_checker_.Reset();
+     UpdateSendState();
+   }
+ 
+@@ -1083,6 +1101,7 @@ class WebRtcVoiceSendChannel::WebRtcAudioSendStream : public AudioSource::Sink {
+     // Set `source_` to nullptr to make sure no more callback will get into
+     // the source.
+     source_ = nullptr;
++    audio_capture_race_checker_.Reset();
+     UpdateSendState();
+   }
+ 
+@@ -1283,6 +1302,7 @@ class WebRtcVoiceSendChannel::WebRtcAudioSendStream : public AudioSource::Sink {
+   AudioSource* source_ = nullptr;
+   bool send_ = false;
+   bool muted_ = false;
++  bool uses_external_source_ = false;
+   int max_send_bitrate_bps_;
+   RtpParameters rtp_parameters_;
+   std::optional<AudioCodecSpec> audio_codec_spec_;
+@@ -1606,9 +1626,13 @@ bool WebRtcVoiceSendChannel::SetSend(bool send) {
+ 
+   // Apply channel specific options.
+   if (send) {
++    const bool has_hardware_stream = std::any_of(
++        send_streams_.begin(), send_streams_.end(),
++        [](const auto& kv) { return !kv.second->uses_external_source(); });
+     // Initialize the ADM for recording (this may take time on some platforms,
+     // e.g. Android).
+-    if (options_.init_recording_on_send.value_or(true) &&
++    if ((send_streams_.empty() || has_hardware_stream) &&
++        options_.init_recording_on_send.value_or(true) &&
+         // InitRecording() may return an error if the ADM is already recording.
+         !engine()->adm()->RecordingIsInitialized() &&
+         !engine()->adm()->Recording()) {
+@@ -1632,6 +1656,14 @@ bool WebRtcVoiceSendChannel::SetAudioSend(uint32_t ssrc,
+                                           const AudioOptions* options,
+                                           AudioSource* source) {
+   RTC_DCHECK_RUN_ON(worker_thread_);
++  const bool external =
++      options && options->synthetic_external_source.value_or(false);
++  if (options) {
++    auto it = send_streams_.find(ssrc);
++    if (it != send_streams_.end()) {
++      it->second->SetUsesExternalAudioSource(external);
++    }
++  }
+   // TODO(solenberg): The state change should be fully rolled back if any one of
+   //                  these calls fail.
+   if (!SetLocalSource(ssrc, source)) {
+@@ -1640,7 +1672,7 @@ bool WebRtcVoiceSendChannel::SetAudioSend(uint32_t ssrc,
+   if (!MuteStream(ssrc, !enable)) {
+     return false;
+   }
+-  if (enable && options) {
++  if (enable && options && !external) {
+     return SetOptions(*options);
+   }
+   return true;
+@@ -1821,13 +1853,19 @@ bool WebRtcVoiceSendChannel::MuteStream(uint32_t ssrc, bool muted) {
+   // This implementation is not ideal, instead we should signal the AGC when
+   // the mic channel is muted/unmuted. We can't do it today because there
+   // is no good way to know which stream is mapping to the mic channel.
+-  bool all_muted = muted;
++  bool has_hardware_stream = false;
++  bool all_hardware_muted = true;
+   for (const auto& kv : send_streams_) {
+-    all_muted = all_muted && kv.second->muted();
++    if (!kv.second->uses_external_source()) {
++      has_hardware_stream = true;
++      all_hardware_muted = all_hardware_muted && kv.second->muted();
++    }
+   }
+-  AudioProcessing* ap = engine()->apm();
+-  if (ap) {
+-    ap->set_output_will_be_muted(all_muted);
++  if (has_hardware_stream) {
++    AudioProcessing* ap = engine()->apm();
++    if (ap) {
++      ap->set_output_will_be_muted(all_hardware_muted);
++    }
+   }
+ 
+   return true;
+diff --git a/pc/rtp_sender.cc b/pc/rtp_sender.cc
+index 093e2b2..edb5627 100644
+--- a/pc/rtp_sender.cc
++++ b/pc/rtp_sender.cc
+@@ -1430,22 +1430,36 @@ void AudioRtpSender::OnChanged() {
+   RTC_DCHECK_RUN_ON(signaling_thread_);
+   TRACE_EVENT0("webrtc", "AudioRtpSender::OnChanged");
+   RTC_DCHECK(!stopped_);
+-  if (cached_track_enabled_ != track_->enabled()) {
++  const AudioOptions source_options = SourceOptions();
++  if (cached_track_enabled_ != track_->enabled() ||
++      cached_source_options_ != source_options) {
+     cached_track_enabled_ = track_->enabled();
++    cached_source_options_ = source_options;
+     if (can_send_track()) {
+       SetSend();
+     }
+   }
+ }
+ 
++AudioOptions AudioRtpSender::SourceOptions() const {
++  RTC_DCHECK_RUN_ON(signaling_thread_);
++#if !defined(WEBRTC_CHROMIUM_BUILD) && !defined(WEBRTC_WEBKIT_BUILD)
++  AudioSourceInterface* source = audio_track()->GetSource();
++  if (source && !source->remote()) return source->options();
++#endif
++  return {};
++}
++
+ void AudioRtpSender::DetachTrack() {
+   RTC_DCHECK(track_);
+   audio_track()->RemoveSink(sink_adapter_.get());
++  cached_source_options_ = {};
+ }
+ 
+ void AudioRtpSender::AttachTrack() {
+   RTC_DCHECK(track_);
+   cached_track_enabled_ = track_->enabled();
++  cached_source_options_ = SourceOptions();
+   audio_track()->AddSink(sink_adapter_.get());
+ }
+ 
+@@ -1493,10 +1507,11 @@ void AudioRtpSender::SetSend() {
+   // (e.g., audio_network_adaptor, init_recording_on_send) are ignored by global
+   // engine initialization and must be explicitly applied to the channel here.
+   AudioOptions options;
+-  if (track_enabled && audio_track()->GetSource() &&
+-      !audio_track()->GetSource()->remote()) {
++  if (audio_track()->GetSource() && !audio_track()->GetSource()->remote()) {
+     options = audio_track()->GetSource()->options();
+-    options_ptr = &options;
++    if (track_enabled || options.synthetic_external_source.value_or(false)) {
++      options_ptr = &options;
++    }
+   }
+ #endif
+   InvalidateCache();
+diff --git a/pc/rtp_sender.h b/pc/rtp_sender.h
+index 423b22d..850f329 100644
+--- a/pc/rtp_sender.h
++++ b/pc/rtp_sender.h
+@@ -524,10 +524,13 @@ class AudioRtpSender : public DtmfProviderInterface, public RtpSenderBase {
+         static_cast<AudioTrackInterface*>(track_.get()));
+   }
+ 
++  AudioOptions SourceOptions() const RTC_RUN_ON(signaling_thread_);
++
+   LegacyStatsCollectorInterface* const legacy_stats_ = nullptr;
+   const scoped_refptr<DtmfSender> dtmf_sender_;
+   const scoped_refptr<DtmfSenderInterface> dtmf_sender_proxy_;
+   bool cached_track_enabled_ = false;
++  AudioOptions cached_source_options_;
+ 
+   // Used to pass the data callback from the `track_` to the other end of
+   // webrtc::AudioSource.
+diff --git a/rtc_base/race_checker.h b/rtc_base/race_checker.h
+index 92c8b72..5a1c75e 100644
+--- a/rtc_base/race_checker.h
++++ b/rtc_base/race_checker.h
+@@ -27,6 +27,10 @@ class RTC_LOCKABLE RaceChecker {
+  public:
+   friend class internal::RaceCheckerScope;
+   RaceChecker();
++  void Reset() {
++    access_count_ = 0;
++    accessing_thread_ = PlatformThreadRef();
++  }
+ 
+  private:
+   bool Acquire() const RTC_EXCLUSIVE_LOCK_FUNCTION();

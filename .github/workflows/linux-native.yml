@@ -1,0 +1,156 @@
+name: Linux Native Build and Tests
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - 'CoreRust/**'
+      - 'NativeLinuxGuest/**'
+      - 'Experiments/WebRTCM157/linux/**'
+      - 'Dependencies/native-linux/**'
+      - '.github/workflows/linux-native.yml'
+  pull_request:
+    paths:
+      - 'CoreRust/**'
+      - 'NativeLinuxGuest/**'
+      - 'Experiments/WebRTCM157/linux/**'
+      - 'Dependencies/native-linux/**'
+      - '.github/workflows/linux-native.yml'
+
+jobs:
+  build-and-package:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - rid: linux-x64
+            runs_on: ubuntu-latest
+            rust_target: x86_64-unknown-linux-gnu
+            deb_arch: amd64
+            rpm_arch: x86_64
+          - rid: linux-arm64
+            runs_on: ubuntu-24.04-arm
+            rust_target: aarch64-unknown-linux-gnu
+            deb_arch: arm64
+            rpm_arch: aarch64
+
+    runs-on: ${{ matrix.runs_on }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up .NET 8 and Velopack CLI
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '8.0.x'
+
+      - name: Install host packaging tools (vpk & nfpm)
+        run: |
+          dotnet tool install -g vpk
+          NFPM_VER="2.41.1"
+          NFPM_ARCH="${{ matrix.deb_arch }}"
+          curl -fsSL "https://github.com/goreleaser/nfpm/releases/download/v${NFPM_VER}/nfpm_${NFPM_VER}_Linux_${NFPM_ARCH}.tar.gz" \
+            | sudo tar -xz -C /usr/local/bin nfpm
+
+      - name: Run Python contract & ELF audit unit tests
+        run: |
+          python3 -m unittest NativeLinuxGuest/scripts/test_elf_static_audit.py
+          python3 -m unittest Experiments/WebRTCM157/linux/test_linux_sdk_contract.py
+          python3 -m unittest NativeLinuxGuest/distribution/test_release.py
+          python3 -m unittest discover -s mcp/tests
+
+      - name: Build hermetic Debian Bullseye builder image
+        run: |
+          docker build -f NativeLinuxGuest/docker/Dockerfile.bullseye -t rocknroll-bullseye:${{ matrix.deb_arch }} NativeLinuxGuest/docker
+
+      - name: Prepare locked WebRTC M157 SDK (if mirror configured)
+        id: webrtc_sdk
+        env:
+          SDK_BASE_URL: ${{ vars.WEBRTC_M157_SDK_BASE_URL }}
+          RID: ${{ matrix.rid }}
+        run: |
+          if [ -z "$SDK_BASE_URL" ]; then
+            echo "webrtc_enabled=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          mkdir -p "${{ runner.temp }}/webrtc-${RID}"
+          ARCHIVE=$(python3 -c 'import json,os; print(json.load(open("Dependencies/native-linux/sdk.lock.json"))["targets"][os.environ["RID"]]["archive"])')
+          EXPECTED=$(python3 -c 'import json,os; print(json.load(open("Dependencies/native-linux/sdk.lock.json"))["targets"][os.environ["RID"]]["sha256"])')
+          curl -fsSL "${SDK_BASE_URL%/}/${ARCHIVE}" -o "${{ runner.temp }}/${ARCHIVE}"
+          ACTUAL=$(sha256sum "${{ runner.temp }}/${ARCHIVE}" | awk '{print $1}')
+          if [ "$ACTUAL" != "$EXPECTED" ]; then
+            echo "WebRTC SDK SHA-256 mismatch: expected $EXPECTED got $ACTUAL"
+            exit 1
+          fi
+          tar -xzf "${{ runner.temp }}/${ARCHIVE}" -C "${{ runner.temp }}/webrtc-${RID}"
+          echo "webrtc_enabled=true" >> "$GITHUB_OUTPUT"
+
+      - name: Build, test, and ELF-audit inside Bullseye container
+        env:
+          WEBRTC_ENABLED: ${{ steps.webrtc_sdk.outputs.webrtc_enabled }}
+          RID: ${{ matrix.rid }}
+          RUST_TARGET: ${{ matrix.rust_target }}
+          DEB_ARCH: ${{ matrix.deb_arch }}
+        run: |
+          SDK_MOUNT=""
+          APP_FEATURES=""
+          EXTRA_ENV=""
+          if [ "$WEBRTC_ENABLED" = "true" ]; then
+            SDK_MOUNT="-v ${{ runner.temp }}/webrtc-${RID}:/webrtc-sdk:ro"
+            APP_FEATURES="--features livekit-webrtc"
+            EXTRA_ENV="-e LK_CUSTOM_WEBRTC=/webrtc-sdk"
+          fi
+          LINKER_WRAPPER="/workspace/NativeLinuxGuest/scripts/rust-lld-${RID#linux-}.sh"
+          ENV_TARGET="${RUST_TARGET//-/_}"
+          docker run --rm \
+            -v "${GITHUB_WORKSPACE}:/workspace" \
+            $SDK_MOUNT \
+            -e CC=clang -e CXX=clang++ \
+            -e "CARGO_TARGET_${ENV_TARGET^^}_LINKER=${LINKER_WRAPPER}" \
+            $EXTRA_ENV \
+            rocknroll-bullseye:${DEB_ARCH} bash -lc "
+              set -euo pipefail
+              cd /workspace/CoreRust
+              cargo test --workspace --target ${RUST_TARGET}
+              cargo build --release -p rocknroll-mcp-bin --target ${RUST_TARGET}
+              cd /workspace/NativeLinuxGuest/rocknroll-linux-app
+              cargo test ${APP_FEATURES} --target ${RUST_TARGET}
+              cargo build --release ${APP_FEATURES} --target ${RUST_TARGET}
+              python3 /workspace/NativeLinuxGuest/scripts/elf_static_audit.py \
+                /workspace/CoreRust/target/${RUST_TARGET}/release/rocknroll-mcp \
+                /workspace/NativeLinuxGuest/rocknroll-linux-app/target/${RUST_TARGET}/release/rocknroll
+            "
+
+      - name: Package release and run no-libfuse2 container smoke check
+        env:
+          RID: ${{ matrix.rid }}
+          RUST_TARGET: ${{ matrix.rust_target }}
+        run: |
+          export PATH="$HOME/.dotnet/tools:$PATH"
+          if [ "$RID" = "linux-x64" ]; then
+            BIN_FLAGS="--x64-bin NativeLinuxGuest/rocknroll-linux-app/target/${RUST_TARGET}/release/rocknroll --x64-mcp CoreRust/target/${RUST_TARGET}/release/rocknroll-mcp"
+            PKG_VER_DEB="rocknroll_0.3.0_amd64.deb"
+            AI_NAME="RockNRoll-0.3.0-linux-x64.AppImage"
+          else
+            BIN_FLAGS="--arm64-bin NativeLinuxGuest/rocknroll-linux-app/target/${RUST_TARGET}/release/rocknroll --arm64-mcp CoreRust/target/${RUST_TARGET}/release/rocknroll-mcp"
+            PKG_VER_DEB="rocknroll_0.3.0_arm64.deb"
+            AI_NAME="RockNRoll-0.3.0-linux-arm64.AppImage"
+          fi
+          python3 NativeLinuxGuest/distribution/release.py \
+            --version 0.3.0 \
+            --channel stable \
+            $BIN_FLAGS \
+            --out "dist-${RID}"
+          docker run --rm -v "${GITHUB_WORKSPACE}/dist-${RID}/releases:/rel:ro" ubuntu:24.04 bash -lc "
+            set -euo pipefail
+            dpkg -l libfuse2* 2>/dev/null | grep -q '^ii' && exit 1 || true
+            /rel/${AI_NAME} --appimage-extract-and-run --version
+            ROCKNROLL_FORCE_SOFTWARE_RENDER=1 /rel/${AI_NAME} --appimage-extract-and-run --self-check --data-dir /tmp/sc
+            dpkg -i /rel/${PKG_VER_DEB}
+            ROCKNROLL_FORCE_SOFTWARE_RENDER=1 rocknroll --self-check --data-dir /tmp/sc-deb
+          "
+
+      - name: Upload Linux release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: rocknroll-${{ matrix.rid }}
+          path: dist-${{ matrix.rid }}

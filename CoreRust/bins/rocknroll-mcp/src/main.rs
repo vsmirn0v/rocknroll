@@ -1,33 +1,26 @@
-use rocknroll_library::MeetingLibraryStore;
+use rocknroll_library::{
+    has_explicit_data_dir_override, resolve_data_dir_from_env, MeetingLibraryStore,
+};
 use rocknroll_mcp::{McpProfile, McpServer};
 use std::io::{self, BufRead, Write};
-use std::path::PathBuf;
 
-fn resolve_data_dir() -> PathBuf {
-    let mut args = std::env::args().skip(1);
-    while let Some(arg) = args.next() {
-        if arg == "--data-dir" {
-            if let Some(dir) = args.next() {
-                return PathBuf::from(dir);
-            }
-        }
-    }
-    if let Ok(env_dir) = std::env::var("ROCKNROLL_DATA_DIR") {
-        if !env_dir.trim().is_empty() {
-            return PathBuf::from(env_dir);
-        }
-    }
-    if let Ok(local_app_data) = std::env::var("LOCALAPPDATA") {
-        return PathBuf::from(local_app_data).join("RockNRoll");
-    }
-    if let Ok(home) = std::env::var("HOME") {
-        return PathBuf::from(home).join(".rocknroll");
-    }
-    std::env::temp_dir().join("rocknroll")
+fn is_offline_forced() -> bool {
+    std::env::args().skip(1).any(|a| a == "--offline")
 }
 
 fn main() {
-    let data_dir = resolve_data_dir();
+    #[cfg(target_os = "linux")]
+    if !is_offline_forced() && !has_explicit_data_dir_override() {
+        if let Ok(sock_path) = rocknroll_mcp::default_mcp_socket_path() {
+            if let Ok(true) = rocknroll_mcp::try_proxy_stdio_to_socket(&sock_path) {
+                return;
+            }
+        }
+    }
+    let _ = is_offline_forced();
+    let _ = has_explicit_data_dir_override();
+
+    let data_dir = resolve_data_dir_from_env();
     let db_path = data_dir.join("MeetingLibrary").join("library.sqlite3");
     let store = MeetingLibraryStore::open(&db_path).expect("failed to open MeetingLibrary store");
     let mut server = McpServer::new(McpProfile::Offline, store);

@@ -232,6 +232,10 @@ pub fn atomic_write(path: &Path, data: &[u8]) -> Result<(), LibraryError> {
         f.sync_all()?;
     }
     fs::rename(&tmp, path)?;
+    #[cfg(unix)]
+    if let Ok(dir) = fs::File::open(parent) {
+        let _ = dir.sync_all();
+    }
     Ok(())
 }
 

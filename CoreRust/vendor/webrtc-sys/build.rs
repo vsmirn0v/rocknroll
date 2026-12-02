@@ -406,6 +406,7 @@ fn main() {
     for entry in glob::glob("./src/**/*.cpp").unwrap() {
         println!("cargo:rerun-if-changed={}", entry.unwrap().display());
     }
+    println!("cargo:rerun-if-changed=./m157_compat/api/crypto/frame_crypto_transformer.cc");
 
     for entry in glob::glob("./src/**/*.mm").unwrap() {
         println!("cargo:rerun-if-changed={}", entry.unwrap().display());

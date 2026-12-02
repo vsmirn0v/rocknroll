@@ -6,11 +6,12 @@ license.workspace = true
 
 [features]
 livekit-webrtc = ["rocknroll-media/livekit-webrtc", "dep:livekit", "dep:futures-util"]
+livekit-native-tls = ["livekit?/native-tls"]
+livekit-rustls = ["livekit?/rustls-tls-native-roots", "livekit?/rustls-tls-webpki-roots"]
 
 [dependencies]
 futures-util = { version = "0.3", optional = true }
 livekit = { workspace = true, optional = true }
-reqwest.workspace = true
 rocknroll-domain.workspace = true
 rocknroll-media.workspace = true
 serde.workspace = true
@@ -19,3 +20,15 @@ thiserror.workspace = true
 tokio.workspace = true
 url.workspace = true
 uuid.workspace = true
+
+[target.'cfg(target_os = "windows")'.dependencies]
+reqwest = { workspace = true, features = ["native-tls"] }
+tokio-tungstenite = { version = "0.29", default-features = false, features = ["connect", "handshake", "native-tls"] }
+
+[target.'cfg(not(target_os = "windows"))'.dependencies]
+reqwest = { workspace = true, features = ["rustls-tls-native-roots", "rustls-tls-webpki-roots"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+rustls-native-certs = "0.8"
+rustls-pki-types = "1.16"
+tokio-tungstenite = { version = "0.29", default-features = false, features = ["connect", "handshake", "rustls-tls-webpki-roots"] }
+webpki-roots = "0.26"

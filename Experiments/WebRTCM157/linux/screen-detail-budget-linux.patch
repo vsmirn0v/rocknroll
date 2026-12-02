@@ -1,0 +1,71 @@
+diff --git a/modules/video_coding/codecs/h264/h264_encoder_impl.cc b/modules/video_coding/codecs/h264/h264_encoder_impl.cc
+index 979c33f..7bf3bc8 100644
+--- a/modules/video_coding/codecs/h264/h264_encoder_impl.cc
++++ b/modules/video_coding/codecs/h264/h264_encoder_impl.cc
+@@ -70,6 +70,21 @@ const bool kOpenH264EncoderDetailedLogging = false;
+ // QP scaling thresholds.
+ const int kLowH264QpThreshold = 24;
+ const int kHighH264QpThreshold = 37;
++const int kHighH264ScreenQpThreshold = 39;
++
++int ConferenceScreenQPForBitrate(int width,
++                                 int height,
++                                 uint32_t bitrate_bps,
++                                 std::optional<int> requested_max_qp,
++                                 int applied_screen_qp) {
++  if (!requested_max_qp.has_value()) return kHighH264ScreenQpThreshold;
++  const int requested = *requested_max_qp;
++  uint64_t threshold = static_cast<uint64_t>(width) * height / 2;
++  if (applied_screen_qp > requested) threshold += threshold / 4;
++  return bitrate_bps < threshold
++             ? std::max(requested, kHighH264ScreenQpThreshold)
++             : requested;
++}
+ 
+ // Used by histograms. Values of entries should not be changed.
+ enum H264EncoderImplEvent {
+@@ -429,6 +444,22 @@ void H264EncoderImpl::SetRates(const RateControlParameters& parameters) {
+       encoders_[i]->SetOption(ENCODER_OPTION_BITRATE, &target_bitrate);
+       encoders_[i]->SetOption(ENCODER_OPTION_FRAME_RATE,
+                               &configurations_[i].max_frame_rate);
++      if (codec_.mode == VideoCodecMode::kScreensharing &&
++          configurations_[i].width > 0 && configurations_[i].height > 0) {
++        const std::optional<int> requested_max_qp =
++            codec_.qpMax > 0 ? std::optional<int>(codec_.qpMax) : std::nullopt;
++        const int target_screen_qp = ConferenceScreenQPForBitrate(
++            configurations_[i].width, configurations_[i].height,
++            configurations_[i].target_bps, requested_max_qp,
++            configurations_[i].applied_screen_qp);
++        if (target_screen_qp != configurations_[i].applied_screen_qp) {
++          configurations_[i].applied_screen_qp = target_screen_qp;
++          SEncParamExt encoder_params = CreateEncoderParams(i);
++          encoder_params.iMaxQp = target_screen_qp;
++          encoders_[i]->SetOption(ENCODER_OPTION_SVC_ENCODE_PARAM_EXT,
++                                  &encoder_params);
++        }
++      }
+     } else {
+       configurations_[i].SetStreamState(false);
+     }
+@@ -689,6 +720,9 @@ SEncParamExt H264EncoderImpl::CreateEncoderParams(size_t i) const {
+     encoder_params.iUsageType = CAMERA_VIDEO_REAL_TIME;
+   } else if (codec_.mode == VideoCodecMode::kScreensharing) {
+     encoder_params.iUsageType = SCREEN_CONTENT_REAL_TIME;
++    if (configurations_[i].applied_screen_qp > 0) {
++      encoder_params.iMaxQp = configurations_[i].applied_screen_qp;
++    }
+   } else {
+     RTC_DCHECK_NOTREACHED();
+   }
+diff --git a/modules/video_coding/codecs/h264/h264_encoder_impl.h b/modules/video_coding/codecs/h264/h264_encoder_impl.h
+index b5f3c0c..65d52a1 100644
+--- a/modules/video_coding/codecs/h264/h264_encoder_impl.h
++++ b/modules/video_coding/codecs/h264/h264_encoder_impl.h
+@@ -63,6 +63,7 @@ class H264EncoderImpl : public VideoEncoder {
+     bool frame_dropping_on = false;
+     int key_frame_interval = 0;
+     int num_temporal_layers = 1;
++    int applied_screen_qp = -1;
+ 
+     void SetStreamState(bool send_stream);
+   };
