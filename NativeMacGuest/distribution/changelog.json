@@ -2,6 +2,16 @@
   "schemaVersion": 1,
   "mac": [
     {
+      "build": 186,
+      "version": "0.3.0",
+      "channel": "beta",
+      "date": "2026-12-03",
+      "commit": "9223158e",
+      "items": [
+        "Keep active Guest audio and video running across transient signaling WebSocket drops with in-engine soft recovery."
+      ]
+    },
+    {
       "build": 185,
       "version": "0.3.0",
       "channel": "beta",
