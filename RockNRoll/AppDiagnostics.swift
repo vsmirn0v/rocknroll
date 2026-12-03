@@ -48,7 +48,7 @@ enum AppDiagnostics {
             "ice-state", "peer-transport-state", "ice-selected-route", "ice-incoming-demand",
             "ice-timeout", "ice-failed-checklist", "ice-tcp-relay-fallback", "ice-relay-media-verified", "guest-video-stall-recovery",
             "screen-codec-registration", "screen-share-start", "screen-share-stage", "screen-share-failed",
-            "session-control-failure", "session-recovery", "guest-transport-failure", "site-auth-web", "room-create",
+            "session-control-failure", "session-recovery", "session-recovery-nudge", "guest-transport-failure", "site-auth-web", "room-create",
             "transport-open", "guest-connected", "engine-failure", "engine-stopped", "leave-ack", "leave-unacknowledged"
         ]) { NativeDiagnosticsLog.shared.append($0) }
         NativeDiagnosticReports.shared.onSaved = { log("diagnostic-reports-saved", ["count": $0]) }

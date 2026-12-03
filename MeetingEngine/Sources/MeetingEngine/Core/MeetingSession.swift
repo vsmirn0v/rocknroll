@@ -137,6 +137,11 @@ import LiveKitWebRTC
         try await adapter.reconnect()
     }
 
+    public func nudgeRecovery() {
+        guard !leaving else { return }
+        adapter.nudgeRecovery()
+    }
+
     public func setMicrophone(_ enabled: Bool) async throws {
         if enabled { guard !leaving else { throw CancellationError() } }
         _ = commandRevision.advance()

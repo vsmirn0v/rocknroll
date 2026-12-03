@@ -755,7 +755,7 @@ public final class GuestPeer: NSObject, LKRTCPeerConnectionDelegate {
         let rows = report.statistics.values.compactMap { stat -> [String: Any]? in
             guard stat.type == "candidate-pair" || stat.type == "local-candidate" else { return nil }
             var row: [String: Any] = ["type": stat.type, "id": stat.id]
-            for key in ["state", "writable", "responsesReceived", "protocol", "relayProtocol", "localCandidateId"] {
+            for key in ["state", "nominated", "writable", "responsesReceived", "protocol", "relayProtocol", "localCandidateId"] {
                 if let value = stat.values[key] { row[key] = value }
             }
             return row
@@ -770,9 +770,10 @@ public final class GuestPeer: NSObject, LKRTCPeerConnectionDelegate {
         }
         for pair in stats where pair["type"] as? String == "candidate-pair" {
             let state = (pair["state"] as? String)?.lowercased() ?? ""
+            let nominated = (pair["nominated"] as? Bool) ?? ((pair["nominated"] as? NSNumber)?.boolValue ?? false)
             let writable = (pair["writable"] as? Bool) ?? ((pair["writable"] as? NSNumber)?.boolValue ?? false)
             let responses = (pair["responsesReceived"] as? NSNumber)?.intValue ?? (pair["responsesReceived"] as? Int) ?? 0
-            guard state == "succeeded" || writable || responses > 0 else { continue }
+            guard nominated, state == "succeeded" || writable || responses > 0 else { continue }
             guard let localID = pair["localCandidateId"] as? String, let local = localByID[localID] else { continue }
             let proto = (local["protocol"] as? String)?.lowercased() ?? ""
             let relayProto = (local["relayProtocol"] as? String)?.lowercased() ?? ""

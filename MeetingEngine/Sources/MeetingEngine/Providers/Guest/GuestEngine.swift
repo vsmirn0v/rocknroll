@@ -287,7 +287,7 @@ public final class NativeGuestEngine {
         }
 #endif
         LKRTCInitializeSSL()
-        let connectBudget: TimeInterval = isRecovery ? 12 : 15
+        let connectBudget: TimeInterval = isRecovery ? 7 : 15
         let joinBudget: TimeInterval = 10
         let tlsDelegate = SiteTLSDelegate(preferredOrigin: invitation.origin, lookup: SiteClientIdentityRegistry.shared)
         let httpSession = SiteTLSDelegate.makeEphemeralSession(

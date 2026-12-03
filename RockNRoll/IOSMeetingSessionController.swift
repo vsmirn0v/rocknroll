@@ -1131,6 +1131,7 @@ final class IOSMeetingSessionController: ObservableObject, CallEngine, Identifia
                         self.beginBackgroundTransitionLease()
                     } else {
                         self.endBackgroundTransitionLease()
+                        self.session.nudgeRecovery()
                     }
                     self.updateBackgroundRecoveryTask()
                     self.updateVideoDemand()

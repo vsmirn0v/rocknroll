@@ -1308,6 +1308,11 @@ import UniformTypeIdentifiers
                 }
             }
         }.store(in: &subscriptions)
+        NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didWakeNotification).sink { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.engine.nudgeRecovery()
+            }
+        }.store(in: &subscriptions)
         chat.reactionHistory.beginMeeting(id: sessionID)
         catchUp.enter(roomKey: invitation.absoluteString)
         catchUp.objectWillChange.sink { [weak self] in self?.objectWillChange.send() }.store(in: &subscriptions)

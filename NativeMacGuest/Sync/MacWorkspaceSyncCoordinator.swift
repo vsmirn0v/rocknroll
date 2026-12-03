@@ -393,8 +393,11 @@ final class MacWorkspaceSyncCoordinator: ObservableObject {
                 let online = (path.status == .satisfied)
                 let becameOnline = !self.reachabilityOnline && online
                 self.reachabilityOnline = online
-                if becameOnline && self.syncPreferences.enabled {
-                    self.scheduleSync(delayMilliseconds: 250)
+                if becameOnline {
+                    UniversalMeetingEngine.shared.nudgeActiveRecoveries()
+                    if self.syncPreferences.enabled {
+                        self.scheduleSync(delayMilliseconds: 250)
+                    }
                 }
             }
         }

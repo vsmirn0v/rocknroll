@@ -292,6 +292,10 @@ extension TelemostTransport: TelemostSignalingTransport {}
         try await connect(invitation: invitation, name: name, quiet: quiet, sessionID: id)
     }
 
+    func nudgeRecovery() {
+        supervisor.nudgeRecovery()
+    }
+
     func setMicrophone(_ enabled: Bool) async throws {
         guard [.connecting, .connected, .reconnecting].contains(snapshot.phase) else { throw NativeDesktopRTCError.closed }
         microphoneRevision &+= 1

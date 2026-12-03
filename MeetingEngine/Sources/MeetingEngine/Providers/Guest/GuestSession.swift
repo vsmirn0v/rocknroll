@@ -208,6 +208,10 @@ public final class GuestSession {
     }
     private enum ControlDomain: Hashable { case audio, video, microphoneActivation, playout }
     private var control: Task<Void, Never>?
+    private var inRecoveryBackoffSleep = false
+    private var recoveryJoinStartedAt: TimeInterval?
+    private var recoveryNudged = false
+    private var joinNudgedForCurrentAttempt = false
     private var controlWaiters: [UUID: (domain: ControlDomain, continuation: CheckedContinuation<Void, Error>)] = [:]
     private var shutdown: Task<Bool, Never>?
     private var pendingFailure: Error?
@@ -217,6 +221,7 @@ public final class GuestSession {
     private let makeAttempt: @MainActor () async throws -> any GuestSessionEngine
     private let sleep: @MainActor (UInt64) async throws -> Void
     private let now: @MainActor () -> TimeInterval
+    private let joinNudgeMinAge: TimeInterval
     private let hasPendingRelayTrial: @MainActor () -> Bool
     private let restoreUnstartedRelayTrial: @MainActor () -> Void
 
@@ -242,9 +247,11 @@ public final class GuestSession {
     init(makeAttempt: @escaping @MainActor () async throws -> any GuestSessionEngine,
          sleep: @escaping @MainActor (UInt64) async throws -> Void = { try await Task.sleep(nanoseconds: $0) },
          now: @escaping @MainActor () -> TimeInterval = { ProcessInfo.processInfo.systemUptime },
+         joinNudgeMinAge: TimeInterval = 1.5,
          hasPendingRelayTrial: @escaping @MainActor () -> Bool = { false },
          restoreUnstartedRelayTrial: @escaping @MainActor () -> Void = {}) {
         self.makeAttempt = makeAttempt; self.sleep = sleep; self.now = now
+        self.joinNudgeMinAge = joinNudgeMinAge
         self.hasPendingRelayTrial = hasPendingRelayTrial
         self.restoreUnstartedRelayTrial = restoreUnstartedRelayTrial
     }
@@ -263,6 +270,8 @@ public final class GuestSession {
         guard drained else { state = .failed; failure = GuestSessionError.cleanupFailed; throw GuestSessionError.cleanupFailed }
         shutdown = nil; failure = nil; pendingFailure = nil; domainFailures.removeAll(); sessionID = nil; discoveredServerURL = nil
         cleanupSucceeded = true; policy = GuestRecoveryPolicy(); recoveryAttempts = 0
+        inRecoveryBackoffSleep = false
+        recoveryJoinStartedAt = nil; recoveryNudged = false; joinNudgedForCurrentAttempt = false
         microphoneActivationRequested = false; microphonePreparationRequested = initialMicrophonePreparation
         attemptMicrophonePreparation = false; appliedMicrophoneActivation = false
         desiredPlayoutEnabled = nil; appliedPlayoutEnabled = nil
@@ -448,6 +457,28 @@ public final class GuestSession {
         })
     }
 
+    /// Wakes an in-flight recovery backoff sleep or cancels a stalled recovery
+    /// join attempt so foreground/network transitions recover immediately.
+    public func nudgeRecovery() {
+        guard state == .recovering, !recoveryNudged, let previous = control,
+              invitation != nil, desiredIntent != nil else { return }
+        let phase: String
+        if inRecoveryBackoffSleep {
+            phase = "backoff"
+        } else if let startedAt = recoveryJoinStartedAt, !joinNudgedForCurrentAttempt,
+                  now() - startedAt >= joinNudgeMinAge {
+            joinNudgedForCurrentAttempt = true
+            phase = "join"
+        } else {
+            return
+        }
+        recoveryNudged = true
+        probeLog("session-recovery-nudge", ["attempt": recoveryAttempts, "phase": phase])
+        let expected = generation
+        previous.cancel()
+        control = Task { @MainActor [weak self] in await self?.run(expected, after: previous) }
+    }
+
     @discardableResult
     public func leave() async -> Bool {
         if state == .left, let shutdown { return await shutdown.value }
@@ -460,6 +491,8 @@ public final class GuestSession {
         invitation = nil; desiredIntent = nil; pendingFailure = nil; discoveredServerURL = nil
         lobbyTitle = nil; lobbyModeratorPresent = nil
         current?.onFailure = nil; current?.onForcedMute = nil; current?.onPermissionsChange = nil; current?.onLobbyChange = nil
+        inRecoveryBackoffSleep = false
+        recoveryJoinStartedAt = nil; recoveryNudged = false; joinNudgedForCurrentAttempt = false
         let job = control, previous = shutdown
         control = nil
         job?.cancel()
@@ -491,7 +524,19 @@ public final class GuestSession {
             (desiredPlayoutEnabled != nil && desiredPlayoutEnabled != appliedPlayoutEnabled)
     }
 
-    private func run(_ expected: UInt64) async {
+    private func run(_ expected: UInt64, after previous: Task<Void, Never>? = nil) async {
+        if let previous {
+            await previous.value
+            guard generation == expected, !Task.isCancelled else {
+                resolveControlWaiters()
+                return
+            }
+            guard cleanupSucceeded else {
+                finish(GuestSessionError.cleanupFailed)
+                return
+            }
+            recoveryNudged = false
+        }
         while generation == expected, !Task.isCancelled {
             var relayTrialAwaitingJoin = false
             var activeCommandDomain: ControlDomain?
@@ -523,8 +568,16 @@ public final class GuestSession {
                     next.onLobbyChange = { [weak self] lobby in
                         self?.lobbyChanged(lobby, generation: expected, attempt: attempt)
                     }
-                    try await next.join(invitation, sessionID: sessionID, isRecovery: recoveryAttempts > 0,
-                                        cachedServerURL: recoveryAttempts > 0 ? discoveredServerURL : nil)
+                    if recoveryAttempts > 0 {
+                        joinNudgedForCurrentAttempt = false
+                        recoveryJoinStartedAt = now()
+                    }
+                    do {
+                        defer { recoveryJoinStartedAt = nil }
+                        try await next.join(invitation, sessionID: sessionID, isRecovery: recoveryAttempts > 0,
+                                            cachedServerURL: recoveryAttempts > 0 ? discoveredServerURL : nil)
+                    }
+                    recoveryNudged = false
                     relayTrialAwaitingJoin = false
                     try check(expected, attempt: attempt)
                     sessionID = next.sessionID ?? sessionID
@@ -597,12 +650,19 @@ public final class GuestSession {
                 resolveControlWaiters()
                 return
             } catch {
+                if generation == expected, Task.isCancelled, recoveryNudged {
+                    if relayTrialAwaitingJoin { restoreUnstartedRelayTrial() }
+                    _ = await retireCurrent(sendLeave: false)
+                    discoveredServerURL = nil
+                    return
+                }
                 guard generation == expected, !Task.isCancelled else {
                     resolveControlWaiters()
                     _ = await retireCurrent(sendLeave: true)
                     return
                 }
                 let rawFailure = pendingFailure
+                recoveryNudged = false
                 let cause = rawFailure ?? error
                 pendingFailure = nil
                 if let current, let attempt = attemptID, connectedAttemptID == attempt,
@@ -638,7 +698,7 @@ public final class GuestSession {
                     recoveryAttempts = policy.retries; state = .recovering
                 }
                 let stopped = await retireCurrent(sendLeave: delay == nil)
-                if cause is GuestBootstrapError || policy.retries > 1 {
+                if cause is GuestBootstrapError || (cause as? URLError)?.code == .timedOut || policy.retries > 1 {
                     discoveredServerURL = nil
                 }
                 guard generation == expected, !Task.isCancelled else { resolveControlWaiters(); return }
@@ -650,11 +710,18 @@ public final class GuestSession {
                 let remainingDelay = elapsed >= delaySeconds ? 0 : delay - UInt64(elapsed * 1_000_000_000)
                 probeLog("session-recovery", ["attempt": recoveryAttempts, "causeType": String(describing: type(of: cause))])
                 if remainingDelay > 0 {
-                    do { try await sleep(remainingDelay) }
-                    catch {
+                    inRecoveryBackoffSleep = true
+                    do {
+                        defer { inRecoveryBackoffSleep = false }
+                        try await sleep(remainingDelay)
+                    } catch {
+                        if generation == expected, Task.isCancelled, recoveryNudged {
+                            return
+                        }
                         guard generation == expected, !Task.isCancelled else { resolveControlWaiters(); return }
                         finish(error); return
                     }
+                    recoveryNudged = false
                 }
                 guard generation == expected, !Task.isCancelled else { resolveControlWaiters(); return }
             }

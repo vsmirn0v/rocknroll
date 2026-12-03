@@ -90,6 +90,7 @@ public protocol NativeDesktopMeetingEngine: AnyObject {
     var microphoneReadinessPolicy: (() -> Bool)? { get set }
     func connect(invitation: URL, name: String, quiet: Bool) async throws
     func reconnect() async throws
+    func nudgeRecovery()
     func setMicrophone(_ enabled: Bool) async throws
     func setCamera(_ enabled: Bool) async throws
     func setPlayout(_ enabled: Bool) async throws
@@ -149,6 +150,7 @@ public protocol NativeDesktopMeetingEngine: AnyObject {
 public extension NativeDesktopMeetingEngine {
     var ownershipDiagnostics: [String: Any] { ["executor": "unavailable"] }
     var microphoneTrackProbe: GuestMicrophoneTrackProbe? { nil }
+    func nudgeRecovery() {}
     func setVisibleParticipantIDs(_ ids: Set<String>?, focusedParticipantID: String?) async throws {}
     var supportsScreenOnlyVideo: Bool { false }
     func setVisibleParticipantIDs(_ ids: Set<String>?, focusedParticipantID: String?, cameras: Bool) async throws {

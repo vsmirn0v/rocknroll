@@ -298,6 +298,10 @@ import LiveKitWebRTC
         try await connect(invitation: invitation, name: name, quiet: quiet, sessionID: id)
     }
 
+    func nudgeRecovery() {
+        supervisor.nudgeRecovery()
+    }
+
     func setMicrophone(_ enabled: Bool) async throws {
         guard [.connecting, .lobby, .connected, .reconnecting].contains(snapshot.phase) else {
             throw NativeDesktopRTCError.closed

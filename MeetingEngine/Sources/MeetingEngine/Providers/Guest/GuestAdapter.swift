@@ -415,6 +415,11 @@ public enum NativeDesktopGuestError: LocalizedError {
         refresh(session.snapshot)
     }
 
+    func nudgeRecovery() {
+        guard !leaving else { return }
+        session?.nudgeRecovery()
+    }
+
     func setMicrophone(_ enabled: Bool) async throws {
         if !enabled, session == nil { return }
         let session = try activeSession(), token = revision

@@ -29,6 +29,7 @@ import LiveKitWebRTC
     private var diagnosticsTask: Task<Void, Never>?
     private var connecting: Task<Void, Never>?
     private var applying: Task<Void, Never>?
+    nonisolated(unsafe) private var wakeObserver: NSObjectProtocol?
     private let shutdown = CompanionShutdown()
     private let controlRevision = CompanionControlRevision()
     private var desiredMedia: CompanionMediaIntent
@@ -145,6 +146,23 @@ import LiveKitWebRTC
             session.onSessionSnapshot = { [weak self] _ in self?.handleSessionStateChange() }
         }
         updateControls()
+        wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didWakeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self, !self.finishing else { return }
+                self.meetingSession?.nudgeRecovery()
+                self.injectedSession?.nudgeRecovery()
+            }
+        }
+    }
+
+    deinit {
+        if let wakeObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(wakeObserver)
+        }
     }
     private func handleSessionStateChange() {
         guard !finishing else { return }
@@ -601,6 +619,10 @@ import LiveKitWebRTC
         meetingSession?.prepareLocalMuteIntent(audioMuted: true, videoMuted: true)
         meetingSession?.suppressOutgoingMedia()
         watcher?.cancel(); diagnosticsTask?.cancel(); applying?.cancel(); connecting?.cancel(); updateControls()
+        if let wakeObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(wakeObserver)
+            self.wakeObserver = nil
+        }
         #if DEBUG
         diagnosticReconnect?.cancel()
         #endif

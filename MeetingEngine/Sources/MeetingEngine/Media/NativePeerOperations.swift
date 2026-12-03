@@ -46,6 +46,8 @@ enum NativeAdapterRecoveryPolicy {
     private(set) var generation = UUID()
     private(set) var retries = 0
     private(set) var recoveryTask: Task<Void, Never>?
+    private var backoffSleepTask: Task<Void, Error>?
+    private var recoveryNudged = false
     private(set) var connectionRetirementTask: Task<Bool, Never>?
     private var connectionRetirementID: UUID?
     var cleanupSucceeded = true
@@ -71,8 +73,18 @@ enum NativeAdapterRecoveryPolicy {
     }
 
     func cancelRecovery() {
+        recoveryNudged = false
+        backoffSleepTask?.cancel()
+        backoffSleepTask = nil
         recoveryTask?.cancel()
         recoveryTask = nil
+    }
+
+    func nudgeRecovery() {
+        guard let sleepTask = backoffSleepTask else { return }
+        recoveryNudged = true
+        backoffSleepTask = nil
+        sleepTask.cancel()
     }
 
     func retireConnections(using work: @escaping @MainActor () async -> Bool) async -> Bool {
@@ -127,7 +139,23 @@ enum NativeAdapterRecoveryPolicy {
                 return
             }
             do {
-                try await Task.sleep(for: .milliseconds(500 * retryCount))
+                let sleepTask = Task { @MainActor in
+                    try await Task.sleep(for: .milliseconds(500 * retryCount))
+                }
+                backoffSleepTask = sleepTask
+                do {
+                    defer { backoffSleepTask = nil }
+                    try await withTaskCancellationHandler {
+                        try await sleepTask.value
+                    } onCancel: {
+                        sleepTask.cancel()
+                    }
+                } catch {
+                    guard generation == attempt, !Task.isCancelled else { throw CancellationError() }
+                    guard recoveryNudged, error is CancellationError else { throw error }
+                    recoveryNudged = false
+                }
+                recoveryNudged = false
                 guard generation == attempt, !Task.isCancelled else { throw CancellationError() }
                 try await restart(attempt)
                 guard generation == attempt, !Task.isCancelled else { throw CancellationError() }

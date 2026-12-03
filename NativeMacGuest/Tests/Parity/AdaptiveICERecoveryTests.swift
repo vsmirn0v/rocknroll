@@ -376,9 +376,21 @@ final class AdaptiveICERecoveryTests: XCTestCase {
         ]
         XCTAssertFalse(GuestPeer.checklistHasViableUDPPair(deadUDPPairs))
 
-        let viableUDPRelay = deadUDPPairs + [
+        let unnominatedUDPRelay = deadUDPPairs + [
             ["id": "local-udp-relay", "type": "local-candidate", "candidateType": "relay", "protocol": "udp", "relayProtocol": "udp"],
             ["id": "p3", "type": "candidate-pair", "state": "succeeded", "writable": true, "responsesReceived": 7, "localCandidateId": "local-udp-relay"]
+        ]
+        XCTAssertFalse(GuestPeer.checklistHasViableUDPPair(unnominatedUDPRelay))
+
+        let explicitlyUnnominated = deadUDPPairs + [
+            ["id": "local-udp-relay", "type": "local-candidate", "candidateType": "relay", "protocol": "udp", "relayProtocol": "udp"],
+            ["id": "p3", "type": "candidate-pair", "state": "succeeded", "nominated": false, "writable": true, "responsesReceived": 9, "localCandidateId": "local-udp-relay"]
+        ]
+        XCTAssertFalse(GuestPeer.checklistHasViableUDPPair(explicitlyUnnominated))
+
+        let viableUDPRelay = deadUDPPairs + [
+            ["id": "local-udp-relay", "type": "local-candidate", "candidateType": "relay", "protocol": "udp", "relayProtocol": "udp"],
+            ["id": "p3", "type": "candidate-pair", "state": "succeeded", "nominated": true, "writable": true, "responsesReceived": 7, "localCandidateId": "local-udp-relay"]
         ]
         XCTAssertTrue(GuestPeer.checklistHasViableUDPPair(viableUDPRelay))
     }

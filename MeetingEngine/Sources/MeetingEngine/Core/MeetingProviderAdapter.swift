@@ -46,6 +46,7 @@ import LiveKitWebRTC
     func connect(invitation: URL, name: String, quiet: Bool, sessionID: MeetingSessionID) async throws
     func abortPendingStartup()
     func reconnect() async throws
+    func nudgeRecovery()
     func leave() async -> Bool
 
     func setMicrophone(_ enabled: Bool) async throws
@@ -111,6 +112,7 @@ public extension MeetingProviderAdapter {
     var transcriptService: (any MeetingTranscriptService)? { nil }
     var participationService: (any MeetingParticipationService)? { nil }
     func abortPendingStartup() {}
+    func nudgeRecovery() {}
     func playVoiceReplyStream(_ chunks: AsyncThrowingStream<AVAudioPCMBuffer, Error>) async -> Bool {
         var collected: [AVAudioPCMBuffer] = []
         do {

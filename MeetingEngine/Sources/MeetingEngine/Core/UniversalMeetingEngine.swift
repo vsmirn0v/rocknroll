@@ -111,6 +111,13 @@ import LiveKitWebRTC
         return sessions[id]?.session
     }
 
+    public func nudgeActiveRecoveries() {
+        pruneReleasedSessions()
+        for entry in sessions.values {
+            entry.session?.nudgeRecovery()
+        }
+    }
+
     private func pruneReleasedSessions() {
         sessions = sessions.filter { $0.value.session != nil }
     }
