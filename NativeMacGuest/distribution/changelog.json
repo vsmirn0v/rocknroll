@@ -2,6 +2,18 @@
   "schemaVersion": 1,
   "mac": [
     {
+      "build": 185,
+      "version": "0.3.0",
+      "channel": "beta",
+      "date": "2026-12-03",
+      "commit": "6a000a32",
+      "items": [
+        "Share SlotKey fingerprint indexing across Mac/iOS sync and cache iOS suggestedSiteOrigins",
+        "Eliminate post-startup main-thread hangs in SiteOrigin, schedule sync, and LiveKit AudioManager",
+        "Publish Mac beta 0.3.0 (184)"
+      ]
+    },
+    {
       "build": 184,
       "version": "0.3.0",
       "channel": "beta",
