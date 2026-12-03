@@ -17,6 +17,14 @@ extension SharedAudioEngine {
             audioProcessingModule: SharedPeerConnectionFactory.audioProcessingModule as? LKRTCAudioProcessingModule)
     }
 
+    /// Initializes LiveKit's `AudioManager.shared` off `@MainActor` so its first
+    /// `AVAudioPlayerNode` / CoreAudio component-registrar XPC does not stall the UI thread.
+    nonisolated static func warmLiveKitAudioManager() async {
+        await Task.detached(priority: .utility) {
+            _ = AudioManager.shared
+        }.value
+    }
+
     /// Hands the owner's factory and its input/output wiring to LiveKit as one operation.
     @discardableResult public func installIntoLiveKit() -> GuestSystemAudio.ForwardObserverInstallation {
         guard let owner = guestOwner else { return .factoryUnavailable }

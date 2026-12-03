@@ -1008,13 +1008,26 @@ import UserNotifications
         join(created.invitationURL, engine: created.engine, title: roomTitle, invitationCopiedOnJoin: invitationAlreadyCopied)
     }
 
+    private var cachedSuggestedSiteOrigins: (roomsRevision: UInt64, calendarRevision: UInt64, fallbackOrigin: String?, origins: [URL])?
+
     var suggestedSiteOrigins: [URL] {
-        SiteOrigin.suggestedOrigins(
+        let roomsRevision = library.history.roomsRevision
+        let calendarRevision = library.calendar.timelineRevision
+        let fallbackOrigin = library.guestWebsiteOrigin
+        if let cached = cachedSuggestedSiteOrigins,
+           cached.roomsRevision == roomsRevision,
+           cached.calendarRevision == calendarRevision,
+           cached.fallbackOrigin == fallbackOrigin {
+            return cached.origins
+        }
+        let origins = SiteOrigin.suggestedOrigins(
             rooms: library.history.rooms,
             calendarMeetings: library.calendar.meetings,
-            fallbackOrigin: library.guestWebsiteOrigin,
+            fallbackOrigin: fallbackOrigin,
             excludeReservedTestHosts: true
         )
+        cachedSuggestedSiteOrigins = (roomsRevision, calendarRevision, fallbackOrigin, origins)
+        return origins
     }
 
     var instantAvailableOrigins: [URL] {

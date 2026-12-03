@@ -1076,6 +1076,7 @@ public enum SharedAudioEngineError: LocalizedError, Equatable {
             }
             module = created
             if installIntoLiveKitOnCreate, !pinnedForProcess {
+                await Self.warmLiveKitAudioManager()
                 _ = installIntoLiveKit()
             }
             return .success(created)

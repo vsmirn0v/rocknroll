@@ -56,6 +56,18 @@ public struct CalendarScheduleSyncDocument: Codable, Equatable, Sendable {
         return SyncVersion(counter: counter, device: device)
     }
 
+    private struct FingerprintSlotKey: Hashable {
+        let allDay: Bool
+        let startMinute: Int64
+        let endMinute: Int64
+
+        init(_ fp: CalendarOccurrenceSemanticFingerprint) {
+            self.allDay = fp.allDay
+            self.startMinute = fp.startMinute
+            self.endMinute = fp.endMinute
+        }
+    }
+
     public mutating func updateLocalMeetings(
         _ localMeetings: [CalendarMeeting],
         bindings: [String: URL],
@@ -71,21 +83,36 @@ public struct CalendarScheduleSyncDocument: Codable, Equatable, Sendable {
             .sorted { ($0.start, $0.id) < ($1.start, $1.id) }
         let eligible = Array(allInWindow.prefix(Self.maxProjectedUpcoming))
         let capCutoffStart: Date? = allInWindow.count > Self.maxProjectedUpcoming ? eligible.last?.start : nil
-        let activeFingerprints = occurrences.values
-            .filter { !$0.isDeleted.value && !$0.sourceDevices.isEmpty }
-            .map(\.semanticFingerprint)
+
+        let localDevice = device
+        let ackedVersions = acknowledgedDeletionVersions
+        var activeFingerprintsBySlot: [FingerprintSlotKey: [CalendarOccurrenceSemanticFingerprint]] = [:]
+        var nonDeletedBySlot: [FingerprintSlotKey: [(key: String, occ: SyncedCalendarOccurrence, fp: CalendarOccurrenceSemanticFingerprint)]] = [:]
+        var remoteTombstonesBySlot: [FingerprintSlotKey: [(occ: SyncedCalendarOccurrence, fp: CalendarOccurrenceSemanticFingerprint)]] = [:]
+        for occ in occurrences.values {
+            let fp = occ.semanticFingerprint
+            let slot = FingerprintSlotKey(fp)
+            if !occ.isDeleted.value {
+                nonDeletedBySlot[slot, default: []].append((occ.occurrenceKey, occ, fp))
+                if !occ.sourceDevices.isEmpty {
+                    activeFingerprintsBySlot[slot, default: []].append(fp)
+                }
+            } else if occ.isDeleted.version.device != localDevice &&
+                ackedVersions[occ.occurrenceKey] != occ.isDeleted.version {
+                remoteTombstonesBySlot[slot, default: []].append((occ, fp))
+            }
+        }
 
         var seenKeys: Set<String> = []
         var seenLocalKeys: Set<String> = []
         var suppressedTombstoneKeys: Set<String> = []
         for meeting in eligible {
             let fp = meeting.semanticFingerprint
+            let slot = FingerprintSlotKey(fp)
             let localKey = meeting.occurrenceSyncKey
             seenLocalKeys.insert(localKey)
 
-            if !activeFingerprints.contains(where: { $0.matches(fp) }) {
-                let localDevice = device
-                let ackedVersions = acknowledgedDeletionVersions
+            if activeFingerprintsBySlot[slot]?.contains(where: { $0.matches(fp) }) != true {
                 func isUnacknowledgedRemoteTombstone(_ occ: SyncedCalendarOccurrence) -> Bool {
                     occ.isDeleted.value &&
                         occ.isDeleted.version.device != localDevice &&
@@ -101,8 +128,9 @@ public struct CalendarScheduleSyncDocument: Codable, Equatable, Sendable {
                        isUnacknowledgedRemoteTombstone(direct) {
                         return direct
                     }
-                    return occurrences.values
-                        .filter(isUnacknowledgedRemoteTombstone)
+                    return (remoteTombstonesBySlot[slot] ?? [])
+                        .filter { $0.fp.matches(fp) }
+                        .map(\.occ)
                         .max { ($0.isDeleted.version, $0.occurrenceKey) < ($1.isDeleted.version, $1.occurrenceKey) }
                 }()
                 if let dead = remoteTombstone {
@@ -114,18 +142,18 @@ public struct CalendarScheduleSyncDocument: Codable, Equatable, Sendable {
                     continue
                 }
             }
-            var candidates = occurrences.values
-                .filter { !$0.isDeleted.value && $0.semanticFingerprint.matches(fp) }
-                .map(\.occurrenceKey)
+            let slotNonDeleted = nonDeletedBySlot[slot] ?? []
+            var candidates = slotNonDeleted
+                .filter { $0.fp.matches(fp) }
+                .map(\.key)
             if candidates.isEmpty, (occurrences[localKey] == nil || occurrences[localKey]?.isDeleted.value == true) {
-                let slotMatches = occurrences.values.filter {
-                    !$0.isDeleted.value &&
-                        !seenKeys.contains($0.occurrenceKey) &&
-                        $0.sourceDevices[device] != nil &&
-                        $0.semanticFingerprint.matchesScheduleSlot(fp)
+                let slotMatches = slotNonDeleted.filter {
+                    !seenKeys.contains($0.key) &&
+                        $0.occ.sourceDevices[device] != nil &&
+                        $0.fp.matchesScheduleSlot(fp)
                 }
                 if slotMatches.count == 1, let matched = slotMatches.first {
-                    candidates.append(matched.occurrenceKey)
+                    candidates.append(matched.key)
                 }
             }
             if !candidates.contains(localKey) {
@@ -396,6 +424,17 @@ public struct CalendarScheduleSyncDocument: Codable, Equatable, Sendable {
                 updatedAt: now
             )
             occurrences[key] = updated
+            if !updated.isDeleted.value {
+                let updatedFP = updated.semanticFingerprint
+                let updatedSlot = FingerprintSlotKey(updatedFP)
+                var bucket = nonDeletedBySlot[updatedSlot] ?? []
+                if let idx = bucket.firstIndex(where: { $0.key == key }) {
+                    bucket[idx] = (key, updated, updatedFP)
+                } else {
+                    bucket.append((key, updated, updatedFP))
+                }
+                nonDeletedBySlot[updatedSlot] = bucket
+            }
         }
 
         if let activeCals = activeCalendarIDs, !activeCals.isEmpty {

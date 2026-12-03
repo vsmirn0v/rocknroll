@@ -135,12 +135,12 @@ struct NativeDesktopInstantMeetingBar: View {
         workspace.preferredInstantOrigin
     }
 
-    private var activeAccount: SiteAccountRecord? {
-        preferredOrigin.flatMap { accountStore.account(for: $0) }
+    private func activeAccount(for origin: URL?) -> SiteAccountRecord? {
+        origin.flatMap { accountStore.account(for: $0) }
     }
 
-    private var subtitleText: String {
-        if let host = preferredOrigin?.host {
+    private func subtitleText(for origin: URL?) -> String {
+        if let host = origin?.host {
             return L("Join & copy link · %@", host)
         }
         if let pool = poolStore.activePool {
@@ -151,6 +151,7 @@ struct NativeDesktopInstantMeetingBar: View {
 
     var body: some View {
         let origin = preferredOrigin
+        let account = activeAccount(for: origin)
         let isDisabled = workspace.isCreatingInstantRoom || workspace.joinSettingUp
         let accentFill = Color(red: 1, green: 0.60, blue: 0.33)
 
@@ -190,13 +191,13 @@ struct NativeDesktopInstantMeetingBar: View {
                             }
 
                             HStack(spacing: 5) {
-                                Text(subtitleText)
+                                Text(subtitleText(for: origin))
                                 .font(.caption)
                                 .foregroundStyle(Color.black.opacity(0.75))
                                 .lineLimit(1)
                                 .truncationMode(.middle)
 
-                                if let account = activeAccount, account.isSignedIn {
+                                if let account, account.isSignedIn {
                                     Circle()
                                         .fill(Color(red: 0.08, green: 0.52, blue: 0.22))
                                         .frame(width: 6, height: 6)

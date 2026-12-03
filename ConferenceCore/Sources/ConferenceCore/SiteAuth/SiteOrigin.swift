@@ -140,9 +140,13 @@ public enum SiteOrigin {
             appendOrigin(room.joinURL, explicitEngine: room.engine)
             appendOrigin(room.invitationURL, explicitEngine: room.engine)
         }
+        var seenLinks = Set<URL>()
         for meeting in calendarMeetings where meeting.engine != .community {
-            appendOrigin(meeting.invitation, explicitEngine: meeting.engine)
-            for link in meeting.links {
+            if let invitation = meeting.invitation {
+                seenLinks.insert(invitation)
+                appendOrigin(invitation, explicitEngine: meeting.engine)
+            }
+            for link in meeting.links where seenLinks.insert(link).inserted {
                 if let tc = try? TrueConfTarget.parse(link.absoluteString) {
                     appendOrigin(tc.originURL, explicitEngine: .trueconf)
                 } else if let parsed = try? JoinDestination.parse(link.absoluteString) {

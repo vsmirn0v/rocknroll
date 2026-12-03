@@ -17,7 +17,10 @@ enum RoomHistoryChange {
 
 @MainActor
 final class RoomHistoryStore: ObservableObject {
-    @Published private(set) var rooms: [RecentRoom] = []
+    @Published private(set) var rooms: [RecentRoom] = [] {
+        didSet { roomsRevision &+= 1 }
+    }
+    private(set) var roomsRevision: UInt64 = 0
     private var history: RecentRooms
     private let storage: any RoomHistoryStorage
     @Published private(set) var persistenceWarning: String?
