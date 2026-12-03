@@ -100,12 +100,10 @@ struct JoinView: View {
     private var favorites: [RecentRoom] { history.rooms.filter(\.isStarred) }
     private var recent: [RecentRoom] { history.rooms.filter { !$0.isStarred } }
     private var suggestedSiteOrigins: [URL] {
-        SiteOrigin.suggestedOrigins(
-            rooms: history.rooms,
-            calendarMeetings: calendar.meetings,
-            fallbackOrigin: model.guestWebsiteOrigin,
-            additionalOrigins: model.workspace.sessions.compactMap(\.invitation),
-            excludeReservedTestHosts: true
+        model.suggestedSiteOrigins(
+            history: history,
+            calendar: calendar,
+            additionalOrigins: model.workspace.sessions.compactMap(\.invitation)
         )
     }
     private var instantAvailableOrigins: [URL] {
@@ -1858,12 +1856,7 @@ private struct MeetingWebsitesSettingsView: View {
     let onCreateRoom: @MainActor (URL) -> Void
 
     private var suggestedOrigins: [URL] {
-        SiteOrigin.suggestedOrigins(
-            rooms: history.rooms,
-            calendarMeetings: calendar.meetings,
-            fallbackOrigin: model.guestWebsiteOrigin,
-            excludeReservedTestHosts: true
-        )
+        model.suggestedSiteOrigins(history: history, calendar: calendar)
     }
 
     var body: some View {

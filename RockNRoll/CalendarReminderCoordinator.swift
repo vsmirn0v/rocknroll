@@ -627,15 +627,26 @@ final class CalendarReminderCoordinator: ObservableObject {
         localDeviceID: String
     ) {
         guard loaded else { return }
-        let activeRemote = remoteOccurrences.filter { !$0.isDeleted.value }
         let byKey = Dictionary(
             remoteOccurrences.map { ($0.occurrenceKey, $0) },
             uniquingKeysWith: { lhs, rhs in lhs.merging(rhs) }
         )
+        var activeRemoteBySlot: [CalendarOccurrenceSemanticFingerprint.SlotKey: [(occ: SyncedCalendarOccurrence, fp: CalendarOccurrenceSemanticFingerprint)]]?
+        func matchingActiveRemote(for meeting: CalendarMeeting) -> SyncedCalendarOccurrence? {
+            if activeRemoteBySlot == nil {
+                var built: [CalendarOccurrenceSemanticFingerprint.SlotKey: [(occ: SyncedCalendarOccurrence, fp: CalendarOccurrenceSemanticFingerprint)]] = [:]
+                for occ in remoteOccurrences where !occ.isDeleted.value {
+                    let fp = occ.semanticFingerprint
+                    built[fp.slotKey, default: []].append((occ, fp))
+                }
+                activeRemoteBySlot = built
+            }
+            let fp = meeting.semanticFingerprint
+            return activeRemoteBySlot?[fp.slotKey]?.first(where: { $0.fp.matches(fp) })?.occ
+        }
         var didChange = false
         for meeting in meetings {
-            guard let remote = byKey[meeting.occurrenceSyncKey]
-                ?? activeRemote.first(where: { $0.semanticFingerprint.matches(meeting.semanticFingerprint) }) else { continue }
+            guard let remote = byKey[meeting.occurrenceSyncKey] ?? matchingActiveRemote(for: meeting) else { continue }
             let existing = existingOccurrence(for: meeting)
             let original = existing.flatMap { repository.states[$0.id] } ?? .init()
             var state = original

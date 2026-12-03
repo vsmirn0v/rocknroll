@@ -3060,12 +3060,22 @@ final class IOSWorkspaceCoordinator: ObservableObject {
 
         let remoteTombstones = replica.scheduleDoc.activeRemoteTombstones()
         let localSnapshot = lastLocalSchedule?.meetings ?? []
+        let localKeys = Set(localSnapshot.map(\.occurrenceSyncKey))
+        var localFingerprintsBySlot: [CalendarOccurrenceSemanticFingerprint.SlotKey: [CalendarOccurrenceSemanticFingerprint]]?
         let hasNewMatchingTombstone = remoteTombstones.contains { occ in
             let versionKey = "\(occ.occurrenceKey)|\(occ.isDeleted.version.counter)|\(occ.isDeleted.version.device)"
             guard !tombstonesBefore.contains(versionKey) else { return false }
-            return localSnapshot.contains {
-                $0.occurrenceSyncKey == occ.occurrenceKey || occ.semanticFingerprint.matches($0.semanticFingerprint)
+            if localKeys.contains(occ.occurrenceKey) { return true }
+            if localFingerprintsBySlot == nil {
+                var built: [CalendarOccurrenceSemanticFingerprint.SlotKey: [CalendarOccurrenceSemanticFingerprint]] = [:]
+                for local in localSnapshot {
+                    let fp = local.semanticFingerprint
+                    built[fp.slotKey, default: []].append(fp)
+                }
+                localFingerprintsBySlot = built
             }
+            let occFP = occ.semanticFingerprint
+            return localFingerprintsBySlot?[occFP.slotKey]?.contains(where: { occFP.matches($0) }) == true
         }
         if hasNewMatchingTombstone {
             calendar?.refresh(refreshSources: true)

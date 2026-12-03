@@ -99,12 +99,28 @@ public struct CalendarLinkGroup: Equatable, Sendable {
 }
 
 public struct CalendarOccurrenceSemanticFingerprint: Equatable, Sendable {
+    public struct SlotKey: Hashable, Sendable {
+        public let allDay: Bool
+        public let startMinute: Int64
+        public let endMinute: Int64
+
+        public init(allDay: Bool, startMinute: Int64, endMinute: Int64) {
+            self.allDay = allDay
+            self.startMinute = startMinute
+            self.endMinute = endMinute
+        }
+    }
+
     public let allDay: Bool
     public let startMinute: Int64
     public let endMinute: Int64
     public let normalizedTitle: String
     public let roomKeys: Set<String>
     public let primaryRoomKey: String?
+
+    public var slotKey: SlotKey {
+        SlotKey(allDay: allDay, startMinute: startMinute, endMinute: endMinute)
+    }
 
     public init(
         title: String,

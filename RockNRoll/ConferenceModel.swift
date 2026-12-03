@@ -58,6 +58,39 @@ final class ConferenceModel: ObservableObject {
     @Published var guestWebsiteOrigin: String {
         didSet { preferences.set(guestWebsiteOrigin, forKey: "guestWebsiteOrigin") }
     }
+    private var cachedSuggestedSiteOrigins: (
+        roomsRevision: UInt64,
+        calendarRevision: UInt64,
+        fallbackOrigin: String,
+        additionalOrigins: [URL],
+        origins: [URL]
+    )?
+
+    func suggestedSiteOrigins(
+        history: RoomHistoryStore,
+        calendar: CalendarMeetingStore,
+        additionalOrigins: [URL] = []
+    ) -> [URL] {
+        let roomsRevision = history.roomsRevision
+        let calendarRevision = calendar.timelineRevision
+        let fallbackOrigin = guestWebsiteOrigin
+        if let cached = cachedSuggestedSiteOrigins,
+           cached.roomsRevision == roomsRevision,
+           cached.calendarRevision == calendarRevision,
+           cached.fallbackOrigin == fallbackOrigin,
+           cached.additionalOrigins == additionalOrigins {
+            return cached.origins
+        }
+        let origins = SiteOrigin.suggestedOrigins(
+            rooms: history.rooms,
+            calendarMeetings: calendar.meetings,
+            fallbackOrigin: fallbackOrigin,
+            additionalOrigins: additionalOrigins,
+            excludeReservedTestHosts: true
+        )
+        cachedSuggestedSiteOrigins = (roomsRevision, calendarRevision, fallbackOrigin, additionalOrigins, origins)
+        return origins
+    }
     @Published private(set) var status = L("Enter a jam link to begin.")
     @Published private(set) var statusIsError = false
     @Published private(set) var mediaStatus: String?
