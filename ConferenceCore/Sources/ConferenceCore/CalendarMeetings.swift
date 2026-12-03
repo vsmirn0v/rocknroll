@@ -122,17 +122,18 @@ public struct CalendarOccurrenceSemanticFingerprint: Equatable, Sendable {
         self.normalizedTitle = folded.split(whereSeparator: \.isWhitespace).joined(separator: " ")
 
         var keys = Set<String>()
-        if let invitation, let key = Self.canonicalRoomKey(for: invitation) {
-            keys.insert(key)
+        let invitationKey = invitation.flatMap { Self.canonicalRoomKey(for: $0) }
+        if let invitationKey {
+            keys.insert(invitationKey)
         }
-        for url in links {
+        for url in links where url != invitation {
             if let key = Self.canonicalRoomKey(for: url) {
                 keys.insert(key)
             }
         }
         self.roomKeys = keys
-        if let invitation, let key = Self.canonicalRoomKey(for: invitation) {
-            self.primaryRoomKey = key
+        if let invitationKey {
+            self.primaryRoomKey = invitationKey
         } else if keys.count == 1 {
             self.primaryRoomKey = keys.first
         } else {

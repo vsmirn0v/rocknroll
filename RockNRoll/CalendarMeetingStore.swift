@@ -377,6 +377,18 @@ final class CalendarMeetingStore: ObservableObject {
     }
     private var hasAppliedRemoteSchedule = false
 
+    private struct FingerprintSlotKey: Hashable {
+        let allDay: Bool
+        let startMinute: Int64
+        let endMinute: Int64
+
+        init(_ fp: CalendarOccurrenceSemanticFingerprint) {
+            self.allDay = fp.allDay
+            self.startMinute = fp.startMinute
+            self.endMinute = fp.endMinute
+        }
+    }
+
     func applyRemoteSchedule(
         _ occurrences: [SyncedCalendarOccurrence],
         deletedOccurrences: [SyncedCalendarOccurrence] = [],
@@ -390,6 +402,14 @@ final class CalendarMeetingStore: ObservableObject {
         }
         hasAppliedRemoteSchedule = true
         lastLocalDeviceID = localDeviceID
+        var localBySlot: [FingerprintSlotKey: [(localKey: String, fp: CalendarOccurrenceSemanticFingerprint)]] = [:]
+        if !localMeetings.isEmpty {
+            localBySlot.reserveCapacity(localMeetings.count)
+            for local in localMeetings {
+                let fp = local.semanticFingerprint
+                localBySlot[FingerprintSlotKey(fp), default: []].append((local.occurrenceSyncKey, fp))
+            }
+        }
         for occ in occurrences where !occ.isDeleted.value {
             let remoteKey = occ.occurrenceKey
             let remoteInvite = occ.boundInvitation?.value ?? occ.invitation
@@ -409,13 +429,18 @@ final class CalendarMeetingStore: ObservableObject {
             if hasNewerOtherDeviceVer {
                 locallyChangedInviteKeys.remove(remoteKey)
             }
-            for local in localMeetings where local.occurrenceSyncKey != remoteKey &&
-                (occ.semanticFingerprint.matches(local.semanticFingerprint) ||
-                 (!localDeviceID.isEmpty && occ.sourceDevices[localDeviceID] != nil &&
-                  occ.semanticFingerprint.matchesScheduleSlot(local.semanticFingerprint))) {
-                let localKey = local.occurrenceSyncKey
-                if previousLocalInvitations[localKey] == remoteInvite || hasNewerOtherDeviceVer {
-                    locallyChangedInviteKeys.remove(localKey)
+            if !localBySlot.isEmpty {
+                let occFP = occ.semanticFingerprint
+                let slot = FingerprintSlotKey(occFP)
+                if let bucket = localBySlot[slot] {
+                    let hasSameLocalDevice = !localDeviceID.isEmpty && occ.sourceDevices[localDeviceID] != nil
+                    for entry in bucket where entry.localKey != remoteKey &&
+                        (occFP.matches(entry.fp) ||
+                         (hasSameLocalDevice && occFP.matchesScheduleSlot(entry.fp))) {
+                        if previousLocalInvitations[entry.localKey] == remoteInvite || hasNewerOtherDeviceVer {
+                            locallyChangedInviteKeys.remove(entry.localKey)
+                        }
+                    }
                 }
             }
         }
@@ -444,38 +469,60 @@ final class CalendarMeetingStore: ObservableObject {
         }
     }
     private func rebuildMeetings() {
-        let visibleLocal = localMeetings.filter { item in
-            !remoteDeletedOccurrences.contains { dead in
-                dead.isDeleted.value &&
-                    (dead.isDeleted.version.device != lastLocalDeviceID || lastLocalDeviceID.isEmpty) &&
-                    dead.semanticFingerprint.matches(item.semanticFingerprint)
-            }
+        var deletedBySlot: [FingerprintSlotKey: [CalendarOccurrenceSemanticFingerprint]] = [:]
+        for dead in remoteDeletedOccurrences where dead.isDeleted.value &&
+            (dead.isDeleted.version.device != lastLocalDeviceID || lastLocalDeviceID.isEmpty) {
+            let fp = dead.semanticFingerprint
+            deletedBySlot[FingerprintSlotKey(fp), default: []].append(fp)
         }
-        let localKeys = Set(visibleLocal.map(\.occurrenceSyncKey))
-        let localFingerprints = visibleLocal.map(\.semanticFingerprint)
-        let activeRemote = remoteOccurrences.filter { !$0.isDeleted.value }
+        var visibleLocalWithFP: [(item: CalendarMeeting, fp: CalendarOccurrenceSemanticFingerprint)] = []
+        visibleLocalWithFP.reserveCapacity(localMeetings.count)
+        for item in localMeetings {
+            let fp = item.semanticFingerprint
+            let slot = FingerprintSlotKey(fp)
+            if deletedBySlot[slot]?.contains(where: { $0.matches(fp) }) == true {
+                continue
+            }
+            visibleLocalWithFP.append((item, fp))
+        }
+        let localKeys = Set(visibleLocalWithFP.map(\.item.occurrenceSyncKey))
+        var localFingerprintsBySlot: [FingerprintSlotKey: [CalendarOccurrenceSemanticFingerprint]] = [:]
+        localFingerprintsBySlot.reserveCapacity(visibleLocalWithFP.count)
+        for entry in visibleLocalWithFP {
+            localFingerprintsBySlot[FingerprintSlotKey(entry.fp), default: []].append(entry.fp)
+        }
+        var activeRemoteBySlot: [FingerprintSlotKey: [(occ: SyncedCalendarOccurrence, fp: CalendarOccurrenceSemanticFingerprint)]] = [:]
+        for occ in remoteOccurrences where !occ.isDeleted.value {
+            let fp = occ.semanticFingerprint
+            activeRemoteBySlot[FingerprintSlotKey(fp), default: []].append((occ, fp))
+        }
         let remoteByKey = Dictionary(
             remoteOccurrences.map { ($0.occurrenceKey, $0) },
             uniquingKeysWith: { lhs, rhs in lhs.merging(rhs) }
         )
         var matchedRemoteKeys: Set<String> = []
-        let enrichedLocal = visibleLocal.map { item -> CalendarMeeting in
+        let enrichedLocal = visibleLocalWithFP.map { entry -> CalendarMeeting in
+            let item = entry.item
+            let itemFP = entry.fp
             var updated = item
             let directRemote = remoteByKey[item.occurrenceSyncKey].flatMap { $0.isDeleted.value ? nil : $0 }
             let matchedRemote: SyncedCalendarOccurrence?
             if let directRemote {
                 matchedRemote = directRemote
-            } else if let fpMatch = activeRemote.first(where: { $0.semanticFingerprint.matches(item.semanticFingerprint) }) {
-                matchedRemote = fpMatch
-            } else if !lastLocalDeviceID.isEmpty {
-                let slotMatches = activeRemote.filter {
-                    !matchedRemoteKeys.contains($0.occurrenceKey) &&
-                        $0.sourceDevices[lastLocalDeviceID] != nil &&
-                        $0.semanticFingerprint.matchesScheduleSlot(item.semanticFingerprint)
-                }
-                matchedRemote = slotMatches.count == 1 ? slotMatches.first : nil
             } else {
-                matchedRemote = nil
+                let slotCandidates = activeRemoteBySlot[FingerprintSlotKey(itemFP)] ?? []
+                if let fpMatch = slotCandidates.first(where: { $0.fp.matches(itemFP) })?.occ {
+                    matchedRemote = fpMatch
+                } else if !lastLocalDeviceID.isEmpty {
+                    let slotMatches = slotCandidates.filter {
+                        !matchedRemoteKeys.contains($0.occ.occurrenceKey) &&
+                            $0.occ.sourceDevices[lastLocalDeviceID] != nil &&
+                            $0.fp.matchesScheduleSlot(itemFP)
+                    }
+                    matchedRemote = slotMatches.count == 1 ? slotMatches.first?.occ : nil
+                } else {
+                    matchedRemote = nil
+                }
             }
             if let matchedRemote {
                 matchedRemoteKeys.insert(matchedRemote.occurrenceKey)
@@ -523,18 +570,21 @@ final class CalendarMeetingStore: ObservableObject {
             }
             return updated
         }
-        var seenRemoteFingerprints: [CalendarOccurrenceSemanticFingerprint] = []
+        var seenRemoteFingerprintsBySlot: [FingerprintSlotKey: [CalendarOccurrenceSemanticFingerprint]] = [:]
         let remoteOnly: [CalendarMeeting] = remoteOccurrences.compactMap { occ in
-            let fp = occ.semanticFingerprint
             guard !localKeys.contains(occ.occurrenceKey),
                   !matchedRemoteKeys.contains(occ.occurrenceKey),
-                  !localFingerprints.contains(where: { $0.matches(fp) }),
                   !occ.isDeleted.value,
-                  occ.sourceDevices.keys.contains(where: { $0 != lastLocalDeviceID }) || lastLocalDeviceID.isEmpty,
-                  !seenRemoteFingerprints.contains(where: { $0.matches(fp) }) else {
+                  occ.sourceDevices.keys.contains(where: { $0 != lastLocalDeviceID }) || lastLocalDeviceID.isEmpty else {
                 return nil
             }
-            seenRemoteFingerprints.append(fp)
+            let fp = occ.semanticFingerprint
+            let slot = FingerprintSlotKey(fp)
+            guard localFingerprintsBySlot[slot]?.contains(where: { $0.matches(fp) }) != true,
+                  seenRemoteFingerprintsBySlot[slot]?.contains(where: { $0.matches(fp) }) != true else {
+                return nil
+            }
+            seenRemoteFingerprintsBySlot[slot, default: []].append(fp)
             let resolvedURL = occ.boundInvitation?.value ?? occ.invitation
             let links = occ.links.isEmpty ? (resolvedURL.map { [$0] } ?? []) : occ.links
             var meeting = CalendarMeeting(
