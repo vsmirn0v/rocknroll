@@ -1196,6 +1196,8 @@
 "Participant left the meeting" = "该参会者已离开会议";
 "Your microphone is controlled from the call toolbar." = "请在通话工具栏中控制你的麦克风。";
 "Volume for you" = "你的收听音量";
+"Volumes" = "音量";
+"Done adjusting volumes" = "完成音量调整";
 "Only changes what you hear" = "仅影响你听到的声音";
 "Reset to 100%" = "重置为 100%";
 "View screen" = "查看屏幕";

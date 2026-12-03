@@ -1196,6 +1196,8 @@
 "Participant left the meeting" = "El participante salió de la reunión";
 "Your microphone is controlled from the call toolbar." = "Tu micrófono se controla desde la barra de la llamada.";
 "Volume for you" = "Volumen para ti";
+"Volumes" = "Volúmenes";
+"Done adjusting volumes" = "Terminar de ajustar los volúmenes";
 "Only changes what you hear" = "Solo cambia lo que oyes";
 "Reset to 100%" = "Restablecer al 100%";
 "View screen" = "Ver pantalla";

@@ -1196,6 +1196,8 @@
 "Participant left the meeting" = "Teilnehmer hat das Meeting verlassen";
 "Your microphone is controlled from the call toolbar." = "Dein Mikrofon steuerst du über die Anrufleiste.";
 "Volume for you" = "Lautstärke für dich";
+"Volumes" = "Lautstärken";
+"Done adjusting volumes" = "Lautstärkeanpassung beenden";
 "Only changes what you hear" = "Ändert nur, was du hörst";
 "Reset to 100%" = "Auf 100% zurücksetzen";
 "View screen" = "Bildschirm ansehen";

@@ -1196,6 +1196,8 @@
 "Participant left the meeting" = "غادر المشارك الاجتماع";
 "Your microphone is controlled from the call toolbar." = "يمكنك التحكم في ميكروفونك من شريط المكالمة.";
 "Volume for you" = "مستوى الصوت لديك";
+"Volumes" = "مستويات الصوت";
+"Done adjusting volumes" = "إنهاء ضبط مستويات الصوت";
 "Only changes what you hear" = "يغيّر فقط ما تسمعه";
 "Reset to 100%" = "إعادة الضبط إلى 100%";
 "View screen" = "عرض الشاشة";

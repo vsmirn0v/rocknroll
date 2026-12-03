@@ -77,6 +77,67 @@ final class MeetingPresentationUITests: XCTestCase {
         XCTAssertEqual(first.value as? String, "0%")
     }
 
+    func testParticipantVolumesModeAdjustsSeveralPeopleWithoutOpeningDetails() throws {
+        continueAfterFailure = false
+        XCUIDevice.shared.orientation = .portrait
+        let app = XCUIApplication(bundleIdentifier: "dev.vsmirn0v.conferenceguest")
+        app.launchEnvironment["CONFERENCE_TEST_UI_FIXTURE"] = "meeting-gallery"
+        app.launchArguments = ["-AppleLanguages", "(en)", "-AppleLocale", "en_US", "-automaticallyHideMeetingControls", "NO"]
+        app.launch()
+        defer { app.terminate() }
+
+        tapHeaderAction(app, "Musicians, 12")
+        XCTAssertTrue(app.tables["Participant list"].waitForExistence(timeout: 5))
+        let inlineSliders = app.sliders.matching(NSPredicate(format: "identifier BEGINSWITH 'participant.inline-volume.'"))
+        XCTAssertEqual(inlineSliders.count, 0, "The default participant list stays compact")
+        let mode = app.buttons["participant.volumes.toggle"]
+        XCTAssertTrue(mode.waitForExistence(timeout: 5))
+        XCTAssertEqual(mode.label, "Volumes")
+        mode.tap()
+
+        let first = app.sliders["participant.inline-volume.person-0"]
+        let second = app.sliders["participant.inline-volume.person-1"]
+        XCTAssertTrue(first.waitForExistence(timeout: 5))
+        XCTAssertTrue(second.waitForExistence(timeout: 5))
+        XCTAssertTrue(first.isHittable)
+        XCTAssertTrue(second.isHittable)
+        XCTAssertEqual(second.value as? String, "100%")
+        first.adjust(toNormalizedSliderPosition: 0.325)
+        let firstValue = try XCTUnwrap(first.value as? String)
+        let firstPercent = try XCTUnwrap(Int(firstValue.replacingOccurrences(of: "%", with: "")))
+        XCTAssertGreaterThan(firstPercent, 0, "Lowering this participant's volume must not mute them")
+        XCTAssertLessThan(firstPercent, 100, "The first participant should be quieter than the default")
+        XCTAssertEqual(second.value as? String, "100%", "Adjusting one person must not change another")
+        second.adjust(toNormalizedSliderPosition: 0.75)
+        let secondValue = try XCTUnwrap(second.value as? String)
+        let secondPercent = try XCTUnwrap(Int(secondValue.replacingOccurrences(of: "%", with: "")))
+        XCTAssertGreaterThan(secondPercent, 100, "The second participant should be louder than the default")
+        XCTAssertLessThan(secondPercent, 200, "Raising this participant's volume must not jump to the maximum")
+        XCTAssertEqual(first.value as? String, firstValue)
+        XCTAssertFalse(app.navigationBars["Participant details"].exists)
+        XCTAssertEqual(mode.label, "Done adjusting volumes")
+        let image = XCTAttachment(screenshot: app.screenshot())
+        image.name = "Adjust several participant volumes in one list"
+        image.lifetime = .keepAlways
+        add(image)
+
+        let search = app.searchFields["Search participants"]
+        XCTAssertTrue(search.exists)
+        search.tap()
+        search.typeText("Виталий")
+        XCTAssertTrue(app.descendants(matching: .any)["participant.row.person-3"].waitForExistence(timeout: 5))
+        XCTAssertFalse(app.sliders["participant.inline-volume.person-3"].exists,
+                       "The local participant must not get a playback volume slider")
+        mode.tap()
+        XCTAssertEqual(mode.label, "Volumes")
+        XCTAssertEqual(search.value as? String, "Виталий", "Leaving volume mode preserves the search")
+        search.buttons["Clear text"].tap()
+        XCTAssertTrue(app.descendants(matching: .any)["participant.row.person-0"].waitForExistence(timeout: 5))
+        XCTAssertEqual(inlineSliders.count, 0, "Done restores the compact list for remote participants too")
+        XCTAssertEqual(app.sliders.matching(NSPredicate(format: "identifier BEGINSWITH 'participant.volume.'")).count, 0)
+        XCTAssertTrue(app.tables["Participant list"].exists, "Done exits volume mode rather than dismissing the list")
+    }
+
     func testParticipantSearchPreservesQueryThroughDetailsAndClearsEmptyResults() {
         let app = XCUIApplication(bundleIdentifier: "dev.vsmirn0v.conferenceguest")
         app.launchEnvironment["CONFERENCE_TEST_UI_FIXTURE"] = "meeting-gallery"

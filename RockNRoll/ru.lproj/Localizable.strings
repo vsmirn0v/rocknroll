@@ -1369,6 +1369,8 @@
 "Participant left the meeting" = "Участник покинул встречу";
 "Your microphone is controlled from the call toolbar." = "Вашим микрофоном можно управлять с панели звонка.";
 "Volume for you" = "Громкость для вас";
+"Volumes" = "Громкость";
+"Done adjusting volumes" = "Завершить настройку громкости";
 "Only changes what you hear" = "Меняет только то, что слышите вы";
 "Reset to 100%" = "Сбросить до 100%";
 "View screen" = "Показать экран";

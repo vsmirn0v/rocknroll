@@ -1196,6 +1196,8 @@
 "Participant left the meeting" = "Peserta telah meninggalkan rapat";
 "Your microphone is controlled from the call toolbar." = "Mikrofon Anda dikontrol melalui bilah panggilan.";
 "Volume for you" = "Volume untuk Anda";
+"Volumes" = "Volume";
+"Done adjusting volumes" = "Selesai menyesuaikan volume";
 "Only changes what you hear" = "Hanya mengubah suara yang Anda dengar";
 "Reset to 100%" = "Atur ulang ke 100%";
 "View screen" = "Lihat layar";

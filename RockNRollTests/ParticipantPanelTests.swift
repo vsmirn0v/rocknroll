@@ -147,6 +147,161 @@ final class ParticipantPanelTests: XCTestCase {
         XCTAssertFalse(descendants(of: panel.view).contains { $0 is UISlider })
     }
 
+    func testOneVolumeModeActionAdjustsSeveralPeopleWithoutReplacingCellsOrMovingTracks() async throws {
+        var levels: [String: Double] = ["a": 1, "b": 1, "other": 0.8]
+        let panel = ParticipantPanelViewController()
+        panel.volumeControls = ParticipantVolumeControls(level: { levels[$0] ?? 1 }, setLevel: { levels[$1] = $0 })
+        let participants = [person("a", "Person A"), person("b", "Person B"), person("local", "Person Local", local: true)]
+        panel.update(participants, pinnedKey: nil)
+        let window = show(panel)
+        defer { window.isHidden = true }
+        await Task.yield()
+        panel.searchBar.text = "person"
+        panel.searchBar(panel.searchBar, textDidChange: "person")
+        let toggle = try XCTUnwrap(panel.navigationItem.leftBarButtonItem)
+        XCTAssertEqual(toggle.accessibilityIdentifier, "participant.volumes.toggle")
+        UIApplication.shared.sendAction(try XCTUnwrap(toggle.action), to: toggle.target, from: toggle, for: nil)
+        XCTAssertTrue(panel.showsVolumes)
+        let first = try slider("a", in: panel)
+        let second = try slider("b", in: panel)
+        XCTAssertFalse(descendants(of: panel.view).contains { $0.accessibilityIdentifier == "participant.inline-volume.local" })
+        let path = IndexPath(row: 0, section: 0)
+        let cell = try XCTUnwrap(panel.tableView.cellForRow(at: path))
+        let frame = first.convert(first.bounds, to: panel.tableView)
+        for value: Float in [0.95, 1.95, 0.65] {
+            first.value = value
+            first.sendActions(for: .valueChanged)
+            panel.view.layoutIfNeeded()
+            XCTAssertTrue(panel.tableView.cellForRow(at: path) === cell)
+            XCTAssertTrue(try slider("a", in: panel) === first)
+            XCTAssertEqual(first.convert(first.bounds, to: panel.tableView), frame)
+        }
+        second.value = 1.37
+        second.sendActions(for: .valueChanged)
+        XCTAssertEqual(levels["a"]!, 0.65, accuracy: 0.001)
+        XCTAssertEqual(levels["b"]!, 1.35, accuracy: 0.001)
+        XCTAssertEqual(levels["other"], 0.8)
+        panel.update(participants.reversed().map {
+            person($0.id, $0.name, local: $0.isLocal, microphone: true, speaking: true)
+        }, pinnedKey: nil)
+        XCTAssertTrue(panel.showsVolumes)
+        XCTAssertTrue(try slider("a", in: panel) === first)
+        XCTAssertEqual(first.convert(first.bounds, to: panel.tableView), frame,
+            "Speaking indicators must not move the volume control")
+        UIApplication.shared.sendAction(try XCTUnwrap(toggle.action), to: toggle.target, from: toggle, for: nil)
+        XCTAssertFalse(panel.showsVolumes)
+        XCTAssertEqual(panel.searchBar.text, "person")
+        XCTAssertEqual(panel.roster.query, "person")
+        XCTAssertFalse(descendants(of: panel.view).contains { $0 is UISlider && isVisible($0) })
+        let compact = try XCTUnwrap(panel.tableView.cellForRow(at: path))
+        XCTAssertTrue(compact.isAccessibilityElement)
+        XCTAssertTrue(compact.accessibilityValue?.contains("65") == true)
+    }
+
+    func testVolumeModeRetainsScrollAnchorAndQueryAndIsUnavailableWithoutRemoteAudio() async throws {
+        let panel = ParticipantPanelViewController()
+        panel.volumeControls = ParticipantVolumeControls(level: { _ in 1 }, setLevel: { _, _ in })
+        panel.update((0..<30).map { person("id-\($0)", "Person \($0)") }, pinnedKey: nil)
+        let window = show(panel)
+        defer { window.isHidden = true }
+        await Task.yield()
+        panel.searchBar.text = "person"
+        panel.searchBar(panel.searchBar, textDidChange: "person")
+        panel.tableView.setContentOffset(CGPoint(x: 0, y: 180), animated: false)
+        panel.tableView.layoutIfNeeded()
+        func visibleAnchor() throws -> (id: String, y: CGFloat) {
+            let path = try XCTUnwrap(panel.tableView.indexPathsForVisibleRows?.sorted().first)
+            let cell = try XCTUnwrap(panel.tableView.cellForRow(at: path))
+            return (try XCTUnwrap(cell.accessibilityIdentifier), cell.convert(cell.bounds, to: window).minY)
+        }
+        let before = try visibleAnchor()
+        panel.toggleVolumes()
+        panel.tableView.layoutIfNeeded()
+        await Task.yield()
+        let expanded = try visibleAnchor()
+        XCTAssertEqual(expanded.id, before.id)
+        XCTAssertEqual(expanded.y, before.y, accuracy: 1)
+        panel.toggleVolumes()
+        panel.tableView.layoutIfNeeded()
+        await Task.yield()
+        let restored = try visibleAnchor()
+        XCTAssertEqual(restored.id, before.id)
+        XCTAssertEqual(restored.y, before.y, accuracy: 1,
+            "Preserve the visible participant position, independent of offscreen estimated heights")
+        panel.toggleVolumes()
+        panel.tableView.scrollToRow(at: IndexPath(row: 10, section: 0), at: .middle, animated: false)
+        panel.tableView.layoutIfNeeded()
+        let scrolled = try visibleAnchor()
+        XCTAssertNotEqual(scrolled.id, before.id)
+        panel.toggleVolumes()
+        panel.tableView.layoutIfNeeded()
+        await Task.yield()
+        let afterScrolling = try visibleAnchor()
+        XCTAssertEqual(afterScrolling.id, scrolled.id)
+        XCTAssertEqual(afterScrolling.y, scrolled.y, accuracy: 1,
+            "Exiting volume mode must retain the user's new position, not the original entry position")
+        XCTAssertEqual(panel.searchBar.text, "person")
+        panel.volumeControls = nil
+        XCTAssertNil(panel.navigationItem.leftBarButtonItem)
+        panel.toggleVolumes()
+        XCTAssertFalse(panel.showsVolumes)
+        panel.volumeControls = ParticipantVolumeControls(level: { _ in 1 }, setLevel: { _, _ in })
+        panel.update([person("local", "Person Local", local: true)], pinnedKey: nil)
+        XCTAssertNil(panel.navigationItem.leftBarButtonItem)
+        panel.toggleVolumes()
+        XCTAssertFalse(panel.showsVolumes)
+    }
+
+    func testVolumeModeAtNarrowLargestRTLTextExposesSeparateIdentityAndSliderTargets() async throws {
+        let panel = ParticipantPanelViewController()
+        panel.volumeControls = ParticipantVolumeControls(level: { _ in 1 }, setLevel: { _, _ in })
+        panel.update([person("a", "مشارك في الاجتماع")], pinnedKey: nil)
+        let host = UIViewController()
+        host.addChild(panel)
+        host.view.addSubview(panel.view)
+        panel.didMove(toParent: host)
+        host.setOverrideTraitCollection(UITraitCollection(preferredContentSizeCategory: .accessibilityExtraExtraExtraLarge), forChild: panel)
+        panel.view.semanticContentAttribute = .forceRightToLeft
+        let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 320, height: 844))
+        window.rootViewController = host
+        window.makeKeyAndVisible()
+        defer { window.isHidden = true }
+        panel.view.frame = window.bounds
+        panel.view.layoutIfNeeded()
+        await Task.yield()
+        panel.toggleVolumes()
+        panel.view.layoutIfNeeded()
+        let control = try slider("a", in: panel)
+        let cell = try XCTUnwrap(panel.tableView.cellForRow(at: IndexPath(row: 0, section: 0)))
+        XCTAssertFalse(cell.isAccessibilityElement, "The cell must not swallow the adjustable child")
+        let elements = try XCTUnwrap(cell.accessibilityElements as? [UIView])
+        XCTAssertEqual(elements.count, 2)
+        XCTAssertEqual(elements.first?.accessibilityIdentifier, "participant.identity.a")
+        XCTAssertTrue(elements.last === control)
+        XCTAssertGreaterThanOrEqual(control.bounds.height, 44)
+        XCTAssertGreaterThanOrEqual(control.bounds.width, 120)
+        let controlFrame = control.convert(control.bounds, to: cell.contentView)
+        XCTAssertTrue(cell.contentView.bounds.contains(controlFrame))
+        let readout = try XCTUnwrap(control.superview?.subviews.compactMap { $0 as? UILabel }.first)
+        let readoutFrame = readout.convert(readout.bounds, to: cell.contentView)
+        XCTAssertTrue(cell.contentView.bounds.contains(readoutFrame))
+        XCTAssertFalse(controlFrame.intersects(readoutFrame))
+        XCTAssertGreaterThanOrEqual(readout.bounds.width, readout.intrinsicContentSize.width)
+    }
+
+    private func show(_ panel: ParticipantPanelViewController) -> UIWindow {
+        let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 390, height: 844))
+        window.rootViewController = UINavigationController(rootViewController: panel)
+        window.makeKeyAndVisible()
+        window.layoutIfNeeded()
+        panel.view.layoutIfNeeded()
+        return window
+    }
+
+    private func slider(_ id: String, in panel: ParticipantPanelViewController) throws -> UISlider {
+        try XCTUnwrap(descendants(of: panel.view).first { $0.accessibilityIdentifier == "participant.inline-volume." + id } as? UISlider)
+    }
+
     private func person(_ id: String, _ name: String, local: Bool = false,
                         microphone: Bool = false, speaking: Bool = false,
                         camera: String? = nil, share: String? = nil) -> ParticipantStatus {
