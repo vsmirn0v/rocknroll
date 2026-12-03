@@ -195,7 +195,7 @@ final class AlignedCallButton: MeetingMenuButton {
         case neutral
         case activeLight
         case activeAccent
-        case mutedAlert
+        case mutedNeutral
         case activeTinted
         case destructiveFilled
     }
@@ -245,14 +245,12 @@ final class AlignedCallButton: MeetingMenuButton {
         switch circleStyle {
         case .none:
             effectiveForeground = configuration?.baseForegroundColor ?? tintColor ?? .white
-        case .neutral:
+        case .neutral, .mutedNeutral:
             effectiveForeground = UIColor.white.withAlphaComponent(0.88)
         case .activeLight:
             effectiveForeground = .black
         case .activeAccent:
             effectiveForeground = UIColor(red: 1, green: 0.60, blue: 0.33, alpha: 1)
-        case .mutedAlert:
-            effectiveForeground = UIColor(red: 1, green: 0.41, blue: 0.38, alpha: 1)
         case .activeTinted, .destructiveFilled:
             effectiveForeground = .white
         }
@@ -261,7 +259,8 @@ final class AlignedCallButton: MeetingMenuButton {
         let alpha: CGFloat = isEnabled ? 1 : 0.4
         caption.alpha = alpha; symbolView.alpha = alpha
         caption.isHidden = !showsCaption
-        let pointSize: CGFloat = (!showsCaption && isHeroCenter) ? 24 : 22
+        let emphasizesControl = isHeroCenter && circleStyle != .mutedNeutral
+        let pointSize: CGFloat = (!showsCaption && emphasizesControl) ? 24 : 22
         symbolView.image = configuration?.image?.withConfiguration(UIImage.SymbolConfiguration(pointSize: pointSize, weight: .medium))
         let textHeight = caption.sizeThatFits(CGSize(width: max(1, bounds.width - 2), height: .greatestFiniteMagnitude)).height
         let captionHeight = max(17, min(ceil(textHeight), max(17, bounds.height - 34)))
@@ -277,7 +276,7 @@ final class AlignedCallButton: MeetingMenuButton {
         circleBackdrop.isHidden = !showCircle
         if showCircle {
             let maxSide = min(bounds.width, bounds.height)
-            let desiredSide: CGFloat = isHeroCenter
+            let desiredSide: CGFloat = emphasizesControl
                 ? (bounds.width >= 54 ? 52 : 48)
                 : (bounds.width >= 52 ? 46 : 44)
             let side = min(maxSide, desiredSide)
@@ -287,7 +286,7 @@ final class AlignedCallButton: MeetingMenuButton {
             switch circleStyle {
             case .none:
                 break
-            case .neutral:
+            case .neutral, .mutedNeutral:
                 circleBackdrop.backgroundColor = UIColor.white.withAlphaComponent(0.09)
                 circleBackdrop.layer.borderWidth = 1
                 circleBackdrop.layer.borderColor = UIColor.white.withAlphaComponent(0.08).cgColor
@@ -299,10 +298,6 @@ final class AlignedCallButton: MeetingMenuButton {
                 circleBackdrop.backgroundColor = UIColor(red: 1, green: 0.60, blue: 0.33, alpha: 0.22)
                 circleBackdrop.layer.borderWidth = 1.5
                 circleBackdrop.layer.borderColor = UIColor(red: 1, green: 0.60, blue: 0.33, alpha: 0.72).cgColor
-            case .mutedAlert:
-                circleBackdrop.backgroundColor = UIColor.systemRed.withAlphaComponent(0.22)
-                circleBackdrop.layer.borderWidth = 1.5
-                circleBackdrop.layer.borderColor = UIColor.systemRed.withAlphaComponent(0.55).cgColor
             case .activeTinted:
                 circleBackdrop.backgroundColor = UIColor.white.withAlphaComponent(0.20)
                 circleBackdrop.layer.borderWidth = 1
@@ -642,6 +637,7 @@ final class CompactCallHeader: UIView {
     private let rowDivider = UIView()
     private var identityTitle = ""
     private var fallbackSubtitle: String?
+    private var presenterName: String?
     var division: CGRect? { didSet { if oldValue != division { setNeedsLayout() } } }
     var actionRowOffset: CGFloat = 0 { didSet { if oldValue != actionRowOffset { setNeedsLayout() } } }
     private var callStatus: String?
@@ -651,6 +647,7 @@ final class CompactCallHeader: UIView {
     private struct Identity: Equatable {
         let title: String
         let subtitle: String?
+        let presenterName: String?
         let status: String?
         let speaker: CallSpeaker?
         let privacySymbol: String?
@@ -1029,6 +1026,7 @@ final class CompactCallHeader: UIView {
         callStatus = status
         identityTitle = meetingName ?? name
         fallbackSubtitle = status ?? presenterName.map { L("%@ is sharing", $0) }
+        self.presenterName = presenterName
         self.privacySymbol = privacySymbol; self.privacyDescription = privacyDescription
         details.accessibilityLabel = [L("Jam details"), meetingName, name].compactMap { $0 }.joined(separator: ", ")
         setSpeaker(speaking)
@@ -1065,17 +1063,18 @@ final class CompactCallHeader: UIView {
     }
     func setSpeaker(_ speaker: CallSpeaker?) {
         let visible = callStatus == nil ? speaker : nil
-        let identity = Identity(title: identityTitle, subtitle: fallbackSubtitle, status: callStatus,
+        let identity = Identity(title: identityTitle, subtitle: fallbackSubtitle, presenterName: presenterName, status: callStatus,
             speaker: visible, privacySymbol: privacySymbol, privacyDescription: privacyDescription)
         guard renderedIdentity != identity else { return }
         renderedIdentity = identity
         sourceLabel.text = identityTitle
         sourceLabel.textColor = .label
         sourceLabel.isHidden = false
-        speakerIndicator.setSpeaker(visible, showsSpeakingText: fallbackSubtitle != nil)
+        let showsPresenter = presenterName != nil && callStatus == nil
+        speakerIndicator.setSpeaker(visible, showsSpeakingText: fallbackSubtitle != nil && !showsPresenter)
         secondaryLabel.text = fallbackSubtitle
         secondaryLabel.textColor = callStatus == nil ? .secondaryLabel : .systemOrange
-        secondaryLabel.isHidden = visible != nil || fallbackSubtitle == nil
+        secondaryLabel.isHidden = fallbackSubtitle == nil || (visible != nil && !showsPresenter)
         details.configuration?.title = nil
         details.configuration?.image = nil
         let showsPrivacyBadge = privacySymbol != nil && privacySymbol != "info.circle"
@@ -1087,7 +1086,8 @@ final class CompactCallHeader: UIView {
             privacyIcon.isHidden = true
         }
         details.configuration?.baseForegroundColor = callStatus == nil ? .label : .systemOrange
-        details.accessibilityValue = [visible?.accessibilityLabel ?? fallbackSubtitle, privacyDescription].compactMap { $0 }.joined(separator: ", ")
+        let subtitle = showsPresenter ? [fallbackSubtitle, visible?.accessibilityLabel] : [visible?.accessibilityLabel ?? fallbackSubtitle]
+        details.accessibilityValue = (subtitle + [privacyDescription]).compactMap { $0 }.joined(separator: ", ")
         setNeedsLayout()
     }
     override func layoutSubviews() {
@@ -1419,6 +1419,18 @@ final class CompactCallHeader: UIView {
         }
         speakerIndicator.frame = CGRect(x: textX, y: 21, width: textWidth, height: 18)
         secondaryLabel.frame = speakerIndicator.frame
+        if !secondaryLabel.isHidden && !speakerIndicator.isHidden {
+            // Sharing identity persists while another person speaks. Both roles
+            // share the existing subtitle row without changing the media canvas.
+            let speakerWidth = min(speakerIndicator.intrinsicContentSize.width, textWidth * 0.42)
+            let gap = min(8, textWidth)
+            let presenterWidth = max(0, textWidth - speakerWidth - gap)
+            let rtl = effectiveUserInterfaceLayoutDirection == .rightToLeft
+            secondaryLabel.frame = CGRect(x: rtl ? textX + speakerWidth + gap : textX, y: 21,
+                width: presenterWidth, height: 18)
+            speakerIndicator.frame = CGRect(x: rtl ? textX : textX + presenterWidth + gap, y: 21,
+                width: speakerWidth, height: 18)
+        }
     }
     private func updateOverflow(_ buttons: [UIButton]) {
         let items = buttons.map { button in

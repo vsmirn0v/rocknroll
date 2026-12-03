@@ -1189,6 +1189,17 @@
 "Unmute for me" = "Stummschaltung für mich aufheben";
 "Volume for me" = "Lautstärke für mich";
 "Search participants" = "Teilnehmer suchen";
+"%d of %d participants" = "Teilnehmer: %d von %d";
+"No participants found" = "Keine Teilnehmer gefunden";
+"Participant details" = "Teilnehmerdetails";
+"%@ for you" = "%@ für dich";
+"Participant left the meeting" = "Teilnehmer hat das Meeting verlassen";
+"Your microphone is controlled from the call toolbar." = "Dein Mikrofon steuerst du über die Anrufleiste.";
+"Volume for you" = "Lautstärke für dich";
+"Only changes what you hear" = "Ändert nur, was du hörst";
+"Reset to 100%" = "Auf 100% zurücksetzen";
+"View screen" = "Bildschirm ansehen";
+"Sharing screen" = "Bildschirm wird geteilt";
 "No matching participants" = "Keine passenden Teilnehmer";
 "No one is speaking" = "Niemand spricht";
 "Clear search" = "Suche löschen";

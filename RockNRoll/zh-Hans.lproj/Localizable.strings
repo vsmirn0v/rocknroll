@@ -1189,6 +1189,17 @@
 "Unmute for me" = "仅为我取消静音";
 "Volume for me" = "我听到的音量";
 "Search participants" = "搜索参会者";
+"%d of %d participants" = "%d / %d 位参会者";
+"No participants found" = "未找到参会者";
+"Participant details" = "参会者详情";
+"%@ for you" = "%@（仅你）";
+"Participant left the meeting" = "该参会者已离开会议";
+"Your microphone is controlled from the call toolbar." = "请在通话工具栏中控制你的麦克风。";
+"Volume for you" = "你的收听音量";
+"Only changes what you hear" = "仅影响你听到的声音";
+"Reset to 100%" = "重置为 100%";
+"View screen" = "查看屏幕";
+"Sharing screen" = "正在共享屏幕";
 "No matching participants" = "未找到匹配的参会者";
 "No one is speaking" = "当前无人发言";
 "Clear search" = "清除搜索";

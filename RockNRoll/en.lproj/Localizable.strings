@@ -1364,6 +1364,17 @@
 "Unmute for me" = "Unmute for me";
 "Volume for me" = "Volume for me";
 "Search participants" = "Search participants";
+"%d of %d participants" = "%d of %d participants";
+"No participants found" = "No participants found";
+"Participant details" = "Participant details";
+"%@ for you" = "%@ for you";
+"Participant left the meeting" = "Participant left the meeting";
+"Your microphone is controlled from the call toolbar." = "Your microphone is controlled from the call toolbar.";
+"Volume for you" = "Volume for you";
+"Only changes what you hear" = "Only changes what you hear";
+"Reset to 100%" = "Reset to 100%";
+"View screen" = "View screen";
+"Sharing screen" = "Sharing screen";
 "No matching participants" = "No matching participants";
 "No one is speaking" = "No one is speaking";
 "Clear search" = "Clear search";

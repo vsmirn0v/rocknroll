@@ -1189,6 +1189,17 @@
 "Unmute for me" = "Réactiver le son pour moi";
 "Volume for me" = "Volume pour moi";
 "Search participants" = "Rechercher des participants";
+"%d of %d participants" = "%d participants sur %d";
+"No participants found" = "Aucun participant trouvé";
+"Participant details" = "Détails du participant";
+"%@ for you" = "%@ pour vous";
+"Participant left the meeting" = "Le participant a quitté la réunion";
+"Your microphone is controlled from the call toolbar." = "Votre microphone se contrôle depuis la barre d’appel.";
+"Volume for you" = "Volume pour vous";
+"Only changes what you hear" = "Modifie uniquement ce que vous entendez";
+"Reset to 100%" = "Rétablir à 100 %";
+"View screen" = "Voir l’écran";
+"Sharing screen" = "Partage d’écran";
 "No matching participants" = "Aucun participant trouvé";
 "No one is speaking" = "Personne ne parle";
 "Clear search" = "Effacer la recherche";

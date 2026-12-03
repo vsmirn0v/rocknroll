@@ -30,7 +30,7 @@ final class MeetingAccessTests: XCTestCase {
         }
     }
 
-    func testPortraitSoloAndGalleryHostViewAndMoreInTopHeaderWithoutBottomPill() throws {
+    func testPortraitSoloAndGalleryKeepViewAndMoreAboveBottomToolbar() throws {
         for size in [CGSize(width: 320, height: 568), CGSize(width: 390, height: 844), CGSize(width: 430, height: 932)] {
             let call = RockCallViewController(title: "Встреча (Виталий Смирнов (СДБ))", catchUp: CatchUpStore(), chat: ChatStore())
             call.loadViewIfNeeded()
@@ -41,16 +41,18 @@ final class MeetingAccessTests: XCTestCase {
             let toolbar = try XCTUnwrap(descendants(call.view).compactMap { $0 as? CallToolbar }.first)
             let access = try XCTUnwrap(descendants(call.view).compactMap { $0 as? MeetingAccessControls }.first)
 
-            XCTAssertTrue(access.hostsViewAndMoreInHeader, "Portrait solo/gallery must host View and More in header at \(size)")
-            XCTAssertTrue(access.isHidden, "Floating bottom-right pill must be hidden when View and More are in header at \(size)")
-            XCTAssertTrue(access.viewButton.isDescendant(of: header))
-            XCTAssertTrue(access.moreButton.isDescendant(of: header))
+            XCTAssertFalse(access.hostsViewAndMoreInHeader)
+            XCTAssertFalse(access.isHidden)
+            XCTAssertTrue(access.viewButton.isDescendant(of: access))
+            XCTAssertTrue(access.moreButton.isDescendant(of: access))
             XCTAssertFalse(access.viewButton.isHidden)
             XCTAssertFalse(access.moreButton.isHidden)
 
             let viewFrame = call.view.convert(access.viewButton.bounds, from: access.viewButton)
             let moreFrame = call.view.convert(access.moreButton.bounds, from: access.moreButton)
-            XCTAssertTrue(header.frame.contains(moreFrame))
+            XCTAssertGreaterThan(moreFrame.minY, header.frame.maxY)
+            XCTAssertLessThanOrEqual(moreFrame.maxY, toolbar.frame.minY)
+            XCTAssertEqual(moreFrame.maxX, toolbar.frame.maxX, accuracy: 1)
             XCTAssertGreaterThanOrEqual(viewFrame.width, 44)
             XCTAssertGreaterThanOrEqual(moreFrame.width, 44)
             XCTAssertEqual(toolbar.accessibilityElements?.count, 6)
@@ -126,7 +128,6 @@ final class MeetingAccessTests: XCTestCase {
         let access = MeetingAccessControls()
         host.addSubview(toolbar)
         host.addSubview(access)
-        access.hostsViewAndMoreInHeader = true
         let text = UIButton(type: .system)
         text.configuration = .plain()
         access.textButton = text
@@ -150,6 +151,7 @@ final class MeetingAccessTests: XCTestCase {
             let layout = MeetingAccessGeometry(base: base, bounds: host.bounds, insets: .zero,
                 accessSize: accessSize, largeText: false, focusedShare: true)
             XCTAssertTrue(layout.detachedSharePill)
+            XCTAssertEqual(layout.access.maxX, base.stage.maxX)
             XCTAssertLessThan(layout.access.maxY, layout.toolbar.minY)
             toolbar.frame = layout.toolbar
             toolbar.placeAccessControls(access, geometry: layout, in: host)
@@ -157,7 +159,7 @@ final class MeetingAccessTests: XCTestCase {
             let toolbarSurface = try XCTUnwrap(glass(around: items[0]))
             let accessSurface = try XCTUnwrap(glass(around: text))
             XCTAssertFalse(toolbarSurface === accessSurface)
-            for button in [text, access.scaleButton, access.pinButton] {
+            for button in [text, access.scaleButton, access.pinButton, access.viewButton, access.moreButton] {
                 XCTAssertTrue(glass(around: button) === accessSurface)
                 let rect = button.convert(button.bounds, to: host)
                 XCTAssertTrue(layout.access.contains(rect))
@@ -174,11 +176,11 @@ final class MeetingAccessTests: XCTestCase {
         XCTAssertNil(access.scaleButton.configuration?.title)
         XCTAssertEqual(access.pinButton.accessibilityLabel, pin.accessibilityLabel)
 
-        // With View and More hosted in header and no share tools, access fittingSize collapses to zero.
+        // View and More remain available after the shared stream goes away.
         access.textButton = nil
         access.scaleButton.isHidden = true
         access.setSharePin(from: nil)
-        XCTAssertEqual(access.fittingSize(availableWidth: 320), .zero)
+        XCTAssertEqual(access.fittingSize(availableWidth: 320), CGSize(width: 88, height: 48))
 
         access.hostsViewAndMoreInHeader = false
         access.reclaimViewAndMoreButtons()

@@ -10,6 +10,51 @@ import XCTest
 
 @MainActor
 final class CallPresentationTests: XCTestCase {
+    func testMutedMicrophoneMatchesNeutralControlsAndLeaveStaysDistinct() throws {
+        func button(_ style: AlignedCallButton.CircleStyle, hero: Bool = false) -> AlignedCallButton {
+            let button = AlignedCallButton(frame: CGRect(x: 0, y: 0, width: 56, height: 64))
+            button.configuration = .plain()
+            button.configuration?.image = UIImage(systemName: "mic.slash.fill")
+            button.circleStyle = style
+            button.isHeroCenter = hero
+            button.layoutIfNeeded()
+            return button
+        }
+        func background(_ button: AlignedCallButton) throws -> UIView {
+            try XCTUnwrap(button.subviews.first { !$0.isHidden && $0.layer.cornerRadius > 0 })
+        }
+        func glyph(_ button: AlignedCallButton) throws -> UIImageView {
+            try XCTUnwrap(button.subviews.compactMap { $0 as? UIImageView }.first { !$0.isHidden })
+        }
+        let muted = button(.mutedNeutral, hero: true), neutral = button(.neutral)
+        let mutedBackground = try background(muted), neutralBackground = try background(neutral)
+        XCTAssertEqual(mutedBackground.backgroundColor, neutralBackground.backgroundColor)
+        XCTAssertEqual(mutedBackground.layer.borderColor, neutralBackground.layer.borderColor)
+        XCTAssertEqual(mutedBackground.layer.borderWidth, neutralBackground.layer.borderWidth)
+        XCTAssertEqual(mutedBackground.bounds.size, neutralBackground.bounds.size)
+        XCTAssertEqual(try glyph(muted).tintColor, try glyph(neutral).tintColor)
+
+        let leaveBackground = try background(button(.destructiveFilled))
+        XCTAssertEqual(leaveBackground.backgroundColor, UIColor.systemRed)
+        XCTAssertNotEqual(leaveBackground.backgroundColor, mutedBackground.backgroundColor)
+    }
+
+    func testMicrophoneReturnsToNeutralAfterMutingAgain() throws {
+        let call = RockCallViewController(title: "Meeting", catchUp: CatchUpStore(), chat: ChatStore())
+        call.loadViewIfNeeded()
+        let microphone = try XCTUnwrap(descendants(call.view).compactMap { $0 as? AlignedCallButton }
+            .first { $0.accessibilityLabel == L("Unmute microphone") })
+        XCTAssertEqual(microphone.circleStyle, .mutedNeutral)
+        call.setMicrophone(true)
+        XCTAssertEqual(microphone.circleStyle, .activeAccent)
+        XCTAssertEqual(microphone.accessibilityLabel, L("Mute microphone"))
+        call.setMicrophone(false)
+        XCTAssertEqual(microphone.circleStyle, .mutedNeutral)
+        XCTAssertEqual(microphone.configuration?.baseForegroundColor, .label,
+                       "Large-text microphone captions must not retain the old red mute tint")
+        XCTAssertEqual(microphone.accessibilityLabel, L("Unmute microphone"))
+    }
+
     func testImmersiveStageUsesEveryPixelWhilePrivacyHeaderStaysSafe() {
         let portrait = CGRect(x: 0, y: 0, width: 440, height: 956)
         let landscape = CGRect(x: 0, y: 0, width: 956, height: 440)
@@ -436,20 +481,18 @@ final class CallPresentationTests: XCTestCase {
         for size in [CGSize(width: 375, height: 812), CGSize(width: 812, height: 375), CGSize(width: 375, height: 812)] {
             window.frame.size = size; call.view.frame = window.bounds
             call.view.setNeedsLayout(); call.view.layoutIfNeeded(); pager.layoutIfNeeded(); access.layoutIfNeeded()
-            if size.width < size.height {
-                XCTAssertTrue(access.hostsViewAndMoreInHeader)
-                XCTAssertTrue(access.isHidden)
-                XCTAssertTrue(access.viewButton.isDescendant(of: header))
-                XCTAssertTrue(access.moreButton.isDescendant(of: header))
-                let viewFrame = access.viewButton.convert(access.viewButton.bounds, to: window)
-                let moreFrame = access.moreButton.convert(access.moreButton.bounds, to: window)
-                XCTAssertEqual(viewFrame.midY, moreFrame.midY, accuracy: 0.5)
-                XCTAssertGreaterThan(pager.frame.minY, moreFrame.maxY)
-            } else {
-                XCTAssertFalse(access.hostsViewAndMoreInHeader)
-                XCTAssertEqual(pager.frame.midY, access.frame.midY, accuracy: 0.5)
-                XCTAssertLessThanOrEqual(pager.frame.maxX + 8, access.frame.minX)
-            }
+            XCTAssertFalse(access.hostsViewAndMoreInHeader)
+            XCTAssertFalse(access.isHidden)
+            XCTAssertFalse(access.viewButton.isDescendant(of: header))
+            XCTAssertFalse(access.moreButton.isDescendant(of: header))
+            XCTAssertTrue(access.viewButton.isDescendant(of: access))
+            XCTAssertTrue(access.moreButton.isDescendant(of: access))
+            XCTAssertEqual(pager.frame.midY, access.frame.midY, accuracy: 0.5)
+            XCTAssertLessThanOrEqual(pager.frame.maxX + 8, access.frame.minX)
+            let viewFrame = access.viewButton.convert(access.viewButton.bounds, to: window)
+            let moreFrame = access.moreButton.convert(access.moreButton.bounds, to: window)
+            XCTAssertEqual(viewFrame.midY, moreFrame.midY, accuracy: 0.5)
+            XCTAssertEqual(pager.convert(pager.bounds, to: window).midY, moreFrame.midY, accuracy: 0.5)
             for button in [pager.previous, pager.nextPage, access.viewButton, access.moreButton] where button.isEnabled {
                 let point = button.convert(CGPoint(x: button.bounds.midX, y: button.bounds.midY), to: window)
                 var hit = window.hitTest(point, with: nil)
@@ -877,6 +920,52 @@ final class CallPresentationTests: XCTestCase {
         let header = try XCTUnwrap(descendants(call.view).compactMap { $0 as? CompactCallHeader }.first)
         XCTAssertEqual(header.focus.accessibilityLabel, L("Hide controls"))
     }
+    func testShareHeaderKeepsPresenterAlongsideAnotherSpeakerAcrossSizes() throws {
+        for size in [CGSize(width: 320, height: 90), CGSize(width: 390, height: 90), CGSize(width: 844, height: 44)] {
+            for category in [UIContentSizeCategory.large, .accessibilityExtraExtraExtraLarge] {
+                for direction in [UISemanticContentAttribute.forceLeftToRight, .forceRightToLeft] {
+                    let header = CompactCallHeader(frame: CGRect(origin: .zero, size: size))
+                    header.semanticContentAttribute = direction
+                    header.traitOverrides.preferredContentSizeCategory = category
+                    func update(_ presenter: String, status: String? = nil) {
+                        header.update(name: presenter + L(" · Screen"), navigation: false, browsing: false,
+                            pinned: false, pinLabel: nil, participantsLabel: "17 participants", chatValue: nil,
+                            status: status, speaking: .init(id: "aram", name: "Aram", isLocal: false),
+                            focusAvailable: false, chatAvailable: false, meetingName: "Architecture review",
+                            participantCount: 17, presenterName: presenter)
+                        header.layoutIfNeeded()
+                    }
+                    update("Ani")
+                    let presenter = try XCTUnwrap(descendants(header).compactMap { $0 as? UILabel }
+                        .first { $0.text == L("%@ is sharing", "Ani") })
+                    let speaker = try XCTUnwrap(descendants(header).compactMap { $0 as? ActiveSpeakerIndicator }.first)
+                    XCTAssertFalse(presenter.isHidden)
+                    XCTAssertFalse(speaker.isHidden)
+                    XCTAssertGreaterThan(presenter.bounds.width, 0)
+                    XCTAssertGreaterThan(speaker.bounds.width, 19)
+                    XCTAssertEqual(presenter.frame.midY, speaker.frame.midY, accuracy: 0.5)
+                    XCTAssertFalse(presenter.frame.intersects(speaker.frame))
+                    XCTAssertTrue(header.details.bounds.contains(presenter.frame))
+                    XCTAssertTrue(header.details.bounds.contains(speaker.frame))
+                    XCTAssertEqual(header.details.accessibilityValue,
+                        [L("%@ is sharing", "Ani"), L("Speaking: %@", "Aram")].joined(separator: ", "))
+                    XCTAssertTrue(speaker.subviews.compactMap { $0 as? UILabel }.contains { $0.text == "Aram" })
+                    update("Bo")
+                    XCTAssertEqual(presenter.text, L("%@ is sharing", "Bo"),
+                        "Changing the presenter must update identity even when the active speaker stays the same")
+                    XCTAssertFalse(presenter.isHidden)
+                    XCTAssertEqual(header.details.accessibilityValue,
+                        [L("%@ is sharing", "Bo"), L("Speaking: %@", "Aram")].joined(separator: ", "))
+                    update("Bo", status: L("Reconnecting…"))
+                    XCTAssertEqual(presenter.text, L("Reconnecting…"))
+                    XCTAssertFalse(presenter.isHidden)
+                    XCTAssertTrue(speaker.isHidden)
+                    XCTAssertEqual(header.details.accessibilityValue, L("Reconnecting…"))
+                }
+            }
+        }
+    }
+
     func testSharedScreenSpeakerUsesHeaderOrLetterboxWithoutHighlightingTheTile() async throws {
         let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.first as? UIWindowScene)
         let window = UIWindow(windowScene: scene)
@@ -914,10 +1003,22 @@ final class CallPresentationTests: XCTestCase {
         XCTAssertEqual(tile.layer.cornerRadius, 0)
         XCTAssertEqual(zoom.convert(zoom.bounds, to: call.view), call.view.bounds)
         XCTAssertEqual(video.convert(video.bounds, to: call.view), call.view.bounds)
-        XCTAssertEqual(header.details.accessibilityValue, L("Speaking: %@", "Alex"))
+        XCTAssertEqual(header.details.accessibilityValue,
+            [L("%@ is sharing", "Alex"), L("Speaking: %@", "Alex")].joined(separator: ", "))
         let headerCue = try XCTUnwrap(descendants(header).compactMap { $0 as? ActiveSpeakerIndicator }.first)
-        XCTAssertTrue(headerCue.subviews.compactMap { $0 as? UILabel }.contains { $0.text == L("%@ is speaking", "Alex") })
+        XCTAssertTrue(headerCue.subviews.compactMap { $0 as? UILabel }.contains { $0.text == "Alex" })
         XCTAssertTrue(cue.isHidden)
+
+        presenter.isSpeaking = false
+        listener.isSpeaking = true
+        call.refreshSpeaking(snapshot: .init(participants: [presenter, listener]))
+        try await Task.sleep(for: .milliseconds(415))
+        call.view.layoutIfNeeded()
+        XCTAssertEqual(header.details.accessibilityValue,
+            [L("%@ is sharing", "Alex"), L("Speaking: %@", "Sam")].joined(separator: ", "))
+        XCTAssertTrue(descendants(header).compactMap { $0 as? UILabel }
+            .contains { !$0.isHidden && $0.text == L("%@ is sharing", "Alex") })
+        XCTAssertTrue(headerCue.subviews.compactMap { $0 as? UILabel }.contains { $0.text == "Sam" })
 
         header.focus.sendActions(for: .touchUpInside)
         XCTAssertTrue(header.isHidden)
@@ -931,13 +1032,6 @@ final class CallPresentationTests: XCTestCase {
         XCTAssertTrue(touchTarget === zoom || touchTarget.isDescendant(of: zoom))
         XCTAssertTrue(zoom.pinchGestureRecognizer?.isEnabled == true)
         XCTAssertFalse(cue.isUserInteractionEnabled)
-        XCTAssertEqual(cue.accessibilityLabel, L("Speaking: %@", "Alex"))
-
-        presenter.isSpeaking = false
-        listener.isSpeaking = true
-        call.refreshSpeaking(snapshot: .init(participants: [presenter, listener]))
-        try await Task.sleep(for: .milliseconds(415))
-        call.view.layoutIfNeeded()
         XCTAssertEqual(cue.accessibilityLabel, L("Speaking: %@", "Sam"))
         XCTAssertTrue(zoom.superview === tile)
         XCTAssertEqual(call.primarySourceForTesting, "presenter.screen")

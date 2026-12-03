@@ -17,47 +17,102 @@ struct ParticipantVolumeControls {
     var setLevel: (Double, String) -> Void
 }
 
-final class ParticipantPanelViewController: UIViewController {
+final class ParticipantPanelViewController: UIViewController, UISearchBarDelegate, UITableViewDelegate {
     var onDismiss: (() -> Void)?
     var onClose: (() -> Void)?
     var onPin: ((String?) -> Void)?
     var onMoreControls: (() -> Void)?
     var volumeControls: ParticipantVolumeControls?
-    private let list = UIStackView()
-    private var statuses: [ParticipantStatus] = []
+    private(set) var roster = ParticipantRoster()
+    private var lastStatuses: [ParticipantStatus] = []
+    let tableView = UITableView(frame: .zero, style: .plain)
+    let searchBar = UISearchBar()
+    private let resultLabel = UILabel()
+    private let emptyLabel = UILabel()
     private var pinnedKey: String?
-    private var labels: [String: (name: UILabel, media: UILabel, speaking: UILabel)] = [:]
+    private weak var detail: ParticipantDetailViewController?
+    private enum Section: Hashable { case participants, actions }
+    private enum Row: Hashable { case participant(String), automatic, more }
+    private var source: UITableViewDiffableDataSource<Section, Row>!
 
     override func viewDidLoad() {
         super.viewDidLoad()
         overrideUserInterfaceStyle = .dark
-        title = L("Musicians")
         view.backgroundColor = .systemBackground
-        view.tintColor = UIColor(red: 1, green: 0.60, blue: 0.33, alpha: 1)
+        view.tintColor = .label
         navigationItem.rightBarButtonItem = UIBarButtonItem(
-            barButtonSystemItem: .done, target: self, action: #selector(close))
-        list.axis = .vertical
-        list.spacing = 8
-        list.layoutMargins = UIEdgeInsets(top: 16, left: 16, bottom: 16, right: 16)
-        list.isLayoutMarginsRelativeArrangement = true
-        let scroll = UIScrollView()
-        scroll.accessibilityIdentifier = "Participant list"
-        scroll.addSubview(list)
-        list.translatesAutoresizingMaskIntoConstraints = false
-        scroll.translatesAutoresizingMaskIntoConstraints = false
-        view.addSubview(scroll)
+            barButtonSystemItem: .close, target: self, action: #selector(close))
+        navigationItem.rightBarButtonItem?.tintColor = .secondaryLabel
+        navigationItem.rightBarButtonItem?.accessibilityLabel = L("Done")
+        navigationItem.rightBarButtonItem?.accessibilityIdentifier = "participant.close"
+        navigationItem.backButtonTitle = L("Participants")
+        searchBar.placeholder = L("Search participants")
+        searchBar.accessibilityIdentifier = "participant.search"
+        searchBar.searchTextField.accessibilityLabel = L("Search participants")
+        searchBar.searchTextField.autocorrectionType = .no
+        searchBar.searchTextField.autocapitalizationType = .none
+        searchBar.searchBarStyle = .minimal
+        searchBar.delegate = self
+        resultLabel.font = .preferredFont(forTextStyle: .caption1)
+        resultLabel.adjustsFontForContentSizeCategory = true
+        resultLabel.textColor = .secondaryLabel
+        resultLabel.numberOfLines = 0
+        resultLabel.accessibilityIdentifier = "participant.search.results"
+        let search = UIStackView(arrangedSubviews: [searchBar, resultLabel])
+        search.axis = .vertical
+        search.spacing = 2
+        search.layoutMargins = UIEdgeInsets(top: 0, left: 8, bottom: 8, right: 8)
+        search.isLayoutMarginsRelativeArrangement = true
+        tableView.delegate = self
+        tableView.accessibilityIdentifier = "Participant list"
+        tableView.backgroundColor = .systemBackground
+        tableView.keyboardDismissMode = .interactive
+        tableView.rowHeight = UITableView.automaticDimension
+        tableView.estimatedRowHeight = 64
+        tableView.separatorInset = UIEdgeInsets(top: 0, left: 60, bottom: 0, right: 16)
+        tableView.register(ParticipantListCell.self, forCellReuseIdentifier: "participant")
+        emptyLabel.textColor = .secondaryLabel
+        emptyLabel.font = .preferredFont(forTextStyle: .body)
+        emptyLabel.adjustsFontForContentSizeCategory = true
+        emptyLabel.numberOfLines = 0
+        emptyLabel.textAlignment = .center
+        for child in [search, tableView] {
+            child.translatesAutoresizingMaskIntoConstraints = false
+            view.addSubview(child)
+        }
         NSLayoutConstraint.activate([
-            scroll.leadingAnchor.constraint(equalTo: view.leadingAnchor),
-            scroll.trailingAnchor.constraint(equalTo: view.trailingAnchor),
-            scroll.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor),
-            scroll.bottomAnchor.constraint(equalTo: view.bottomAnchor),
-            list.leadingAnchor.constraint(equalTo: scroll.contentLayoutGuide.leadingAnchor),
-            list.trailingAnchor.constraint(equalTo: scroll.contentLayoutGuide.trailingAnchor),
-            list.topAnchor.constraint(equalTo: scroll.contentLayoutGuide.topAnchor),
-            list.bottomAnchor.constraint(equalTo: scroll.contentLayoutGuide.bottomAnchor),
-            list.widthAnchor.constraint(equalTo: scroll.frameLayoutGuide.widthAnchor)
+            search.leadingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.leadingAnchor, constant: 8),
+            search.trailingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.trailingAnchor, constant: -8),
+            search.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor),
+            tableView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            tableView.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+            tableView.topAnchor.constraint(equalTo: search.bottomAnchor),
+            tableView.bottomAnchor.constraint(equalTo: view.keyboardLayoutGuide.topAnchor)
         ])
-        redraw()
+        source = UITableViewDiffableDataSource<Section, Row>(tableView: tableView) { [weak self] table, path, row in
+            guard let self else { return nil }
+            switch row {
+            case .participant(let id):
+                let cell = table.dequeueReusableCell(withIdentifier: "participant", for: path) as! ParticipantListCell
+                if let status = self.roster.participants[id] { _ = self.configure(cell, status: status) }
+                return cell
+            case .automatic, .more:
+                let cell = UITableViewCell(style: .default, reuseIdentifier: nil)
+                var content = cell.defaultContentConfiguration()
+                content.text = row == .automatic ? L("Return to automatic view") : L("More participant controls")
+                content.textProperties.color = .label
+                cell.contentConfiguration = content
+                cell.accessibilityIdentifier = row == .automatic ? "participant.automatic" : "participant.more"
+                cell.accessibilityTraits.insert(.button)
+                return cell
+            }
+        }
+        refresh(preservePosition: false)
+    }
+
+    override func viewWillAppear(_ animated: Bool) {
+        super.viewWillAppear(animated)
+        if isViewLoaded { refresh(preservePosition: true) }
     }
 
     override func viewDidDisappear(_ animated: Bool) {
@@ -66,188 +121,203 @@ final class ParticipantPanelViewController: UIViewController {
     }
 
     func update(_ statuses: [ParticipantStatus], pinnedKey: String?) {
-        guard self.statuses != statuses || self.pinnedKey != pinnedKey else { return }
-        let canUpdateInPlace = self.pinnedKey == pinnedKey &&
-            self.statuses.map(\.id) == statuses.map(\.id) &&
-            zip(self.statuses, statuses).allSatisfy {
-                $0.0.name == $0.1.name && $0.0.isLocal == $0.1.isLocal &&
-                $0.0.videoKey == $0.1.videoKey && $0.0.shareKey == $0.1.shareKey
-            }
-        self.statuses = statuses
+        // Audio-level callbacks often repeat the same roster. Keep the existing
+        // fast path so an open participant sheet does no work for unchanged state.
+        guard self.pinnedKey != pinnedKey || lastStatuses != statuses else { return }
+        lastStatuses = statuses
+        roster.update(statuses)
         self.pinnedKey = pinnedKey
-        guard isViewLoaded else { return }
-        if canUpdateInPlace {
-            statuses.forEach(updateLabels)
-        } else {
-            redraw()
-        }
-        view.setNeedsLayout()
+        updateDetail()
+        if isViewLoaded { refresh(preservePosition: true) }
     }
 
     override func viewDidLayoutSubviews() {
         super.viewDidLayoutSubviews()
         guard let navigation = navigationController, navigation.modalPresentationStyle == .popover else { return }
-        let content = list.systemLayoutSizeFitting(CGSize(width: view.bounds.width, height: 0),
-            withHorizontalFittingPriority: .required, verticalFittingPriority: .fittingSizeLevel)
-        let height = min(600, max(200, content.height + navigation.navigationBar.frame.height))
-        let size = CGSize(width: 440, height: height)
+        let size = CGSize(width: 440, height: min(600, max(260, tableView.contentSize.height + 130)))
         if navigation.preferredContentSize != size { navigation.preferredContentSize = size }
     }
 
-    override func traitCollectionDidChange(_ previousTraitCollection: UITraitCollection?) {
-        super.traitCollectionDidChange(previousTraitCollection)
-        if previousTraitCollection?.preferredContentSizeCategory != traitCollection.preferredContentSizeCategory {
-            redraw()
-        }
+    func searchBar(_ searchBar: UISearchBar, textDidChange searchText: String) {
+        roster.query = searchText
+        refresh(preservePosition: false)
     }
 
-    private func redraw() {
-        list.arrangedSubviews.forEach { $0.removeFromSuperview() }
-        labels.removeAll()
-        if statuses.isEmpty {
-            let empty = UILabel()
-            empty.text = L("No musicians are connected yet.")
-            empty.textColor = .secondaryLabel
-            list.addArrangedSubview(empty)
+    func searchBarSearchButtonClicked(_ searchBar: UISearchBar) { searchBar.resignFirstResponder() }
+
+    func searchBarTextDidBeginEditing(_ searchBar: UISearchBar) {
+        guard let sheet = navigationController?.sheetPresentationController,
+              sheet.detents.contains(where: { $0.identifier == .large }) else { return }
+        sheet.animateChanges { sheet.selectedDetentIdentifier = .large }
+    }
+
+    private func refresh(preservePosition: Bool) {
+        title = L("Participants") + " · \(roster.orderedIDs.count)"
+        let visible = roster.visibleIDs
+        let filtering = !roster.query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        resultLabel.text = L("%d of %d participants", visible.count, roster.orderedIDs.count)
+        resultLabel.isHidden = !filtering
+        emptyLabel.text = filtering ? L("No participants found") : L("No musicians are connected yet.")
+        tableView.backgroundView = visible.isEmpty ? emptyLabel : nil
+        var snapshot = NSDiffableDataSourceSnapshot<Section, Row>()
+        snapshot.appendSections([.participants, .actions])
+        snapshot.appendItems(visible.map(Row.participant), toSection: .participants)
+        if pinnedKey != nil, onPin != nil { snapshot.appendItems([.automatic], toSection: .actions) }
+        if onMoreControls != nil { snapshot.appendItems([.more], toSection: .actions) }
+        if source.snapshot().itemIdentifiers == snapshot.itemIdentifiers {
+            updateVisibleCells()
+            if !preservePosition { tableView.setContentOffset(CGPoint(x: 0, y: -tableView.adjustedContentInset.top), animated: false) }
+            return
         }
-        for status in statuses {
-            let card = UIStackView()
-            card.axis = .vertical
-            card.spacing = 4
-            card.backgroundColor = .secondarySystemBackground
-            card.layer.cornerRadius = 14
-            card.layoutMargins = UIEdgeInsets(top: 8, left: 12, bottom: 8, right: 12)
-            card.isLayoutMarginsRelativeArrangement = true
-            let name = UILabel()
-            name.font = .preferredFont(forTextStyle: .body)
-            name.adjustsFontForContentSizeCategory = true
-            name.numberOfLines = 0
-            let identity = UIStackView()
-            identity.axis = traitCollection.preferredContentSizeCategory.isAccessibilityCategory ? .vertical : .horizontal
-            identity.spacing = 8
-            identity.alignment = .leading
-            identity.addArrangedSubview(name)
-            let speaking = UILabel()
-            speaking.font = .preferredFont(forTextStyle: .caption1)
-            speaking.adjustsFontForContentSizeCategory = true
-            speaking.textColor = .systemGreen
-            speaking.text = L("● Speaking")
-            speaking.setContentCompressionResistancePriority(.required, for: .horizontal)
-            identity.addArrangedSubview(speaking)
-            card.addArrangedSubview(identity)
-            let media = UILabel()
-            media.font = .preferredFont(forTextStyle: .caption1)
-            media.adjustsFontForContentSizeCategory = true
-            media.numberOfLines = 0
-            media.textColor = .secondaryLabel
-            card.addArrangedSubview(media)
-            labels[status.id] = (name, media, speaking)
-            updateLabels(status)
-            if !status.isLocal, let volumeControls {
-                card.addArrangedSubview(volumeRow(for: status, controls: volumeControls))
+        let offset = tableView.contentOffset
+        let anchor = tableView.indexPathsForVisibleRows?.sorted().first
+        let anchorRow = anchor.flatMap { source.itemIdentifier(for: $0) }
+        let anchorDelta = anchor.map { tableView.rectForRow(at: $0).minY - offset.y }
+        source.apply(snapshot, animatingDifferences: false) { [weak self] in
+            guard let self else { return }
+            self.tableView.layoutIfNeeded()
+            var y = preservePosition ? offset.y : -self.tableView.adjustedContentInset.top
+            if preservePosition, let anchorRow, let path = self.source.indexPath(for: anchorRow), let anchorDelta {
+                y = self.tableView.rectForRow(at: path).minY - anchorDelta
             }
-            if let onPin {
-                let actions = UIStackView()
-                actions.axis = traitCollection.preferredContentSizeCategory.isAccessibilityCategory ?
-                    .vertical : .horizontal
-                actions.spacing = 12
-                if let key = status.videoKey {
-                    actions.addArrangedSubview(pinButton(L("Video"), key: key, action: onPin))
-                }
-                if let key = status.shareKey {
-                    actions.addArrangedSubview(pinButton(L("Screen"), key: key, action: onPin))
-                }
-                if !actions.arrangedSubviews.isEmpty { card.addArrangedSubview(actions) }
+            let minimum = -self.tableView.adjustedContentInset.top
+            let maximum = max(minimum, self.tableView.contentSize.height - self.tableView.bounds.height + self.tableView.adjustedContentInset.bottom)
+            self.tableView.setContentOffset(CGPoint(x: 0, y: min(maximum, max(minimum, y))), animated: false)
+            self.updateVisibleCells()
+        }
+    }
+
+    private func updateVisibleCells() {
+        var changedHeight = false
+        for path in tableView.indexPathsForVisibleRows ?? [] {
+            guard case .participant(let id) = source.itemIdentifier(for: path),
+                  let status = roster.participants[id], let cell = tableView.cellForRow(at: path) as? ParticipantListCell else { continue }
+            changedHeight = configure(cell, status: status) || changedHeight
+        }
+        if changedHeight {
+            let offset = tableView.contentOffset
+            UIView.performWithoutAnimation {
+                tableView.beginUpdates()
+                tableView.endUpdates()
+                tableView.setContentOffset(offset, animated: false)
             }
-            list.addArrangedSubview(card)
-        }
-        if pinnedKey != nil, let onPin {
-            let reset = UIButton(type: .system)
-            reset.setTitle(L("Return to automatic view"), for: .normal)
-            reset.accessibilityLabel = L("Return to automatic view")
-            reset.addAction(UIAction { _ in onPin(nil) }, for: .touchUpInside)
-            list.addArrangedSubview(reset)
-        }
-        if let onMoreControls {
-            let button = UIButton(type: .system)
-            button.setTitle(L("More participant controls"), for: .normal)
-            button.accessibilityLabel = L("More participant controls")
-            button.addAction(UIAction { [weak self] _ in
-                self?.dismiss(animated: true, completion: onMoreControls)
-            }, for: .touchUpInside)
-            list.addArrangedSubview(button)
         }
     }
 
-    private func updateLabels(_ status: ParticipantStatus) {
-        guard let cell = labels[status.id] else { return }
-        cell.name.text = status.name + (status.isLocal ? L(" (you)") : "")
-        cell.name.accessibilityLabel = cell.name.text
-        cell.speaking.isHidden = !ParticipantAudioState(microphoneOn: status.microphoneOn, speaking: status.isSpeaking).speaking
-        cell.media.text = L("Mic %@ · Video %@", status.microphoneOn ? L("on") : L("off"), status.cameraOn ? L("on") : L("off")) +
-            (status.screenShareOn ? L(" · Sharing screen") : "")
+    private func configure(_ cell: ParticipantListCell, status: ParticipantStatus) -> Bool {
+        cell.configure(status, volume: volumeControls?.level(status.id), pinned: [status.videoKey, status.shareKey].compactMap { $0 }.contains { $0 == pinnedKey })
     }
 
-    private func volumeRow(for status: ParticipantStatus, controls: ParticipantVolumeControls) -> UIView {
-        let slider = UISlider()
-        slider.minimumValue = 0
-        slider.maximumValue = 2
-        slider.accessibilityLabel = L("Volume for %@", status.name)
-        slider.accessibilityIdentifier = "participant.volume." + status.id
-        let mute = UIButton(type: .system)
-        mute.accessibilityIdentifier = "participant.mute." + status.id
-        let percent = UILabel()
-        percent.font = .preferredFont(forTextStyle: .caption1)
-        percent.adjustsFontForContentSizeCategory = true
-        percent.textColor = .secondaryLabel
-        percent.isAccessibilityElement = false
-        percent.setContentCompressionResistancePriority(.required, for: .horizontal)
-        let display: (Double) -> Void = { [weak slider, weak mute, weak percent] value in
-            if let slider, !slider.isTracking { slider.value = Float(value) }
-            let text = value.formatted(.percent.precision(.fractionLength(0)))
-            percent?.text = text
-            slider?.accessibilityValue = text
-            mute?.setImage(UIImage(systemName: value == 0 ? "speaker.slash.fill" : "speaker.wave.2.fill"), for: .normal)
-            mute?.accessibilityLabel = value == 0 ? L("Unmute for me") : L("Mute for me")
+    func tableView(_ tableView: UITableView, didSelectRowAt indexPath: IndexPath) {
+        tableView.deselectRow(at: indexPath, animated: true)
+        switch source.itemIdentifier(for: indexPath) {
+        case .participant(let id):
+            guard let status = roster.participants[id] else { return }
+            searchBar.resignFirstResponder()
+            let controller = ParticipantDetailViewController(status: status)
+            controller.onPin = { [weak self] key in self?.onPin?(key) }
+            controller.onVolumeChange = { [weak self] in self?.updateVisibleCells() }
+            controller.onClose = { [weak self] in self?.close() }
+            detail = controller
+            updateDetail()
+            navigationController?.pushViewController(controller, animated: true)
+        case .automatic: onPin?(nil)
+        case .more:
+            guard let onMoreControls else { return }
+            dismiss(animated: true, completion: onMoreControls)
+        case nil: break
         }
-        display(controls.level(status.id))
-        slider.addAction(UIAction { [weak slider] _ in
-            guard let slider else { return }
-            let value = (Double(slider.value) * 20).rounded() / 20
-            controls.setLevel(value, status.id)
-            display(controls.level(status.id))
-        }, for: .valueChanged)
-        mute.addAction(UIAction { _ in
-            controls.setLevel(controls.level(status.id) == 0 ? 1 : 0, status.id)
-            display(controls.level(status.id))
-        }, for: .touchUpInside)
-        let row = UIStackView(arrangedSubviews: [mute, slider, percent])
-        row.spacing = 8
-        row.alignment = .center
-        NSLayoutConstraint.activate([
-            mute.widthAnchor.constraint(equalToConstant: 44),
-            mute.heightAnchor.constraint(equalToConstant: 44),
-            slider.heightAnchor.constraint(greaterThanOrEqualToConstant: 44)
-        ])
-        return row
     }
 
-    private func pinButton(_ title: String, key: String, action: @escaping (String?) -> Void) -> UIButton {
-        let button = UIButton(type: .system)
-        var configuration = UIButton.Configuration.tinted()
-        configuration.title = key == pinnedKey ? L("Unpin %@", title.lowercased()) : L("Pin %@", title.lowercased())
-        configuration.image = UIImage(systemName: key == pinnedKey ? "pin.slash" : "pin")
-        button.configuration = configuration
-        button.heightAnchor.constraint(greaterThanOrEqualToConstant: 44).isActive = true
-        button.titleLabel?.numberOfLines = 0
-        button.accessibilityLabel = configuration.title
-        button.addAction(UIAction { [weak self] _ in action(self?.pinnedKey == key ? nil : key) },
-                         for: .touchUpInside)
-        return button
+    private func updateDetail() {
+        guard let detail else { return }
+        detail.update(roster.participants[detail.participantID], pinnedKey: pinnedKey,
+            volumeControls: volumeControls, canPin: onPin != nil)
     }
 
     @objc private func close() {
         if let onClose { onClose() }
         else { dismiss(animated: true) }
+    }
+}
+
+private final class ParticipantListCell: UITableViewCell {
+    private let avatar = UILabel()
+    private let name = UILabel()
+    private let annotation = UILabel()
+    private let speaking = UIImageView(image: UIImage(systemName: "waveform"))
+    private let sharing = UIImageView(image: UIImage(systemName: "rectangle.on.rectangle"))
+    private let microphone = UIImageView()
+
+    override init(style: UITableViewCell.CellStyle, reuseIdentifier: String?) {
+        super.init(style: style, reuseIdentifier: reuseIdentifier)
+        backgroundColor = .systemBackground
+        accessoryType = .disclosureIndicator
+        avatar.backgroundColor = .tertiarySystemFill
+        avatar.textColor = .secondaryLabel
+        avatar.textAlignment = .center
+        avatar.font = UIFontMetrics(forTextStyle: .caption1).scaledFont(
+            for: .systemFont(ofSize: 12, weight: .medium), maximumPointSize: 18)
+        avatar.adjustsFontForContentSizeCategory = true
+        avatar.isAccessibilityElement = false
+        avatar.layer.cornerRadius = 18
+        avatar.clipsToBounds = true
+        name.font = .preferredFont(forTextStyle: .body)
+        name.adjustsFontForContentSizeCategory = true
+        name.numberOfLines = 0
+        annotation.font = .preferredFont(forTextStyle: .caption1)
+        annotation.adjustsFontForContentSizeCategory = true
+        annotation.textColor = .secondaryLabel
+        annotation.numberOfLines = 0
+        let identity = UIStackView(arrangedSubviews: [name, annotation])
+        identity.axis = .vertical
+        identity.spacing = 2
+        let indicators = UIStackView(arrangedSubviews: [speaking, sharing, microphone])
+        indicators.spacing = 6
+        for icon in [speaking, sharing, microphone] {
+            icon.contentMode = .scaleAspectFit
+            icon.tintColor = .secondaryLabel
+            let width = icon.widthAnchor.constraint(equalToConstant: 16)
+            width.priority = .init(999)
+            width.isActive = true
+            icon.heightAnchor.constraint(equalToConstant: 18).isActive = true
+        }
+        speaking.tintColor = .systemGreen
+        sharing.tintColor = .systemTeal
+        let row = UIStackView(arrangedSubviews: [avatar, identity, indicators])
+        row.spacing = 10
+        row.alignment = .center
+        row.translatesAutoresizingMaskIntoConstraints = false
+        contentView.addSubview(row)
+        NSLayoutConstraint.activate([
+            avatar.widthAnchor.constraint(equalToConstant: 36), avatar.heightAnchor.constraint(equalToConstant: 36),
+            row.leadingAnchor.constraint(equalTo: contentView.layoutMarginsGuide.leadingAnchor),
+            row.trailingAnchor.constraint(equalTo: contentView.layoutMarginsGuide.trailingAnchor),
+            row.topAnchor.constraint(equalTo: contentView.topAnchor, constant: 11),
+            row.bottomAnchor.constraint(equalTo: contentView.bottomAnchor, constant: -11),
+            contentView.heightAnchor.constraint(greaterThanOrEqualToConstant: 60)
+        ])
+        isAccessibilityElement = true
+        accessibilityTraits = [.button]
+    }
+    required init?(coder: NSCoder) { nil }
+
+    func configure(_ status: ParticipantStatus, volume: Double?, pinned: Bool) -> Bool {
+        let notes = [status.screenShareOn ? L("Sharing screen") : nil,
+                     status.volumeAnnotation(volume), pinned ? L("Pinned") : nil].compactMap { $0 }
+        let summary = notes.joined(separator: " · ")
+        let changedHeight = name.text != status.displayName || annotation.text != summary
+        name.text = status.displayName
+        avatar.text = status.initials
+        speaking.isHidden = !status.speaking
+        sharing.isHidden = !status.screenShareOn
+        microphone.image = UIImage(systemName: status.microphoneOn ? "mic" : "mic.slash")
+        annotation.text = summary
+        annotation.isHidden = notes.isEmpty
+        accessibilityIdentifier = "participant.row." + status.id
+        accessibilityLabel = status.displayName
+        accessibilityValue = ([status.mediaDescription, status.speaking ? L("Speaking") : nil] + notes).compactMap { $0 }.joined(separator: ", ")
+        accessibilityHint = L("Participant details")
+        return changedHeight
     }
 }

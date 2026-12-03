@@ -43,10 +43,11 @@ extension XCUIApplication {
 
     @discardableResult
     func waitForMeetingToolsToClose(file: StaticString = #filePath, line: UInt = #line) -> Bool {
-        let closed = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
-            !self.descendants(matching: .any).matching(identifier: "meeting.actions.list").firstMatch.exists &&
-            !self.descendants(matching: .any).matching(identifier: "meeting.view.list").firstMatch.exists
-        }, object: nil)
+        // Check both panels in one accessibility snapshot. Two serial full-tree
+        // queries can consume the wait budget even after dismissal has finished.
+        let panel = descendants(matching: .any).matching(NSPredicate(format: "identifier IN %@",
+            ["meeting.actions.list", "meeting.view.list"])).firstMatch
+        let closed = XCTNSPredicateExpectation(predicate: NSPredicate(format: "exists == false"), object: panel)
         guard XCTWaiter.wait(for: [closed], timeout: 8) == .completed else {
             XCTFail("The action panel did not finish dismissing.\n\(debugDescription)", file: file, line: line)
             return false

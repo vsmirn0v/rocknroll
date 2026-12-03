@@ -1189,6 +1189,17 @@
 "Unmute for me" = "Bunyikan untuk saya";
 "Volume for me" = "Volume untuk saya";
 "Search participants" = "Cari peserta";
+"%d of %d participants" = "%d dari %d peserta";
+"No participants found" = "Peserta tidak ditemukan";
+"Participant details" = "Detail peserta";
+"%@ for you" = "%@ untuk Anda";
+"Participant left the meeting" = "Peserta telah meninggalkan rapat";
+"Your microphone is controlled from the call toolbar." = "Mikrofon Anda dikontrol melalui bilah panggilan.";
+"Volume for you" = "Volume untuk Anda";
+"Only changes what you hear" = "Hanya mengubah suara yang Anda dengar";
+"Reset to 100%" = "Atur ulang ke 100%";
+"View screen" = "Lihat layar";
+"Sharing screen" = "Berbagi layar";
 "No matching participants" = "Tidak ada peserta yang cocok";
 "No one is speaking" = "Tidak ada yang sedang berbicara";
 "Clear search" = "Hapus pencarian";

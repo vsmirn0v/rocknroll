@@ -77,15 +77,34 @@ final class LocalizationUITests: XCTestCase {
         defer { XCUIDevice.shared.orientation = .portrait }
         for orientation: UIDeviceOrientation in [.portrait, .landscapeLeft, .portrait] {
             XCUIDevice.shared.orientation = orientation
-            for title in ["Выйти", "Включить микрофон", "Включить видео", "Транслировать экран", "Другие действия"] {
+            for title in ["Выйти", "Включить микрофон", "Включить видео", "Транслировать экран"] {
                 assertVisible(app.buttons[title], app: app)
             }
+            let view = app.buttons["call.view"], more = app.buttons["call.more"]
+            assertVisible(view, app: app)
+            assertVisible(more, app: app)
+            XCTAssertTrue(view.label.hasPrefix("Вид:"))
+            XCTAssertEqual(more.label, "Ещё")
         }
         app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "Музыканты")).firstMatch.tap()
-        XCTAssertTrue(app.navigationBars["Музыканты"].waitForExistence(timeout: 10))
-        XCTAssertTrue(app.staticTexts["Rock QA (вы)"].exists)
-        XCTAssertTrue(app.staticTexts["Микрофон выкл. · Видео выкл."].exists)
-        attach(app, "Russian participants")
+        XCTAssertTrue(app.navigationBars["Участники · 1"].waitForExistence(timeout: 10))
+        let search = app.searchFields["Поиск участников"]
+        assertVisible(search, app: app)
+        let ownRow = app.tables["Participant list"].cells["participant.row.local"]
+        assertVisible(ownRow, app: app)
+        XCTAssertEqual(ownRow.label, "Rock QA (вы)")
+        XCTAssertTrue((ownRow.value as? String ?? "").contains("Микрофон выкл. · Видео выкл."))
+        XCTAssertEqual(app.sliders.count, 0, "The roster should not expose listening sliders.")
+        search.tap()
+        search.typeText("rock")
+        XCTAssertTrue(ownRow.isHittable, "Name filtering must match the Latin display name in Russian UI.")
+        XCTAssertTrue(app.staticTexts["participant.search.results"].exists)
+        attach(app, "Russian searchable participants")
+        ownRow.tap()
+        XCTAssertTrue(app.staticTexts["Rock QA (вы)"].waitForExistence(timeout: 5))
+        XCTAssertFalse(app.sliders["participant.volume.local"].exists, "Your own row has no remote listening level.")
+        assertVisible(app.buttons["Готово"], app: app)
+        attach(app, "Russian participant details")
     }
 
     func testGuestConversationCaptionsFitLandscapeSafeAreaAndPortrait() {

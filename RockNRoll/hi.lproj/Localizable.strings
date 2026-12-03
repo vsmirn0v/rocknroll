@@ -1189,6 +1189,17 @@
 "Unmute for me" = "मेरे लिए अनम्यूट करें";
 "Volume for me" = "मेरे लिए वॉल्यूम";
 "Search participants" = "प्रतिभागियों को खोजें";
+"%d of %d participants" = "प्रतिभागी: %d / %d";
+"No participants found" = "कोई प्रतिभागी नहीं मिला";
+"Participant details" = "प्रतिभागी का विवरण";
+"%@ for you" = "आपके लिए %@";
+"Participant left the meeting" = "प्रतिभागी मीटिंग छोड़ चुके हैं";
+"Your microphone is controlled from the call toolbar." = "आपका माइक्रोफ़ोन कॉल टूलबार से नियंत्रित होता है।";
+"Volume for you" = "आपके लिए आवाज़ का स्तर";
+"Only changes what you hear" = "इससे केवल आपको सुनाई देने वाली आवाज़ बदलती है";
+"Reset to 100%" = "100% पर रीसेट करें";
+"View screen" = "स्क्रीन देखें";
+"Sharing screen" = "स्क्रीन शेयर हो रही है";
 "No matching participants" = "कोई मेल खाने वाला प्रतिभागी नहीं मिला";
 "No one is speaking" = "कोई नहीं बोल रहा है";
 "Clear search" = "खोज साफ़ करें";

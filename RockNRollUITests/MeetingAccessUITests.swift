@@ -19,11 +19,7 @@ final class MeetingAccessUITests: XCTestCase {
                 guard previous.exists && next.exists && view.exists && more.exists &&
                         next.isHittable && view.isHittable && more.isHittable &&
                         abs(view.frame.midY - more.frame.midY) < 1 else { return false }
-                if orientation.isLandscape {
-                    return abs(next.frame.midY - view.frame.midY) < 1 && next.frame.maxX + 7 <= view.frame.minX
-                }
-                // In portrait, View and More live in Deck 2 of the top header while gallery pagination sits above the bottom bar.
-                return view.frame.maxX <= more.frame.minX + 0.5 && next.frame.minY > view.frame.maxY
+                return abs(next.frame.midY - view.frame.midY) < 1 && next.frame.maxX + 7 <= view.frame.minX
             }
             XCTAssertEqual(XCTWaiter.wait(for: [XCTNSPredicateExpectation(predicate: aligned, object: nil)], timeout: 10), .completed)
             for button in [previous, next, view, more] {
@@ -64,6 +60,32 @@ final class MeetingAccessUITests: XCTestCase {
         XCTAssertTrue(app.buttons["meeting.view.receive.shares"].isSelected)
         app.buttons["meeting.view.done"].tap()
         attach("Guest direct More and View")
+    }
+
+    func testGalleryShareReturnReservesSpaceAndFocusedShareHasOnlyOnePin() {
+        let app = launch(guest: true)
+        defer { app.terminate(); XCUIDevice.shared.orientation = .portrait }
+        let pin = app.buttons["call.share.pin"]
+        XCTAssertTrue(pin.waitForExistence(timeout: 10))
+        XCTAssertTrue(pin.isHittable)
+        XCTAssertFalse(app.buttons["call.stage.presenter"].exists)
+        let view = app.buttons["call.view"], more = app.buttons["call.more"]
+        let focusedViewFrame = view.frame, focusedMoreFrame = more.frame
+        choose(app, "meeting.view.layout.gallery")
+        let returnToShare = app.buttons["call.shared-screen.return"]
+        XCTAssertTrue(returnToShare.waitForExistence(timeout: 5))
+        XCTAssertTrue(returnToShare.isHittable)
+        let tile = app.otherElements.matching(identifier: "camera-off.aram").firstMatch
+        XCTAssertTrue(tile.waitForExistence(timeout: 5))
+        XCTAssertGreaterThanOrEqual(tile.frame.minY, returnToShare.frame.maxY)
+        XCTAssertEqual(view.frame.minX, focusedViewFrame.minX, accuracy: 1)
+        XCTAssertEqual(more.frame.minX, focusedMoreFrame.minX, accuracy: 1)
+        attach("Gallery with a dedicated shared-screen return row")
+        returnToShare.tap()
+        XCTAssertTrue(pin.waitForExistence(timeout: 5))
+        XCTAssertFalse(returnToShare.exists)
+        XCTAssertFalse(app.buttons["call.stage.presenter"].exists)
+        attach("Shared screen with one bottom Pin and thumb-accessible View and More")
     }
 
     func testFocusedShareUsesWholeWindowForPinchAndRetainsZoomWhenControlsToggle() throws {

@@ -203,6 +203,12 @@ final class ConferenceMediaUITests: XCTestCase {
         app.launchArguments = ["-UIPreferredContentSizeCategoryName",
                                "UICTContentSizeCategoryAccessibilityXXXL"]
         app.launch()
+        let roster = app.tables["Participant list"]
+        XCTAssertTrue(roster.waitForExistence(timeout: 10))
+        let participant = app.descendants(matching: .any)["participant.row.remote"]
+        for _ in 0..<4 where !participant.isHittable { roster.swipeUp() }
+        XCTAssertTrue(participant.isHittable)
+        participant.tap()
         let pin = app.buttons["Pin video"]
         XCTAssertTrue(pin.waitForExistence(timeout: 10))
         let list = app.scrollViews.firstMatch
@@ -222,29 +228,41 @@ final class ConferenceMediaUITests: XCTestCase {
         let musicians = app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "Musicians")).firstMatch
         XCTAssertTrue(musicians.waitForExistence(timeout: 10))
         musicians.tap()
-        let list = app.scrollViews["Participant list"]
+        let list = app.tables["Participant list"]
         XCTAssertTrue(list.waitForExistence(timeout: 5))
         XCTAssertTrue(list.isHittable, "An accessible roster behind the stage is not a visible participant list.")
-        XCTAssertTrue(list.staticTexts["Aram"].isHittable)
-        XCTAssertTrue(list.staticTexts["Mic on · Video on"].exists)
-        XCTAssertTrue(list.staticTexts["Mic on · Video off · Sharing screen"].exists)
-        XCTAssertTrue(list.staticTexts["● Speaking"].exists)
-        app.buttons["Pin video"].tap()
-        XCTAssertTrue(app.buttons["Unpin video"].waitForExistence(timeout: 5))
-        app.buttons["Done"].tap()
-        XCTAssertFalse(list.exists)
-        XCTAssertTrue(app.buttons["Unpin Aram video"].waitForExistence(timeout: 5))
-        XCUIDevice.shared.orientation = .landscapeLeft
-        musicians.tap()
-        XCTAssertTrue(list.waitForExistence(timeout: 5))
-        for _ in 0..<3 where !list.staticTexts["Aram"].isHittable { list.swipeUp() }
-        XCTAssertTrue(list.staticTexts["Aram"].isHittable)
-        app.buttons["Return to automatic view"].tap()
-        XCTAssertTrue(app.buttons["Pin video"].waitForExistence(timeout: 5))
+        let aram = app.descendants(matching: .any)["participant.row.aram"]
+        let ani = app.descendants(matching: .any)["participant.row.ani"]
+        XCTAssertTrue(aram.isHittable)
+        XCTAssertTrue((aram.value as? String)?.contains("Mic on · Video off") == true)
+        XCTAssertTrue((ani.value as? String)?.contains("Sharing screen") == true)
+        XCTAssertTrue((aram.value as? String)?.contains("Speaking") == true)
+        ani.tap()
         app.buttons["Pin screen"].tap()
         XCTAssertTrue(app.buttons["Unpin screen"].waitForExistence(timeout: 5))
         app.buttons["Done"].tap()
-        XCTAssertTrue(app.buttons["Unpin Ani’s arrangement screen share"].waitForExistence(timeout: 5))
+        XCTAssertFalse(list.exists)
+        let sharePin = app.buttons["call.share.pin"]
+        XCTAssertTrue(sharePin.waitForExistence(timeout: 5))
+        XCTAssertTrue(sharePin.label.hasPrefix("Unpin "))
+        XCTAssertTrue(sharePin.label.contains("Ani’s arrangement"))
+        XCUIDevice.shared.orientation = .landscapeLeft
+        musicians.tap()
+        XCTAssertTrue(list.waitForExistence(timeout: 5))
+        for _ in 0..<3 where !aram.isHittable { list.swipeUp() }
+        XCTAssertTrue(aram.isHittable)
+        let automatic = app.descendants(matching: .any)["participant.automatic"]
+        for _ in 0..<3 where !automatic.isHittable { list.swipeUp() }
+        automatic.tap()
+        for _ in 0..<3 where !ani.isHittable { list.swipeDown() }
+        ani.tap()
+        XCTAssertTrue(app.buttons["Pin screen"].waitForExistence(timeout: 5))
+        app.buttons["Pin screen"].tap()
+        XCTAssertTrue(app.buttons["Unpin screen"].waitForExistence(timeout: 5))
+        app.buttons["Done"].tap()
+        XCTAssertTrue(sharePin.waitForExistence(timeout: 5))
+        XCTAssertTrue(sharePin.label.hasPrefix("Unpin "))
+        XCTAssertTrue(sharePin.label.contains("Ani’s arrangement"))
         attachScreenshot(of: app, named: "Native guest participant pin survives modal and rotation")
     }
 
@@ -373,8 +391,9 @@ final class ConferenceMediaUITests: XCTestCase {
         }
         let musicians = app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "Musicians")).firstMatch
         musicians.tap()
-        XCTAssertTrue(app.staticTexts["Rock QA (you)"].waitForExistence(timeout: 10))
-        XCTAssertTrue(app.staticTexts["Mic off · Video off"].exists)
+        let local = app.descendants(matching: .any)["participant.row.local"]
+        XCTAssertTrue(local.waitForExistence(timeout: 10))
+        XCTAssertTrue((local.value as? String)?.contains("Mic off · Video off") == true)
         app.buttons["Done"].tap()
         app.buttons["Chat"].tap()
         let mode = app.segmentedControls["Conversation mode"]
@@ -625,8 +644,8 @@ final class ConferenceMediaUITests: XCTestCase {
         XCUIDevice.shared.orientation = .portrait
         let musicians = app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "Musicians")).firstMatch
         musicians.tap()
-        XCTAssertTrue(app.staticTexts["Phone Guest QA (you)"].waitForExistence(timeout: 10))
-        XCTAssertTrue(app.buttons["More participant controls"].exists)
+        XCTAssertTrue(app.descendants(matching: .any).matching(NSPredicate(format: "label == %@", "Phone Guest QA (you)")).firstMatch.waitForExistence(timeout: 10))
+        XCTAssertTrue(app.descendants(matching: .any).matching(NSPredicate(format: "label == %@", "More participant controls")).firstMatch.exists)
         app.buttons["Done"].tap()
         let catchUp = app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "Chat")).firstMatch
         catchUp.tap()
@@ -667,7 +686,7 @@ final class ConferenceMediaUITests: XCTestCase {
             .firstMatch
         XCTAssertTrue(musicians.waitForExistence(timeout: 60))
         musicians.tap()
-        XCTAssertTrue(app.staticTexts["Browser Media QA"].waitForExistence(timeout: 30))
+        XCTAssertTrue(app.descendants(matching: .any).matching(NSPredicate(format: "label == %@", "Browser Media QA")).firstMatch.waitForExistence(timeout: 30))
     }
 
     func testGuestScreenShareViewModeFollowsLiveShare() throws {
@@ -988,10 +1007,12 @@ final class ConferenceMediaUITests: XCTestCase {
         XCTAssertNotEqual(zoom.value as? String, "100%")
         let musicians = app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "Musicians")).firstMatch
         musicians.tap()
-        XCTAssertTrue(app.staticTexts["Share QA"].exists)
-        XCTAssertTrue(app.staticTexts["Mic off · Video off · Sharing screen"].exists)
-        XCTAssertTrue(app.buttons["Return to automatic view"].exists)
-        app.buttons["Return to automatic view"].tap()
+        let sharingParticipant = app.descendants(matching: .any).matching(NSPredicate(format: "label == %@", "Share QA")).firstMatch
+        XCTAssertTrue(sharingParticipant.exists)
+        XCTAssertTrue((sharingParticipant.value as? String)?.contains("Mic off · Video off · Sharing screen") == true)
+        let automatic = app.descendants(matching: .any)["participant.automatic"]
+        XCTAssertTrue(automatic.exists)
+        automatic.tap()
         app.buttons["Done"].tap()
         attachScreenshot(of: app, named: "Rock all video and share")
         app.openMeetingMore(.view)
@@ -1018,9 +1039,11 @@ final class ConferenceMediaUITests: XCTestCase {
         XCTAssertTrue(app.staticTexts["2 musicians in this jam"].waitForExistence(timeout: 30))
         let musicians = app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "Musicians")).firstMatch
         musicians.tap()
-        XCTAssertTrue(app.staticTexts["Tone QA"].waitForExistence(timeout: 15))
+        let participant = app.descendants(matching: .any).matching(NSPredicate(format: "label == %@", "Tone QA")).firstMatch
+        XCTAssertTrue(participant.waitForExistence(timeout: 15))
         print("WAITING FOR SPEAKING TONE")
-        XCTAssertTrue(app.staticTexts["● Speaking"].waitForExistence(timeout: 45))
+        let speaking = XCTNSPredicateExpectation(predicate: NSPredicate(format: "value CONTAINS %@", "Speaking"), object: participant)
+        XCTAssertEqual(XCTWaiter.wait(for: [speaking], timeout: 45), .completed)
     }
 
     private func attachScreenshot(of app: XCUIApplication, named name: String) {
@@ -1078,7 +1101,7 @@ final class ConferenceMediaUITests: XCTestCase {
         app.launch()
         XCTAssertTrue(app.buttons["Leave"].waitForExistence(timeout: 45))
         app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "Musicians")).firstMatch.tap()
-        XCTAssertTrue(app.staticTexts["Rapid Switch QA (you)"].waitForExistence(timeout: 10))
+        XCTAssertTrue(app.descendants(matching: .any).matching(NSPredicate(format: "label == %@", "Rapid Switch QA (you)")).firstMatch.waitForExistence(timeout: 10))
         app.terminate()
 
         app.launchEnvironment.removeValue(forKey: "CONFERENCE_TEST_INVITE")

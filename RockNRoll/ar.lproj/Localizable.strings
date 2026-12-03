@@ -1189,6 +1189,17 @@
 "Unmute for me" = "إلغاء كتم الصوت لدي";
 "Volume for me" = "مستوى الصوت لدي";
 "Search participants" = "البحث عن مشاركين";
+"%d of %d participants" = "المشاركون: %d من %d";
+"No participants found" = "لم يتم العثور على مشاركين";
+"Participant details" = "تفاصيل المشارك";
+"%@ for you" = "%@ لديك";
+"Participant left the meeting" = "غادر المشارك الاجتماع";
+"Your microphone is controlled from the call toolbar." = "يمكنك التحكم في ميكروفونك من شريط المكالمة.";
+"Volume for you" = "مستوى الصوت لديك";
+"Only changes what you hear" = "يغيّر فقط ما تسمعه";
+"Reset to 100%" = "إعادة الضبط إلى 100%";
+"View screen" = "عرض الشاشة";
+"Sharing screen" = "مشاركة الشاشة";
 "No matching participants" = "لا يوجد مشاركون مطابقون";
 "No one is speaking" = "لا أحد يتحدث";
 "Clear search" = "مسح البحث";

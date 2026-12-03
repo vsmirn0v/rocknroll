@@ -525,7 +525,7 @@ private final class GuestCallFixtureViewController: UIViewController {
                 return
             }
             self.drawCheckerboardFrame(into: track)
-            self.call.render(snapshot: CallMediaSnapshot(participants: [
+            var participants = [
                 CallParticipant(id: "local", name: "Rock QA", isLocal: true,
                                 microphoneOn: false, cameraOn: false, screenShareOn: false,
                                 isSpeaking: false, videoTracks: []),
@@ -536,7 +536,16 @@ private final class GuestCallFixtureViewController: UIViewController {
                 CallParticipant(id: "aram", name: "Aram", isLocal: false,
                                 microphoneOn: true, cameraOn: false, screenShareOn: false,
                                 isSpeaking: true, videoTracks: [])
-            ]))
+            ]
+            if scenario == "gallery-many" {
+                // Keep the shared stream while providing enough stable identities to exercise paging.
+                participants += (0..<9).map { index in
+                    CallParticipant(id: "person-\(index)", name: "Participant \(index + 1)", isLocal: false,
+                                    microphoneOn: false, cameraOn: false, screenShareOn: false,
+                                    isSpeaking: false, videoTracks: [])
+                }
+            }
+            self.call.render(snapshot: CallMediaSnapshot(participants: participants))
             self.frameTimer = Timer.scheduledTimer(withTimeInterval: 0.1, repeats: true) { [weak self] _ in
                 MainActor.assumeIsolated {
                     guard let self, let track = self.shareTrack else { return }

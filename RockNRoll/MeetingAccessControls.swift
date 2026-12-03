@@ -137,7 +137,10 @@ final class MeetingAccessControls: UIView {
             return CGSize(width: min(availableWidth, CGFloat(count) * 44 + 8), height: 44)
         }
         let extras = snapWidth + textWidth + scaleWidth + pinWidth
-        return CGSize(width: min(max(88 + extras, availableWidth), 88 + extras), height: 48)
+        let width = min(88 + extras, max(88, availableWidth))
+        let slots = max(2, floor(width / 44))
+        let rows: CGFloat = 88 + extras > width ? 1 + ceil((extras / 44) / slots) : 1
+        return CGSize(width: width, height: rows > 1 ? 44 * rows : 48)
     }
     override init(frame: CGRect) {
         super.init(frame: frame)
@@ -239,6 +242,23 @@ final class MeetingAccessControls: UIView {
         divider.isHidden = false
         controls.accessibilityElements = nil
         let leading = snapWidth + textWidth + scaleWidth + pinWidth
+        if leading + 88 > bounds.width {
+            // A narrow fold pane retains all actions without shrinking their touch targets.
+            let extras = [snapButton, textButton, scaleButton, pinButton].compactMap { $0 }.filter { !$0.isHidden }
+            let slots = max(2, Int(bounds.width / 44))
+            for (index, button) in extras.enumerated() {
+                let column = index % slots
+                let x = rtl ? bounds.width - CGFloat(column + 1) * 44 : CGFloat(column) * 44
+                button.frame = CGRect(x: x, y: CGFloat(index / slots) * 44, width: 44, height: 44)
+            }
+            let y = max(0, bounds.height - 44)
+            viewButton.frame = CGRect(x: rtl ? 44 : bounds.width - 88, y: y, width: 44, height: 44)
+            moreButton.frame = CGRect(x: rtl ? 0 : bounds.width - 44, y: y, width: 44, height: 44)
+            divider.frame = CGRect(x: rtl ? 44 : bounds.width - 44, y: y + 10, width: 1, height: 24)
+            reminderIndicator.frame = CGRect(x: rtl ? 7 : 31, y: 10, width: 6, height: 6)
+            controls.accessibilityElements = extras + [viewButton, moreButton]
+            return
+        }
         let viewW = max(44, bounds.width - 44 - leading)
         if rtl {
             moreButton.frame = CGRect(x: 0, y: 0, width: 44, height: bounds.height)
@@ -273,6 +293,7 @@ struct MeetingAccessGeometry {
     let combinedShareDock: Bool
     let detachedSharePill: Bool
     static func availableAccessWidth(base: CallPresentationGeometry, gallery: Bool) -> CGFloat {
+        if let fold = base.fold { return fold.second.width }
         let width = gallery || base.rail ? base.stage.width : base.toolbar.width
         return max(88, width - (gallery ? 160 : 0))
     }
@@ -291,7 +312,7 @@ struct MeetingAccessGeometry {
         } else if detachedSharePill {
             toolbar = base.toolbar
             let width = min(accessSize.width, safe.width)
-            access = CGRect(x: floor(safe.midX - width / 2), y: base.toolbar.minY - accessSize.height - 8,
+            access = CGRect(x: isRightToLeft ? base.stage.minX : base.stage.maxX - width, y: base.toolbar.minY - accessSize.height - 8,
                 width: width, height: accessSize.height)
             pagination = .zero
             stage = CGRect(x: base.stage.minX, y: base.stage.minY, width: base.stage.width,

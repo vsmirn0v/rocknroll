@@ -41,26 +41,72 @@ final class MeetingPresentationUITests: XCTestCase {
         XCTAssertEqual(audio.value as? String, "Meeting sound on")
 
         tapHeaderAction(app, "Musicians, 12")
+        let list = app.tables["Participant list"]
+        XCTAssertTrue(list.waitForExistence(timeout: 5))
+        XCTAssertEqual(app.sliders.matching(NSPredicate(format: "identifier BEGINSWITH 'participant.volume.'")).count, 0,
+            "The participant list should not be filled with volume sliders")
+        let rosterImage = XCTAttachment(screenshot: app.screenshot())
+        rosterImage.name = "Compact searchable participant list"
+        rosterImage.lifetime = .keepAlways
+        add(rosterImage)
+        app.descendants(matching: .any)["participant.row.person-0"].tap()
         let first = app.sliders["participant.volume.person-0"]
         let second = app.sliders["participant.volume.person-1"]
         XCTAssertTrue(first.waitForExistence(timeout: 5))
-        let thumb = first.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5))
-        let target = first.coordinate(withNormalizedOffset: CGVector(dx: 0.75, dy: 0.5))
-        thumb.press(forDuration: 0.1, thenDragTo: target)
+        first.adjust(toNormalizedSliderPosition: 0.75)
         let boosted = try XCTUnwrap(first.value as? String)
         let participantPercent = try XCTUnwrap(Int(boosted.replacingOccurrences(of: "%", with: "")))
         XCTAssertTrue((135...165).contains(participantPercent), "Dragging the participant slider displayed \(boosted)")
-        XCTAssertEqual(second.value as? String, "100%")
         app.buttons["participant.mute.person-0"].tap()
         XCTAssertEqual(first.value as? String, "0%")
-        XCTAssertFalse(app.sliders["participant.volume.person-3"].exists)
         let people = XCTAttachment(screenshot: app.screenshot())
-        people.name = "Participant volumes"
+        people.name = "Participant listening preferences"
         people.lifetime = .keepAlways
         add(people)
+        app.navigationBars.buttons["Participants"].tap()
+        XCTAssertTrue((app.descendants(matching: .any)["participant.row.person-0"].value as? String)?.contains("Muted for you") == true)
+        app.descendants(matching: .any)["participant.row.person-1"].tap()
+        XCTAssertTrue(second.waitForExistence(timeout: 5))
+        XCTAssertEqual(second.value as? String, "100%")
+        app.navigationBars.buttons["Participants"].tap()
+        app.descendants(matching: .any)["participant.row.person-3"].tap()
+        XCTAssertFalse(app.sliders["participant.volume.person-3"].exists)
         app.buttons["Done"].tap()
         tapHeaderAction(app, "Musicians, 12")
+        app.descendants(matching: .any)["participant.row.person-0"].tap()
         XCTAssertEqual(first.value as? String, "0%")
+    }
+
+    func testParticipantSearchPreservesQueryThroughDetailsAndClearsEmptyResults() {
+        let app = XCUIApplication(bundleIdentifier: "dev.vsmirn0v.conferenceguest")
+        app.launchEnvironment["CONFERENCE_TEST_UI_FIXTURE"] = "meeting-gallery"
+        app.launchArguments = ["-AppleLanguages", "(en)", "-AppleLocale", "en_US", "-automaticallyHideMeetingControls", "NO"]
+        app.launch()
+        defer { app.terminate() }
+        tapHeaderAction(app, "Musicians, 12")
+        let search = app.searchFields["Search participants"]
+        XCTAssertTrue(search.waitForExistence(timeout: 5))
+        search.tap()
+        search.typeText("MOR  alex")
+        let match = app.descendants(matching: .any)["participant.row.person-6"]
+        XCTAssertTrue(match.waitForExistence(timeout: 5))
+        XCTAssertFalse(app.descendants(matching: .any)["participant.row.person-0"].exists)
+        XCTAssertEqual(app.staticTexts["participant.search.results"].label, "1 of 12 participants")
+        let searchImage = XCTAttachment(screenshot: app.screenshot())
+        searchImage.name = "Participant search by partial name tokens"
+        searchImage.lifetime = .keepAlways
+        add(searchImage)
+        match.tap()
+        XCTAssertTrue(app.sliders["participant.volume.person-6"].waitForExistence(timeout: 5))
+        app.navigationBars.buttons["Participants"].tap()
+        XCTAssertEqual(search.value as? String, "MOR  alex")
+        search.tap()
+        search.buttons["Clear text"].tap()
+        search.typeText("nonexistent participant")
+        XCTAssertTrue(app.staticTexts["No participants found"].waitForExistence(timeout: 5))
+        search.buttons["Clear text"].tap()
+        XCTAssertTrue(app.descendants(matching: .any)["participant.row.person-0"].waitForExistence(timeout: 5))
+        XCTAssertFalse(app.staticTexts["participant.search.results"].exists)
     }
 
     func testLiveGuestButtonsRespondBeforeFirstRotationAndAfterReturningToPortrait() throws {
