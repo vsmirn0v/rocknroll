@@ -2,6 +2,18 @@
   "schemaVersion": 1,
   "mac": [
     {
+      "build": 184,
+      "version": "0.3.0",
+      "channel": "beta",
+      "date": "2026-12-03",
+      "commit": "903d156f",
+      "items": [
+        "Improve background/foreground media recovery and ICE fallback",
+        "Eliminate O(N^2) semanticFingerprint recomputation in CalendarMeetingStore",
+        "Publish Mac beta 0.3.0 (183)"
+      ]
+    },
+    {
       "build": 183,
       "version": "0.3.0",
       "channel": "beta",
