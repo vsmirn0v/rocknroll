@@ -193,6 +193,19 @@ public final class NativeGuestEngine {
     private var ping: Task<Void, Never>?
     private var closing = false
     private var cleanupSucceeded = false
+    private var lastInvitation: GuestInvitation?
+    private var lastPreparedRoom: GuestPreparedRoom?
+    private var lastPublishConfig: (codec: String, useCamera: Bool)?
+    private var lastScreenShareCodec: String?
+    private var lastScreenShareProfile: GuestVideoProfile?
+    private var softRecoveryTask: Task<Void, Never>?
+    private var softRecoveryWaiters: [UUID: CheckedContinuation<Void, Error>] = [:]
+    private var retiringSubscriber: GuestPeer?
+    private var retiringPublisher: GuestPeer?
+    private var retiringDrainTask: Task<Void, Never>?
+    private var consecutiveSoftRecoveries = 0
+    private var lastSoftRecoveryCompletedUptime: TimeInterval?
+    private var pruneRemoteStateOnNextRTCJoin = false
     private var camera: (any GuestCameraCapture)?
     private var cameraStop: Task<Bool, Never>?
     private var cameraPublication = false
@@ -256,6 +269,9 @@ public final class NativeGuestEngine {
     var featureRequestForTesting: ((String, [String: Any], String?) async throws -> [String: Any])?
     var featureNotifyForTesting: ((String, [String: Any]) async throws -> Void)?
     var joinForTesting: ((GuestInvitation, String?) async throws -> Void)?
+    var softRecoveryEnabledForTesting = true
+    var prepareRoomForTesting: ((GuestInvitation, String?, Bool) async throws -> GuestPreparedRoom)?
+    var makeTransportForTesting: ((URL, String, URL, [String: String]) -> GuestTransport)?
 #endif
 
     init(label: String, systemAudio: (any GuestMeetingAudio)? = nil, icePolicy: GuestICEPolicy = .automatic, verifyReceivedPixels: Bool = true) {
@@ -287,76 +303,24 @@ public final class NativeGuestEngine {
         }
 #endif
         LKRTCInitializeSSL()
+        lastInvitation = invitation
         let connectBudget: TimeInterval = isRecovery ? 7 : 15
         let joinBudget: TimeInterval = 10
-        let tlsDelegate = SiteTLSDelegate(preferredOrigin: invitation.origin, lookup: SiteClientIdentityRegistry.shared)
-        let httpSession = SiteTLSDelegate.makeEphemeralSession(
-            preferredOrigin: invitation.origin,
-            lookup: SiteClientIdentityRegistry.shared,
-            timeout: connectBudget
-        )
-        defer { httpSession.finishTasksAndInvalidate() }
-        let bootstrap = GuestBootstrap(session: httpSession, useBoundedHTTP: true)
-        var creds = await SiteAuthCoordinator.shared.validCredentials(for: invitation.origin, engine: .guest)
-        try checkActive()
         let cachedURL = isRecovery ? cachedServerURL : nil
-        let prepared: GuestPreparedRoom
-        do {
-            prepared = try await bootstrap.prepare(
-                invitation,
-                participantName: label,
-                supportedFeatures: Self.supportedFeatures,
-                sessionID: sessionID,
-                jazzToken: creds?.accessToken,
-                authHeaders: creds?.httpHeaders(for: invitation.origin, engine: .guest) ?? [:],
-                cachedServerURL: cachedURL
-            )
-        } catch GuestBootstrapError.httpStatus(let code) where (code == 401 || code == 403) && creds != nil {
-            let refreshed = await SiteAuthCoordinator.shared.validCredentials(for: invitation.origin, engine: .guest, forceRefresh: true)
-            try checkActive()
-            if let refreshed, refreshed != creds {
-                creds = refreshed
-                do {
-                    prepared = try await bootstrap.prepare(
-                        invitation,
-                        participantName: label,
-                        supportedFeatures: Self.supportedFeatures,
-                        sessionID: sessionID,
-                        jazzToken: refreshed.accessToken,
-                        authHeaders: refreshed.httpHeaders(for: invitation.origin, engine: .guest),
-                        cachedServerURL: cachedURL
-                    )
-                } catch GuestBootstrapError.httpStatus(let innerCode) where innerCode == 401 || innerCode == 403 {
-                    // Graceful fallback: stale corporate token must not block public guest links.
-                    creds = nil
-                    prepared = try await bootstrap.prepare(
-                        invitation,
-                        participantName: label,
-                        supportedFeatures: Self.supportedFeatures,
-                        sessionID: sessionID,
-                        cachedServerURL: cachedURL
-                    )
-                }
-            } else {
-                creds = nil
-                prepared = try await bootstrap.prepare(
-                    invitation,
-                    participantName: label,
-                    supportedFeatures: Self.supportedFeatures,
-                    sessionID: sessionID,
-                    cachedServerURL: cachedURL
-                )
-            }
-        }
-        discoveredServerURL = prepared.serverURL
+        let (prepared, creds, tlsDelegate) = try await prepareRoom(
+            invitation: invitation,
+            sessionID: sessionID,
+            cachedServerURL: cachedURL,
+            budget: connectBudget
+        )
         try checkActive()
-        let wsHeaders = creds?.httpHeaders(for: prepared.connectorURL, engine: .guest) ?? [:]
-        let transport = GuestTransport(
+        let transport = makeSignalingTransport(
             url: prepared.connectorURL,
             roomID: prepared.roomID,
             origin: invitation.origin,
             tlsDelegate: tlsDelegate,
-            additionalHeaders: wsHeaders
+            creds: creds,
+            includeAuth: true
         )
         self.transport = transport
         // Peer creation awaits WebRTC; a leave during it closes what was made.
@@ -366,80 +330,19 @@ public final class NativeGuestEngine {
         let publisher = try await makePeer(.publisher)
         guard !closing else { publisher.close(); throw CancellationError() }
         self.publisher = publisher
-        if scheduleTCPRelay != nil || icePolicy == .tcpRelay {
-            peerTransportObservers = [observeTransport(subscriber), observeTransport(publisher)]
-        } else if systemAudio != nil {
-            peerTransportObservers = [observeTransport(subscriber)]
-        }
-        reader = Task { [weak self] in
-            for await event in transport.events {
-                guard let self, !closing, !Task.isCancelled else { break }
-                do { try await receive(event) }
-                catch { recordFailure(error); break }
-            }
-            if let self, !closing, !Task.isCancelled {
-                recordFailure(await transport.terminalError ?? GuestTransportError.closed)
-            }
-        }
+        installPeerTransportObservers(subscriber: subscriber, publisher: publisher)
+        reader = startReader(on: transport)
         try await transport.connect(timeout: connectBudget)
         try checkActive()
         probeLog("transport-open", ["client": probeClient, "nativeMacOS": true, "resumingSession": sessionID != nil])
         joinAttempted = true
-        do {
-            let response = try await transport.request(event: "join", payload: prepared.joinPayload, timeout: connectBudget)
-            try checkActive()
-            if let payload = response["payload"] as? [String: Any], payload["participant"] != nil {
-                try await receive(["event": "joined", "payload": payload])
-            }
-        } catch GuestTransportError.server(let code) where code == "JOINED_TO_LOBBY" {
-            try checkActive()
-            if !lobbyState.inLobby {
-                lobbyState.inLobby = true
-                onLobbyChange?(lobbyState)
-            }
-            probeLog("guest-lobby-entered", ["client": probeClient])
-        } catch GuestTransportError.server(let code) where prepared.joinPayload["jazzToken"] != nil &&
-            ["FORBIDDEN", "UNAUTHORIZED", "TOKEN_INVALID", "INVALID_TOKEN"].contains(code.uppercased()) {
-            try checkActive()
-            reader?.cancel(); reader = nil
-            await transport.close(graceTimeout: 0.15)
-            failure = nil
-            let anonTransport = GuestTransport(
-                url: prepared.connectorURL,
-                roomID: prepared.roomID,
-                origin: invitation.origin,
-                tlsDelegate: tlsDelegate
-            )
-            self.transport = anonTransport
-            reader = Task { [weak self] in
-                for await event in anonTransport.events {
-                    guard let self, !closing, !Task.isCancelled else { break }
-                    do { try await receive(event) }
-                    catch { recordFailure(error); break }
-                }
-                if let self, !closing, !Task.isCancelled {
-                    recordFailure(await anonTransport.terminalError ?? GuestTransportError.closed)
-                }
-            }
-            try await anonTransport.connect(timeout: connectBudget)
-            try checkActive()
-            var anonPayload = prepared.joinPayload
-            anonPayload.removeValue(forKey: "jazzToken")
-            do {
-                let response = try await anonTransport.request(event: "join", payload: anonPayload, timeout: connectBudget)
-                try checkActive()
-                if let payload = response["payload"] as? [String: Any], payload["participant"] != nil {
-                    try await receive(["event": "joined", "payload": payload])
-                }
-            } catch GuestTransportError.server(let retryCode) where retryCode == "JOINED_TO_LOBBY" {
-                try checkActive()
-                if !lobbyState.inLobby {
-                    lobbyState.inLobby = true
-                    onLobbyChange?(lobbyState)
-                }
-                probeLog("guest-lobby-entered", ["client": probeClient])
-            }
-        }
+        try await performJoinRPC(
+            on: transport,
+            prepared: prepared,
+            invitation: invitation,
+            tlsDelegate: tlsDelegate,
+            timeout: connectBudget
+        )
         let lobbyDeadline = ProcessInfo.processInfo.systemUptime + 1800
         var nonLobbyDeadline: TimeInterval? = lobbyState.inLobby ? nil : (ProcessInfo.processInfo.systemUptime + joinBudget)
         while true {
@@ -460,6 +363,203 @@ public final class NativeGuestEngine {
         }
     }
 
+    private func installPeerTransportObservers(subscriber: GuestPeer, publisher: GuestPeer) {
+        peerTransportObservers.forEach { $0.cancel() }
+        if scheduleTCPRelay != nil || icePolicy == .tcpRelay {
+            peerTransportObservers = [observeTransport(subscriber), observeTransport(publisher)]
+        } else if systemAudio != nil {
+            peerTransportObservers = [observeTransport(subscriber)]
+        } else {
+            peerTransportObservers = []
+        }
+    }
+
+    private func prepareRoom(
+        invitation: GuestInvitation,
+        sessionID: String?,
+        cachedServerURL: URL?,
+        budget: TimeInterval
+    ) async throws -> (prepared: GuestPreparedRoom, creds: ResolvedSiteCredentials?, tlsDelegate: SiteTLSDelegate) {
+        let tlsDelegate = SiteTLSDelegate(preferredOrigin: invitation.origin, lookup: SiteClientIdentityRegistry.shared)
+#if DEBUG
+        if let prepareRoomForTesting {
+            let prepared = try await prepareRoomForTesting(invitation, sessionID, cachedServerURL != nil)
+            discoveredServerURL = prepared.serverURL
+            lastPreparedRoom = prepared
+            return (prepared, nil, tlsDelegate)
+        }
+#endif
+        let httpSession = SiteTLSDelegate.makeEphemeralSession(
+            preferredOrigin: invitation.origin,
+            lookup: SiteClientIdentityRegistry.shared,
+            timeout: budget
+        )
+        defer { httpSession.finishTasksAndInvalidate() }
+        let bootstrap = GuestBootstrap(session: httpSession, useBoundedHTTP: true)
+        var creds = await SiteAuthCoordinator.shared.validCredentials(for: invitation.origin, engine: .guest)
+        try checkActive()
+        let prepared: GuestPreparedRoom
+        do {
+            prepared = try await bootstrap.prepare(
+                invitation,
+                participantName: label,
+                supportedFeatures: Self.supportedFeatures,
+                sessionID: sessionID,
+                jazzToken: creds?.accessToken,
+                authHeaders: creds?.httpHeaders(for: invitation.origin, engine: .guest) ?? [:],
+                cachedServerURL: cachedServerURL
+            )
+        } catch GuestBootstrapError.httpStatus(let code) where (code == 401 || code == 403) && creds != nil {
+            let refreshed = await SiteAuthCoordinator.shared.validCredentials(for: invitation.origin, engine: .guest, forceRefresh: true)
+            try checkActive()
+            if let refreshed, refreshed != creds {
+                creds = refreshed
+                do {
+                    prepared = try await bootstrap.prepare(
+                        invitation,
+                        participantName: label,
+                        supportedFeatures: Self.supportedFeatures,
+                        sessionID: sessionID,
+                        jazzToken: refreshed.accessToken,
+                        authHeaders: refreshed.httpHeaders(for: invitation.origin, engine: .guest),
+                        cachedServerURL: cachedServerURL
+                    )
+                } catch GuestBootstrapError.httpStatus(let innerCode) where innerCode == 401 || innerCode == 403 {
+                    // Graceful fallback: stale corporate token must not block public guest links.
+                    creds = nil
+                    prepared = try await bootstrap.prepare(
+                        invitation,
+                        participantName: label,
+                        supportedFeatures: Self.supportedFeatures,
+                        sessionID: sessionID,
+                        cachedServerURL: cachedServerURL
+                    )
+                }
+            } else {
+                creds = nil
+                prepared = try await bootstrap.prepare(
+                    invitation,
+                    participantName: label,
+                    supportedFeatures: Self.supportedFeatures,
+                    sessionID: sessionID,
+                    cachedServerURL: cachedServerURL
+                )
+            }
+        }
+        discoveredServerURL = prepared.serverURL
+        lastPreparedRoom = prepared
+        return (prepared, creds, tlsDelegate)
+    }
+
+    private func makeSignalingTransport(
+        url: URL,
+        roomID: String,
+        origin: URL,
+        tlsDelegate: SiteTLSDelegate,
+        creds: ResolvedSiteCredentials?,
+        includeAuth: Bool
+    ) -> GuestTransport {
+        let wsHeaders = includeAuth ? (creds?.httpHeaders(for: url, engine: .guest) ?? [:]) : [:]
+#if DEBUG
+        if let makeTransportForTesting {
+            return makeTransportForTesting(url, roomID, origin, wsHeaders)
+        }
+#endif
+        return GuestTransport(
+            url: url,
+            roomID: roomID,
+            origin: origin,
+            tlsDelegate: tlsDelegate,
+            additionalHeaders: wsHeaders
+        )
+    }
+
+    private func startReader(on transport: GuestTransport) -> Task<Void, Never> {
+        Task { [weak self] in
+            for await event in transport.events {
+                guard let self, !closing, !Task.isCancelled else { break }
+                guard self.transport === transport else { break }
+                do { try await receive(event) }
+                catch {
+                    if self.transport === transport {
+                        handleSignalingFailure(error)
+                    }
+                    break
+                }
+            }
+            if let self, !closing, !Task.isCancelled, self.transport === transport {
+                handleSignalingFailure(await transport.terminalError ?? GuestTransportError.closed)
+            }
+        }
+    }
+
+    private func performJoinRPC(
+        on transport: GuestTransport,
+        prepared: GuestPreparedRoom,
+        invitation: GuestInvitation,
+        tlsDelegate: SiteTLSDelegate,
+        timeout: TimeInterval
+    ) async throws {
+        do {
+            let response = try await transport.request(event: "join", payload: prepared.joinPayload, timeout: timeout)
+            try checkActive()
+            if let payload = response["payload"] as? [String: Any], payload["participant"] != nil {
+                try await receive(["event": "joined", "payload": payload])
+            }
+        } catch GuestTransportError.server(let code) where code == "JOINED_TO_LOBBY" {
+            try checkActive()
+            if !lobbyState.inLobby {
+                lobbyState.inLobby = true
+                onLobbyChange?(lobbyState)
+            }
+            probeLog("guest-lobby-entered", ["client": probeClient])
+        } catch GuestTransportError.server(let code) where prepared.joinPayload["jazzToken"] != nil &&
+            ["FORBIDDEN", "UNAUTHORIZED", "TOKEN_INVALID", "INVALID_TOKEN"].contains(code.uppercased()) {
+            try checkActive()
+            reader?.cancel(); reader = nil
+            await transport.close(graceTimeout: 0.15)
+            failure = nil
+            let anonTransport = makeSignalingTransport(
+                url: prepared.connectorURL,
+                roomID: prepared.roomID,
+                origin: invitation.origin,
+                tlsDelegate: tlsDelegate,
+                creds: nil,
+                includeAuth: false
+            )
+            self.transport = anonTransport
+            reader = startReader(on: anonTransport)
+            try await anonTransport.connect(timeout: timeout)
+            try checkActive()
+            var anonPayload = prepared.joinPayload
+            anonPayload.removeValue(forKey: "jazzToken")
+            lastPreparedRoom = GuestPreparedRoom(
+                invitation: prepared.invitation,
+                serverURL: prepared.serverURL,
+                connectorURL: prepared.connectorURL,
+                roomID: prepared.roomID,
+                password: prepared.password,
+                joinPayload: anonPayload,
+                roomTitle: prepared.roomTitle,
+                roomType: prepared.roomType
+            )
+            do {
+                let response = try await anonTransport.request(event: "join", payload: anonPayload, timeout: timeout)
+                try checkActive()
+                if let payload = response["payload"] as? [String: Any], payload["participant"] != nil {
+                    try await receive(["event": "joined", "payload": payload])
+                }
+            } catch GuestTransportError.server(let retryCode) where retryCode == "JOINED_TO_LOBBY" {
+                try checkActive()
+                if !lobbyState.inLobby {
+                    lobbyState.inLobby = true
+                    onLobbyChange?(lobbyState)
+                }
+                probeLog("guest-lobby-entered", ["client": probeClient])
+            }
+        }
+    }
+
     private func makePeer(_ target: GuestPeerTarget) async throws -> GuestPeer {
         let peer = try await GuestPeer(target: target, factory: factory, physicalAudio: systemAudio != nil, icePolicy: tcpRelayTargets.contains(target) ? .tcpRelay : icePolicy, verifyReceivedPixels: verifyReceivedPixels,
             startupPlaybackGain: startupPlaybackGain)
@@ -467,8 +567,10 @@ public final class NativeGuestEngine {
         if target == .subscriber {
             peer.onInitialStall = { [weak self] in self?.reportSubscriberStartupStall() }
         }
-        peer.sendCandidate = { [weak self] value in
-            guard let self, !closing else { throw GuestPeerError.closed }
+        peer.sendCandidate = { [weak self, weak peer] value in
+            guard let self, let peer, !closing, (peer.target == .subscriber ? subscriber : publisher) === peer else {
+                throw GuestPeerError.closed
+            }
             try await media(["method": "rtc:ice", "rtcIceCandidates": [value]])
         }
         peer.onICEPathFailure = { [weak self, weak peer] in
@@ -613,6 +715,14 @@ public final class NativeGuestEngine {
             localIdentity = identity; rtcJoined = true
             screenCodecs = Set(((join["room"] as? [String: Any])?["enabledCodecs"] as? [[String: Any]] ?? [])
                 .compactMap { ($0["mime"] as? String)?.lowercased() })
+            if pruneRemoteStateOnNextRTCJoin {
+                pruneRemoteStateOnNextRTCJoin = false
+                remoteVideoMetadata.removeAll()
+                remoteTracks.removeAll()
+                remoteParticipantIdentities.removeAll()
+                connectedRemoteParticipants.removeAll()
+                remoteTrackIDs.removeAll()
+            }
             meetingFeatures.updateRTC([participant]); meetingFeatures.setConnected(joined)
             try await updateParticipants(join["otherParticipants"] as? [[String: Any]] ?? [])
             startPing(interval: (join["pingInterval"] as? NSNumber)?.doubleValue ?? 5,
@@ -860,6 +970,7 @@ public final class NativeGuestEngine {
         if localMuteIntent[false] == nil { localMuteIntent[false] = audioMuted }
         if localMuteIntent[true] == nil { localMuteIntent[true] = videoMuted }
         cameraPublication = useCamera
+        lastPublishConfig = (codec: codec, useCamera: useCamera)
         // A muted join can always receive. Register only publication kinds the
         // room permits; unmuted requests still fail clearly when prohibited.
         for (video, muted) in [(false, audioMuted), (true, videoMuted)] {
@@ -868,10 +979,31 @@ public final class NativeGuestEngine {
             }
         }
         if let systemAudio, !(await systemAudio.setMicrophoneMuted(true)) { throw GuestEngineError.disconnected }
+        try await publishTracks(
+            on: publisher,
+            codec: codec,
+            useCamera: useCamera,
+            existingCameraSource: nil,
+            retiringPublisher: nil,
+            waitForSoftRecovery: true
+        )
+    }
+
+    private func publishTracks(
+        on publisher: GuestPeer,
+        codec: String,
+        useCamera: Bool,
+        existingCameraSource: LKRTCVideoSource?,
+        retiringPublisher: GuestPeer?,
+        waitForSoftRecovery: Bool
+    ) async throws {
         if mediaPermissions.canShareMicrophone {
             let cid = UUID().uuidString.lowercased()
             // Returned disabled: it never sends until an unmute enables it.
             let audio = try await publisher.prepareAudio(cid: cid, profile: systemAudio?.profile ?? .speech)
+            if let oldTrack = retiringPublisher?.localAudioTrack {
+                systemAudio?.unregisterMicrophoneTrack(oldTrack)
+            }
             systemAudio?.registerMicrophoneTrack(audio)
             try requirePermission(video: false)
             let info = try await register(["cid": cid, "type": "AUDIO", "source": "MICROPHONE", "muted": true])
@@ -890,8 +1022,13 @@ public final class NativeGuestEngine {
                 profile = screen; publicationSource = "SCREEN_SHARE"
             }
 #endif
-            let video = try await publisher.prepareVideo(cid: cid, profile: profile, screenCast: publicationSource == "SCREEN_SHARE",
-                                                        enabled: false)
+            let video = try await publisher.prepareVideo(
+                cid: cid,
+                profile: profile,
+                screenCast: publicationSource == "SCREEN_SHARE",
+                enabled: false,
+                existingSource: existingCameraSource
+            )
             try requirePermission(video: true)
             let info = try await register(["cid": cid, "type": "VIDEO", "source": publicationSource, "muted": true,
                 "width": profile.width, "height": profile.height, "layers": [profile.layer],
@@ -909,14 +1046,23 @@ public final class NativeGuestEngine {
             try await publisher.attach(video, codec: codec)
             try await publisher.setMuted(true, video: true)
         }
+        if let retiringPublisher {
+            await retiringPublisher.closeAndDrain(timeout: 0.5)
+            if self.retiringPublisher === retiringPublisher { self.retiringPublisher = nil }
+        }
         guard !published.isEmpty else { return }
         try await media(["method": "rtc:offer", "description": try await publisher.makeOffer()])
         try await publisher.didSendDescription()
         try checkActive()
         // Registration starts muted; the video-unmute path alone starts the
         // synthetic generator or physical camera after permission checks.
-        if published["audio"] != nil { try await mute(localMuteIntent[false] ?? true, video: false) }
-        if published["video"] != nil { try await mute(localMuteIntent[true] ?? true, video: true) }
+        if published["audio"] != nil {
+            try await mute(localMuteIntent[false] ?? true, video: false, waitForSoftRecovery: waitForSoftRecovery)
+        }
+        if published["video"] != nil {
+            try await mute(localMuteIntent[true] ?? true, video: true, waitForSoftRecovery: waitForSoftRecovery)
+            if !waitForSoftRecovery { onLocalCameraTrackChange?(localCameraTrack) }
+        }
         probeLog("publishing", ["client": probeClient, "codecRequested": codec, "synthetic": !useCamera])
     }
 
@@ -1856,16 +2002,30 @@ public final class NativeGuestEngine {
     }
 
     func mute(_ muted: Bool, video: Bool = false) async throws {
+        try await mute(muted, video: video, waitForSoftRecovery: true)
+    }
+
+    private func mute(_ muted: Bool, video: Bool, waitForSoftRecovery: Bool) async throws {
         try checkActive()
+        if localMuteIntent[video] == nil { localMuteIntent[video] = muted }
+        if muted {
+            publisher?.suppress(video: video)
+            if video { publisher?.stopPattern(); suppressCamera(); try await drainCameraStop() }
+            else if let systemAudio, !(await systemAudio.setMicrophoneMuted(true)) { throw GuestEngineError.disconnected }
+        }
+        if waitForSoftRecovery, softRecoveryTask != nil {
+            if muted { return }
+            try await waitForSoftRecoveryIfNeeded()
+            try checkActive()
+            if localMuteIntent[video] == false, let sid = published[video ? "video" : "audio"], serverMute[sid] == false {
+                if video ? (publisher?.localVideoTrack?.isEnabled == true) : (systemAudio?.isMicrophoneMuted == false && publisher?.localAudioTrack?.isEnabled == true) {
+                    return
+                }
+            }
+        }
         guard let sid = published[video ? "video" : "audio"], let publisher else {
             if muted { return }
             throw GuestEngineError.admissionDenied
-        }
-        if localMuteIntent[video] == nil { localMuteIntent[video] = muted }
-        if muted {
-            publisher.suppress(video: video)
-            if video { publisher.stopPattern(); suppressCamera(); try await drainCameraStop() }
-            else if let systemAudio, !(await systemAudio.setMicrophoneMuted(true)) { throw GuestEngineError.disconnected }
         }
         // A superseding mute/permission revocation can arrive while this command
         // awaits the SFU. It must never be overwritten by this older unmute.
@@ -1910,6 +2070,12 @@ public final class NativeGuestEngine {
                 }
             }, onCancel: { completion.finish(.failure(CancellationError())) })
             } catch {
+                if waitForSoftRecovery, softRecoveryTask != nil, !closing, failure == nil {
+                    if muted { return }
+                    try await waitForSoftRecoveryIfNeeded()
+                    try await mute(false, video: video, waitForSoftRecovery: true)
+                    return
+                }
                 if !(error is CancellationError), !closing {
                     probeLog("local-mute-unconfirmed", ["client": probeClient, "video": video, "muted": muted,
                         "causeType": String(describing: type(of: error)),
@@ -1993,9 +2159,392 @@ public final class NativeGuestEngine {
                     }
                     awaitingGracePong = false
                     if interval > 0 { try await media(["method": "rtc:ping", "ping_req": ["timestamp": Int64(Date().timeIntervalSince1970 * 1000), "rtt": 0]]) }
-                } catch { if !Task.isCancelled { self?.recordFailure(error) }; return }
+                } catch { if !Task.isCancelled { self?.handleSignalingFailure(error) }; return }
             }
         }
+    }
+
+    static func isSoftRecoverableSignalingError(_ error: Error) -> Bool {
+        if let error = error as? GuestTransportError {
+            switch error {
+            case .networkFailure, .closed, .timedOut: return true
+            default: return false
+            }
+        }
+        if case GuestEngineError.disconnected = error { return true }
+        if let error = error as? URLError {
+            switch error.code {
+            case .timedOut, .cannotFindHost, .cannotConnectToHost, .dnsLookupFailed,
+                 .networkConnectionLost, .notConnectedToInternet: return true
+            default:
+                return NativeAdapterRecoveryPolicy.isTransientPOSIXNetworkError(error)
+            }
+        }
+        return NativeAdapterRecoveryPolicy.isTransientPOSIXNetworkError(error)
+    }
+
+    private func canStartSoftRecovery(for error: Error) -> Bool {
+        if let completed = lastSoftRecoveryCompletedUptime,
+           ProcessInfo.processInfo.systemUptime - completed >= 15 {
+            consecutiveSoftRecoveries = 0
+        }
+#if DEBUG
+        guard softRecoveryEnabledForTesting else { return false }
+#endif
+        guard !closing, failure == nil, !outputSuppressed,
+              joined, rtcJoined, lastInvitation != nil,
+              Self.isSoftRecoverableSignalingError(error),
+              consecutiveSoftRecoveries < 3,
+              let subscriber, subscriber.transportConnected, !subscriber.isICEFailedOrDisconnected else {
+            return false
+        }
+        if let publisher, !published.isEmpty, publisher.isICEFailedOrDisconnected {
+            return false
+        }
+        return true
+    }
+
+    private func handleSignalingFailure(_ error: Error) {
+        guard !closing, failure == nil else { return }
+        if softRecoveryTask != nil {
+            if !Self.isSoftRecoverableSignalingError(error) {
+                recordFailure(error)
+            }
+            return
+        }
+        guard canStartSoftRecovery(for: error) else {
+            recordFailure(error)
+            return
+        }
+        startSoftSignalingRecovery(trigger: error)
+    }
+
+    private func waitForSoftRecoveryIfNeeded() async throws {
+        guard softRecoveryTask != nil else { return }
+        let id = UUID()
+        try await withTaskCancellationHandler(operation: {
+            try await withCheckedThrowingContinuation { continuation in
+                if softRecoveryTask == nil {
+                    continuation.resume()
+                    return
+                }
+                softRecoveryWaiters[id] = continuation
+            }
+        }, onCancel: { [weak self] in
+            Task { @MainActor [weak self] in
+                if let waiter = self?.softRecoveryWaiters.removeValue(forKey: id) {
+                    waiter.resume(throwing: CancellationError())
+                }
+            }
+        })
+    }
+
+    private func finishSoftRecoveryWaiters(with result: Result<Void, Error>) {
+        let waiters = softRecoveryWaiters
+        softRecoveryWaiters.removeAll()
+        for waiter in waiters.values {
+            waiter.resume(with: result)
+        }
+    }
+
+    private func cancelSoftRecovery(with error: Error) {
+        softRecoveryTask?.cancel()
+        softRecoveryTask = nil
+        retiringDrainTask?.cancel()
+        retiringDrainTask = nil
+        finishSoftRecoveryWaiters(with: .failure(error))
+    }
+
+    private func startSoftSignalingRecovery(trigger: Error) {
+        guard let invitation = lastInvitation else {
+            recordFailure(trigger)
+            return
+        }
+        consecutiveSoftRecoveries += 1
+        let attempt = consecutiveSoftRecoveries
+        probeLog("guest-soft-recovery", [
+            "stage": "start",
+            "attempt": attempt,
+            "client": probeClient,
+            "causeType": String(describing: type(of: trigger))
+        ])
+        ping?.cancel(); ping = nil
+        reader?.cancel(); reader = nil
+        let deadTransport = transport
+        transport = nil
+        Task { await deadTransport?.close(graceTimeout: 0.05) }
+
+        softRecoveryTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            let overallDeadline = ProcessInfo.processInfo.systemUptime + 15
+            let micPrivacyGuard = Task { @MainActor [weak self] in
+                do { try await Task.sleep(nanoseconds: 8_000_000_000) } catch { return }
+                guard let self, !self.closing, self.softRecoveryTask != nil else { return }
+                self.publisher?.suppress(video: false)
+                self.systemAudio?.suppressMicrophone()
+                probeLog("guest-soft-recovery", ["stage": "mic-suppressed", "attempt": attempt, "client": self.probeClient])
+            }
+            defer { micPrivacyGuard.cancel() }
+
+            var standbyTransport: GuestTransport?
+            var standbySubscriber: GuestPeer?
+            var standbyPublisher: GuestPeer?
+
+            do {
+                try self.checkActive()
+                let tlsDelegate = SiteTLSDelegate(preferredOrigin: invitation.origin, lookup: SiteClientIdentityRegistry.shared)
+                var chosenTransport: GuestTransport?
+                var chosenPrepared: GuestPreparedRoom?
+
+                if let cached = self.lastPreparedRoom {
+                    let creds = await SiteAuthCoordinator.shared.validCredentials(for: invitation.origin, engine: .guest)
+                    try self.checkActive()
+                    var cachedPayload = cached.joinPayload
+                    if let sessionID = self.sessionID { cachedPayload["sessionId"] = sessionID }
+                    let fastPrepared = GuestPreparedRoom(
+                        invitation: cached.invitation,
+                        serverURL: cached.serverURL,
+                        connectorURL: cached.connectorURL,
+                        roomID: cached.roomID,
+                        password: cached.password,
+                        joinPayload: cachedPayload,
+                        roomTitle: cached.roomTitle,
+                        roomType: cached.roomType
+                    )
+                    let fastTransport = self.makeSignalingTransport(
+                        url: fastPrepared.connectorURL,
+                        roomID: fastPrepared.roomID,
+                        origin: invitation.origin,
+                        tlsDelegate: tlsDelegate,
+                        creds: creds,
+                        includeAuth: fastPrepared.joinPayload["jazzToken"] != nil
+                    )
+                    standbyTransport = fastTransport
+                    do {
+                        let remaining = max(0.5, overallDeadline - ProcessInfo.processInfo.systemUptime)
+                        try await fastTransport.connect(timeout: min(2.5, remaining))
+                        chosenTransport = fastTransport
+                        chosenPrepared = fastPrepared
+                    } catch {
+                        standbyTransport = nil
+                        await fastTransport.close(graceTimeout: 0.05)
+                        try self.checkActive()
+                    }
+                }
+
+                if chosenTransport == nil || chosenPrepared == nil {
+                    let remaining = max(1, overallDeadline - ProcessInfo.processInfo.systemUptime)
+                    let (freshPrepared, creds, freshTLS) = try await self.prepareRoom(
+                        invitation: invitation,
+                        sessionID: self.sessionID,
+                        cachedServerURL: self.discoveredServerURL,
+                        budget: min(6.0, remaining)
+                    )
+                    try self.checkActive()
+                    let freshTransport = self.makeSignalingTransport(
+                        url: freshPrepared.connectorURL,
+                        roomID: freshPrepared.roomID,
+                        origin: invitation.origin,
+                        tlsDelegate: freshTLS,
+                        creds: creds,
+                        includeAuth: true
+                    )
+                    standbyTransport = freshTransport
+                    let connectRemaining = max(1, overallDeadline - ProcessInfo.processInfo.systemUptime)
+                    try await freshTransport.connect(timeout: min(6.0, connectRemaining))
+                    chosenTransport = freshTransport
+                    chosenPrepared = freshPrepared
+                }
+
+                guard let candidateTransport = chosenTransport, let prepared = chosenPrepared else {
+                    throw GuestTransportError.networkFailure
+                }
+                try self.checkActive()
+
+                let nextSubscriber = try await self.makePeer(.subscriber)
+                standbySubscriber = nextSubscriber
+                try self.checkActive()
+                let nextPublisher = try await self.makePeer(.publisher)
+                standbyPublisher = nextPublisher
+                try self.checkActive()
+
+                if let lingeringDrain = self.retiringDrainTask {
+                    lingeringDrain.cancel()
+                    self.retiringDrainTask = nil
+                    await lingeringDrain.value
+                }
+                if let lingeringSub = self.retiringSubscriber {
+                    await lingeringSub.closeAndDrain(timeout: 0.5)
+                    self.retiringSubscriber = nil
+                }
+                if let lingeringPub = self.retiringPublisher {
+                    await lingeringPub.closeAndDrain(timeout: 0.5)
+                    self.retiringPublisher = nil
+                }
+
+                let oldSubscriber = self.subscriber
+                let oldPublisher = self.publisher
+                for oldPeer in [oldSubscriber, oldPublisher].compactMap({ $0 }) {
+                    oldPeer.sendCandidate = nil
+                    oldPeer.onFailure = nil
+                    oldPeer.onICEPathFailure = nil
+                    oldPeer.onInitialStall = nil
+                    oldPeer.onIncomingAudioChange = nil
+                    oldPeer.onIncomingVideoChange = nil
+                }
+
+                let existingCameraSource = (self.camera != nil && self.cameraStop == nil && self.localMuteIntent[true] == false)
+                    ? oldPublisher?.source : nil
+                let existingScreenSource = (self.screenIntent && self.screenCapture != nil && self.screenStop == nil)
+                    ? oldPublisher?.screenSource : nil
+
+                self.retiringSubscriber = oldSubscriber
+                self.retiringPublisher = oldPublisher
+                self.transport = candidateTransport
+                standbyTransport = nil
+                self.subscriber = nextSubscriber
+                self.publisher = nextPublisher
+                standbySubscriber = nil
+                standbyPublisher = nil
+                self.installPeerTransportObservers(subscriber: nextSubscriber, publisher: nextPublisher)
+
+                self.rtcJoined = false
+                self.pruneRemoteStateOnNextRTCJoin = true
+                self.subscriptions.removeAll()
+                self.published.removeAll()
+                self.publicationKinds.removeAll()
+                self.serverMute.removeAll()
+                self.participantVersions.removeAll()
+                self.localParticipantVersion = -1
+                for waiter in self.pendingPublications.values {
+                    waiter.finish(.failure(GuestEngineError.disconnected))
+                }
+                self.pendingPublications.removeAll()
+                for waiter in self.muteWaiters.values {
+                    waiter.1.finish(.failure(GuestEngineError.disconnected))
+                }
+                self.muteWaiters.removeAll()
+
+                self.reader = self.startReader(on: candidateTransport)
+                probeLog("transport-open", ["client": self.probeClient, "nativeMacOS": true, "resumingSession": self.sessionID != nil, "softRecovery": true])
+
+                let joinRemaining = max(1, overallDeadline - ProcessInfo.processInfo.systemUptime)
+                try await self.performJoinRPC(
+                    on: candidateTransport,
+                    prepared: prepared,
+                    invitation: invitation,
+                    tlsDelegate: tlsDelegate,
+                    timeout: min(6.0, joinRemaining)
+                )
+                if self.lobbyState.inLobby && !self.joined {
+                    throw GuestEngineError.disconnected
+                }
+                while !(self.joined && self.rtcJoined && nextSubscriber.hasNegotiatedRemoteOffer) {
+                    try self.checkActive()
+                    guard ProcessInfo.processInfo.systemUptime < overallDeadline else {
+                        throw GuestTransportError.timedOut
+                    }
+                    try await Task.sleep(nanoseconds: 25_000_000)
+                }
+
+                if let retiringSub = self.retiringSubscriber {
+                    self.retiringDrainTask = Task { @MainActor [weak self, weak retiringSub, weak nextSubscriber] in
+                        let cutoverDeadline = ProcessInfo.processInfo.systemUptime + 3.0
+                        while !Task.isCancelled {
+                            guard let self, !self.closing else { return }
+                            if nextSubscriber?.transportConnected == true || ProcessInfo.processInfo.systemUptime >= cutoverDeadline {
+                                break
+                            }
+                            do { try await Task.sleep(nanoseconds: 25_000_000) } catch { return }
+                        }
+                        guard let self, !self.closing else { return }
+                        retiringSub?.silenceIncomingAudio()
+                        await retiringSub?.closeAndDrain(timeout: 0.5)
+                        if self.retiringSubscriber === retiringSub {
+                            self.retiringSubscriber = nil
+                        }
+                        self.retiringDrainTask = nil
+                        self.onIncomingVideoChange?(self.incomingVideo)
+                        self.onRemoteAudioChange?()
+                    }
+                }
+
+                let oldPublisherToClose = self.retiringPublisher
+                if let pub = self.lastPublishConfig {
+                    try await self.publishTracks(
+                        on: nextPublisher,
+                        codec: pub.codec,
+                        useCamera: pub.useCamera,
+                        existingCameraSource: existingCameraSource,
+                        retiringPublisher: oldPublisherToClose,
+                        waitForSoftRecovery: false
+                    )
+                } else if let oldPublisherToClose {
+                    await oldPublisherToClose.closeAndDrain(timeout: 0.5)
+                    if self.retiringPublisher === oldPublisherToClose { self.retiringPublisher = nil }
+                }
+
+                if self.screenIntent, let existingScreenSource, let screenProfile = self.lastScreenShareProfile {
+                    try await self.republishScreenShare(
+                        on: nextPublisher,
+                        existingSource: existingScreenSource,
+                        profile: screenProfile,
+                        codec: self.lastScreenShareCodec ?? "h264"
+                    )
+                }
+
+                try self.checkActive()
+                self.lastSoftRecoveryCompletedUptime = ProcessInfo.processInfo.systemUptime
+                self.softRecoveryTask = nil
+                self.finishSoftRecoveryWaiters(with: .success(()))
+                probeLog("guest-soft-recovery", ["stage": "complete", "attempt": attempt, "client": self.probeClient])
+                probeLog("guest-connected", ["client": self.probeClient, "softRecovery": true])
+            } catch {
+                await standbyTransport?.close(graceTimeout: 0.05)
+                await standbySubscriber?.closeAndDrain(timeout: 0.5)
+                await standbyPublisher?.closeAndDrain(timeout: 0.5)
+                if self.softRecoveryTask != nil {
+                    self.softRecoveryTask = nil
+                    self.finishSoftRecoveryWaiters(with: .failure(error))
+                }
+                if !self.closing && !(error is CancellationError) && self.failure == nil {
+                    probeLog("guest-soft-recovery", [
+                        "stage": "failed",
+                        "attempt": attempt,
+                        "client": self.probeClient,
+                        "causeType": String(describing: type(of: error))
+                    ])
+                    self.recordFailure(error)
+                }
+            }
+        }
+    }
+
+    private func republishScreenShare(
+        on publisher: GuestPeer,
+        existingSource: LKRTCVideoSource,
+        profile: GuestVideoProfile,
+        codec: String
+    ) async throws {
+        let generation = screenGeneration
+        try requireScreenPermission(generation: generation)
+        let lowerCodec = codec.lowercased()
+        let cid = UUID().uuidString.lowercased()
+        let track = try await publisher.prepareScreenVideo(cid: cid, profile: profile, existingSource: existingSource)
+        let infoTrack = try await register(["cid": cid, "type": "VIDEO", "source": "SCREEN_SHARE", "muted": true,
+            "width": profile.width, "height": profile.height, "layers": [profile.layer],
+            "simulcastCodecs": [["codec": lowerCodec, "cid": cid]]], kind: "screen")
+        try requireScreenPermission(generation: generation)
+        guard infoTrack["source"] as? String == "SCREEN_SHARE", let sid = infoTrack["sid"] as? String else {
+            throw GuestEngineError.malformed
+        }
+        published["screen"] = sid
+        try await publisher.attachScreenVideo(track, codec: codec)
+        try await negotiatePublisher()
+        try requireScreenPermission(generation: generation)
+        try await setScreenServerMuted(false, generation: generation)
+        try requireScreenPermission(generation: generation)
+        meetingFeatures.setScreenSharing(true); emitMeetingChange()
     }
 
     private func checkActive() throws {
@@ -2015,6 +2564,7 @@ public final class NativeGuestEngine {
     }
     private func recordFailure(_ error: Error) {
         guard !closing, failure == nil else { return }
+        cancelSoftRecovery(with: error)
         for peer in [subscriber, publisher].compactMap({ $0 }) where peer.icePolicy == .tcpRelay {
             if !peer.transportConnected || peer.isICEFailedOrDisconnected {
                 if discardTCPRelay?(peer.target) == true {
@@ -2091,6 +2641,7 @@ public final class NativeGuestEngine {
         if let leaveTask { return await leaveTask.value }
         suppressOutgoingMedia()
         closing = true; onFailure = nil; onForcedMute = nil
+        cancelSoftRecovery(with: CancellationError())
         peerTransportObservers.forEach { $0.cancel() }; peerTransportObservers.removeAll()
         meetingFeatures.stop(); emitMeetingChange(); onMeetingChange = nil
         onIncomingVideoChange?([]); onLocalCameraTrackChange?(nil)
@@ -2156,7 +2707,10 @@ public final class NativeGuestEngine {
         }
         await subscriber?.closeAndDrain(timeout: 1)
         await publisher?.closeAndDrain(timeout: 1)
+        await retiringSubscriber?.closeAndDrain(timeout: 0.5)
+        await retiringPublisher?.closeAndDrain(timeout: 0.5)
         subscriber = nil; publisher = nil
+        retiringSubscriber = nil; retiringPublisher = nil
         if handoffAudio, let systemAudio { _ = await systemAudio.completeAttemptHandoff() }
         await transport?.close(graceTimeout: leaveAcknowledged ? 0.5 : 0.15); transport = nil
         reader?.cancel(); reader = nil
@@ -2190,6 +2744,8 @@ extension NativeGuestEngine {
     /// created here, and this path never retries.
     func sendAttributedChat(_ text: String, id: String, permit: GuestChatDispatchPermit) async throws {
         try checkActive()
+        try await waitForSoftRecoveryIfNeeded()
+        try checkActive()
         guard joined, meetingSnapshot.connected, meetingSnapshot.permissions.canViewChat,
               meetingSnapshot.permissions.canSendChat, let transport else { throw GuestEngineError.admissionDenied }
         guard !text.isEmpty, text.count <= 2_000, text.utf8.count <= 16_384 else { throw GuestEngineError.admissionDenied }
@@ -2206,6 +2762,7 @@ extension NativeGuestEngine {
         configureVideoDemand(ids, preferredScreenParticipantID: preferredScreenParticipantID, cameras: cameras,
                              prioritizesPresenterCamera: prioritizesPresenterCamera)
         onIncomingVideoChange?(incomingVideo)
+        if softRecoveryTask != nil { return }
         try await reconcileSubscriptions()
         onIncomingVideoChange?(incomingVideo)
     }
@@ -2219,6 +2776,8 @@ extension NativeGuestEngine {
     }
 
     private func featureRequest(_ event: String, payload: [String: Any] = [:], requestID: String? = nil) async throws -> [String: Any] {
+        try checkActive()
+        try await waitForSoftRecoveryIfNeeded()
         try checkActive()
         guard joined else { throw GuestEngineError.admissionDenied }
 #if DEBUG
@@ -2263,6 +2822,8 @@ extension NativeGuestEngine {
     }
 
     func sendReaction(_ reaction: GuestMeetingReaction) async throws {
+        try checkActive()
+        try await waitForSoftRecoveryIfNeeded()
         try checkActive()
         guard joined, meetingSnapshot.permissions.canSendReaction else { throw GuestEngineError.admissionDenied }
 #if DEBUG
@@ -2322,6 +2883,8 @@ extension NativeGuestEngine {
     func setScreenShareIntent(_ enabled: Bool) {
         screenIntent = enabled
         if enabled { return }
+        lastScreenShareCodec = nil
+        lastScreenShareProfile = nil
         screenGeneration &+= 1
         unmutedScreenGeneration = nil
         publisher?.suppressScreenVideo()
@@ -2354,6 +2917,7 @@ extension NativeGuestEngine {
         guard profile.width > 0, profile.height > 0, profile.fps > 0, profile.maximumBitrate > 0 else {
             throw GuestEngineError.malformed
         }
+        lastScreenShareProfile = profile
         publisher.updateScreenProfile(profile)
     }
 
@@ -2378,6 +2942,8 @@ extension NativeGuestEngine {
     /// and microphone tracks remain independent. The caller owns source choice.
     func startScreenShare(profile: GuestVideoProfile, codec: String = "h264",
                           captureFactory: (LKRTCVideoSource) -> any GuestCameraCapture) async throws {
+        try checkActive()
+        try await waitForSoftRecoveryIfNeeded()
         try checkActive()
         guard joined, rtcJoined, let publisher else { throw GuestEngineError.disconnected }
         guard !screenStarting, screenCapture == nil, published["screen"] == nil, publisher.localScreenVideoTrack == nil else {
@@ -2411,6 +2977,8 @@ extension NativeGuestEngine {
             guard info.width > 0, info.height > 0 else { throw GuestEngineError.malformed }
             let actual = GuestVideoProfile(width: info.width, height: info.height, fps: profile.fps,
                                            maximumBitrate: profile.maximumBitrate)
+            lastScreenShareCodec = codec
+            lastScreenShareProfile = actual
             publisher.updateScreenProfile(actual)
             stage = "register"
             let infoTrack = try await register(["cid": cid, "type": "VIDEO", "source": "SCREEN_SHARE", "muted": true,

@@ -87,6 +87,7 @@ import LiveKitWebRTC
     var playoutMeterEvidence: [String: Any] { owner.playoutMeterEvidence }
 
     func registerMicrophoneTrack(_ track: LKRTCAudioTrack) { attachment.addSender(track) }
+    func unregisterMicrophoneTrack(_ track: LKRTCAudioTrack) { attachment.removeSender(track) }
     func activateMicrophone(timeout: TimeInterval?) async -> Bool { await engine.activateInput(for: attachment) }
     func setMicrophoneMuted(_ muted: Bool, timeout: TimeInterval) async -> Bool {
         if await attachment.setMuted(muted) { return true }

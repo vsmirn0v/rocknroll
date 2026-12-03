@@ -196,6 +196,10 @@ public actor GuestTransport {
     private var pending: [String: Pending] = [:]
     private var notifications: [String: Notification] = [:]
     private var outgoing: [Frame] = []
+#if DEBUG
+    private var mockConnectForTesting: (() async throws -> Void)?
+    private var mockSendForTesting: (([String: Any]) async throws -> Void)?
+#endif
 
     public init(url: URL, roomID: String, origin: URL? = nil,
                 tlsDelegate: (any URLSessionDelegate)? = nil,
@@ -210,6 +214,38 @@ public actor GuestTransport {
         self.eventContinuation = continuation
     }
 
+#if DEBUG
+    private final class WeakTransportBox: @unchecked Sendable {
+        weak var transport: GuestTransport?
+    }
+
+    init(
+        url: URL,
+        roomID: String,
+        origin: URL? = nil,
+        additionalHeaders: [String: String] = [:],
+        queueCapacity: Int = 256,
+        maximumFrameBytes: Int = 4_194_304,
+        mockConnectForTesting: @escaping () async throws -> Void,
+        mockSendForTesting: @escaping (GuestTransport, [String: Any]) async throws -> Void
+    ) {
+        let box = WeakTransportBox()
+        self.url = url; self.roomID = roomID; self.origin = origin
+        self.tlsDelegate = nil; self.additionalHeaders = additionalHeaders
+        self.capacity = max(1, queueCapacity)
+        self.maximumFrameBytes = max(1, maximumFrameBytes)
+        var continuation: AsyncStream<[String: Any]>.Continuation!
+        self.events = AsyncStream(bufferingPolicy: .bufferingOldest(max(1, queueCapacity))) { continuation = $0 }
+        self.eventContinuation = continuation
+        self.mockConnectForTesting = mockConnectForTesting
+        self.mockSendForTesting = { frame in
+            guard let transport = box.transport else { return }
+            try await mockSendForTesting(transport, frame)
+        }
+        box.transport = self
+    }
+#endif
+
     public func connect(timeout: TimeInterval = 15) async throws {
         if state == .open { return }
         guard state != .closed else { throw terminalError ?? .closed }
@@ -218,6 +254,24 @@ public actor GuestTransport {
               url.user == nil, url.password == nil, url.fragment == nil else { throw GuestTransportError.invalidURL }
         guard timeout.isFinite, timeout > 0, timeout <= 300 else { throw GuestTransportError.timedOut }
         try Task.checkCancellation()
+#if DEBUG
+        if let mockConnectForTesting {
+            state = .connecting
+            eventContinuation.onTermination = { [weak self] _ in Task { await self?.close() } }
+            do {
+                try await mockConnectForTesting()
+                guard state == .connecting else { throw terminalError ?? .closed }
+                state = .open
+                return
+            } catch let error as GuestTransportError {
+                fail(error, source: "mock-connect")
+                throw error
+            } catch {
+                fail(.networkFailure, source: "mock-connect", underlyingError: error)
+                throw GuestTransportError.networkFailure
+            }
+        }
+#endif
         state = .connecting
         let resolvedTLS = tlsDelegate ?? SiteTLSDelegate(preferredOrigin: origin, lookup: SiteClientIdentityRegistry.shared)
         let delegate = GuestSocketDelegate(opened: { [weak self] in
@@ -334,6 +388,12 @@ public actor GuestTransport {
     public func close(graceTimeout: TimeInterval = 2) async {
         if state == .closed { return }
         guard state == .open || state == .closing else { finish(error: nil); return }
+#if DEBUG
+        if socket == nil && mockSendForTesting != nil {
+            finish(error: nil)
+            return
+        }
+#endif
         let clamped = graceTimeout.isFinite ? min(max(graceTimeout, 0.01), 10) : 2
         let closeNanoseconds = UInt64((clamped * 1_000_000_000).rounded())
         await withCheckedContinuation { continuation in
@@ -362,6 +422,18 @@ public actor GuestTransport {
     }
     func simulateUnexpectedSocketEndForTesting(closeCode: Int? = nil, reasonBytes: Int? = nil, error: Error? = nil) {
         socketEnded(closeCode: closeCode, reasonBytes: reasonBytes, error: error)
+    }
+    func installMockHandlersForTesting(connect: @escaping () async throws -> Void,
+                                       send: @escaping ([String: Any]) async throws -> Void) {
+        precondition(state == .idle && socket == nil && session == nil)
+        mockConnectForTesting = connect
+        mockSendForTesting = send
+    }
+    func injectIncomingEventForTesting(_ envelope: [String: Any]) {
+        accept(envelope)
+    }
+    func failForTesting(_ error: GuestTransportError = .networkFailure, source: String = "mock") {
+        fail(error, source: source)
     }
 #endif
 
@@ -401,7 +473,30 @@ public actor GuestTransport {
     }
 
     private func writeLoop() async {
-        while state == .open, !Task.isCancelled, let socket, !outgoing.isEmpty {
+        while state == .open, !Task.isCancelled, !outgoing.isEmpty {
+#if DEBUG
+            if socket == nil, let mockSendForTesting {
+                let frame = outgoing.removeFirst()
+                do {
+                    if let data = frame.text.data(using: .utf8),
+                       let obj = try JSONSerialization.jsonObject(with: data) as? [String: Any] {
+                        try await mockSendForTesting(obj)
+                    }
+                    if let notification = notifications.removeValue(forKey: frame.id) {
+                        notification.timeout.cancel()
+                        notification.continuation.resume()
+                    }
+                } catch let error as GuestTransportError {
+                    fail(error, source: "mock-write")
+                    return
+                } catch {
+                    fail(.networkFailure, source: "mock-write", underlyingError: error)
+                    return
+                }
+                continue
+            }
+#endif
+            guard let socket else { break }
             let frame = outgoing.removeFirst()
             if let permit = frame.chatPermit {
                 guard await permit.preflight(), state == .open, pending[frame.id] != nil else {

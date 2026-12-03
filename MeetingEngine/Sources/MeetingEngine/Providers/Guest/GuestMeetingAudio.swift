@@ -26,6 +26,7 @@ import LiveKitWebRTC
     /// The meeting's microphone track, created disabled. An owner shared by several
     /// meetings enables it only while this meeting may be heard.
     func registerMicrophoneTrack(_ track: LKRTCAudioTrack)
+    func unregisterMicrophoneTrack(_ track: LKRTCAudioTrack)
     func activateMicrophone(timeout: TimeInterval?) async -> Bool
     func setMicrophoneMuted(_ muted: Bool, timeout: TimeInterval) async -> Bool
     func suppressMicrophone()
@@ -67,6 +68,7 @@ import LiveKitWebRTC
 /// The same defaults `GuestSystemAudio` declares, for calls through the protocol.
 public extension GuestMeetingAudio {
     var isMicrophoneMuted: Bool { snapshot["microphoneMuted"] as? Bool != false }
+    func unregisterMicrophoneTrack(_ track: LKRTCAudioTrack) {}
     var hasParticipationVoiceGraph: Bool { false }
     var participationVoiceGateClosed: Bool { false }
     var participationSenderPhysicallyMuted: Bool { false }

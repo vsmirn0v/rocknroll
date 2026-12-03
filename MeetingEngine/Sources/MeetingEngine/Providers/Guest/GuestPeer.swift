@@ -75,9 +75,16 @@ public final class GuestPeer: NSObject, LKRTCPeerConnectionDelegate {
     private var remoteICE: [LKRTCIceCandidate] = []
     private var localICE: [[String: Any]] = []
     private var localSDPSent = false
+    var hasNegotiatedRemoteOffer: Bool { localSDPSent }
     private var closed = false
     private(set) var iceConnected = false
     private(set) var transportConnected = false
+#if DEBUG
+    func setTransportConnectedForTesting(_ connected: Bool) {
+        transportConnected = connected
+        if connected { hasEstablishedConnection = true }
+    }
+#endif
     var isICEFailedOrDisconnected: Bool { lastICEState == .failed || lastICEState == .disconnected }
     private var incomingVideo: [(video: GuestRemoteVideo, sink: GuestTrackRenderer)] = []
     var onIncomingVideoChange: (([GuestRemoteVideo]) -> Void)? {
@@ -85,6 +92,7 @@ public final class GuestPeer: NSObject, LKRTCPeerConnectionDelegate {
     }
     var receivedVideo: [GuestRemoteVideo] { incomingVideo.map(\.video) }
     var receivedAudioSources: [GuestStartupPlaybackGain.Source] { incomingAudio.map { $0.source } }
+    var localAudioTrack: LKRTCAudioTrack? { audioTrack }
     var localVideoTrack: LKRTCVideoTrack? { videoTrack }
     var localScreenVideoTrack: LKRTCVideoTrack? { screenTrack }
     private(set) var screenSource: LKRTCVideoSource?
@@ -300,11 +308,11 @@ public final class GuestPeer: NSObject, LKRTCPeerConnectionDelegate {
 
     /// `enabled: false` returns the track already disabled, before anyone can attach it.
     func prepareVideo(cid: String, profile: GuestVideoProfile = .pattern, screenCast: Bool = false,
-                      enabled: Bool = true) async throws -> LKRTCVideoTrack {
+                      enabled: Bool = true, existingSource: LKRTCVideoSource? = nil) async throws -> LKRTCVideoTrack {
         videoProfile = profile
         let factory = factory
         let (source, track) = try await native.run("prepare-video") { () -> (LKRTCVideoSource, LKRTCVideoTrack) in
-            let source = screenCast ? factory.videoSource(forScreenCast: true) : factory.videoSource()
+            let source = existingSource ?? (screenCast ? factory.videoSource(forScreenCast: true) : factory.videoSource())
             source.adaptOutputFormat(toWidth: profile.width, height: profile.height, fps: profile.fps)
             let track = factory.videoTrack(with: source, trackId: cid)
             if !enabled { track.isEnabled = false }
@@ -314,10 +322,11 @@ public final class GuestPeer: NSObject, LKRTCPeerConnectionDelegate {
         return track
     }
 
-    func prepareScreenVideo(cid: String, profile: GuestVideoProfile) async throws -> LKRTCVideoTrack {
+    func prepareScreenVideo(cid: String, profile: GuestVideoProfile,
+                            existingSource: LKRTCVideoSource? = nil) async throws -> LKRTCVideoTrack {
         let factory = factory
         let (source, track) = try await native.run("prepare-screen-video") { () -> (LKRTCVideoSource, LKRTCVideoTrack) in
-            let source = factory.videoSource(forScreenCast: true)
+            let source = existingSource ?? factory.videoSource(forScreenCast: true)
             source.adaptOutputFormat(toWidth: profile.width, height: profile.height, fps: profile.fps)
             let track = factory.videoTrack(with: source, trackId: cid)
             track.isEnabled = false
@@ -796,6 +805,18 @@ public final class GuestPeer: NSObject, LKRTCPeerConnectionDelegate {
         probeLog("ice-incoming-demand", ["target": target.rawValue, "active": active])
     }
 
+    func silenceIncomingAudio() {
+        let audioTracks = incomingAudio.map(\.track)
+        audioTracks.forEach { startupPlaybackGain?.remove($0) }
+        guard !closed, !audioTracks.isEmpty else { return }
+        native.post("silence-audio") {
+            audioTracks.forEach {
+                $0.isEnabled = false
+                $0.source.volume = 0
+            }
+        }
+    }
+
     func close() {
         guard !closed else { return }; closed = true
 #if DEBUG
@@ -810,6 +831,7 @@ public final class GuestPeer: NSObject, LKRTCPeerConnectionDelegate {
         let tracks: [LKRTCMediaStreamTrack?] = [audioTrack, videoTrack, screenTrack]
         let videoSinks = incomingVideo.map { ($0.video.track, $0.sink) }
         let audioTracks = incomingAudio.map(\.track), meter = pcmMeter
+        audioTracks.forEach { startupPlaybackGain?.remove($0) }
         incomingVideo.forEach { $0.sink.stop() }; incomingVideo.removeAll()
         onIncomingVideoChange?([]); onIncomingVideoChange = nil
         incomingAudio.removeAll()
