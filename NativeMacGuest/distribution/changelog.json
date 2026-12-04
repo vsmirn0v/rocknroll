@@ -2,6 +2,17 @@
   "schemaVersion": 1,
   "mac": [
     {
+      "build": 189,
+      "version": "0.3.0",
+      "channel": "beta",
+      "date": "2026-12-04",
+      "commit": "7fe7bc93",
+      "items": [
+        "Harden screen-share recovery across soft signaling reconnects and video stalls",
+        "Publish Mac beta 0.3.0 (188)"
+      ]
+    },
+    {
       "build": 188,
       "version": "0.3.0",
       "channel": "beta",
