@@ -1104,6 +1104,7 @@ struct NativeDesktopZoomVideo: View {
     var immersive = false
     var onImmersive: (() -> Void)? = nil
     var bottomOverlayInset: CGFloat = 0
+    @State private var renderedTrackID: ObjectIdentifier?
     private var zoom: CGFloat { get { viewport.zoom } nonmutating set { viewport.zoom = newValue } }
     private func setZoom(_ value: CGFloat) {
         zoom = min(8, max(1, value)); savedZoom = zoom
@@ -1125,7 +1126,10 @@ struct NativeDesktopZoomVideo: View {
                 snapshotSourceID: video.id,
                 snapshotParticipantID: video.participantID,
                 snapshotSourceName: name,
-                snapshotScope: video.source == .screen ? .screenShare : .participantCamera
+                snapshotScope: video.source == .screen ? .screenShare : .participantCamera,
+                onFirstFrame: { trackID in
+                    if renderedTrackID != trackID { renderedTrackID = trackID }
+                }
             )
                 .contentShape(Rectangle())
                 .onAppear { viewport.size = geometry.size }
@@ -1137,6 +1141,17 @@ struct NativeDesktopZoomVideo: View {
                                  height: min(1, max(-1, savedPan.height + value.translation.height / max(1, geometry.size.height / 2))))
                 }.onEnded { _ in savedPan = pan })
                 .onTapGesture(count: 2) { setZoom(zoom > 1 ? 1 : 2) }
+                .overlay {
+                    if renderedTrackID != ObjectIdentifier(video.track) {
+                        VStack(spacing: 16) {
+                            ProgressView()
+                            Text(L("Waiting for stream…"))
+                            Text(name).foregroundStyle(.secondary)
+                        }
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .allowsHitTesting(false)
+                    }
+                }
                 .overlay(alignment: .bottom) {
                     HStack(alignment: .bottom, spacing: 8) {
                         Label(video.source == .screen ? L("%@ is presenting", name) : name, systemImage: video.source == .screen ? "rectangle.on.rectangle" : "video")

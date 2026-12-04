@@ -46,6 +46,13 @@ final class NativeVideoPixelBufferTests: XCTestCase {
         XCTAssertNil(CVBufferCopyAttachment(output, kCVImageBufferYCbCrMatrixKey, nil), "Do not invent metadata or retain the preceding frame's tags")
     }
 
+    func testSupports5KAndUltrawideWhileRejectingExcessiveDimensions() {
+        XCTAssertTrue(NativeVideoPixelBuffer.supports(width: 5120, height: 2880))
+        XCTAssertTrue(NativeVideoPixelBuffer.supports(width: 5120, height: 1440))
+        XCTAssertFalse(NativeVideoPixelBuffer.supports(width: 8192, height: 8192))
+        XCTAssertFalse(NativeVideoPixelBuffer.supports(width: 0, height: 1080))
+    }
+
     private func pixels(_ format: OSType) throws -> CVPixelBuffer {
         var buffer: CVPixelBuffer?
         XCTAssertEqual(CVPixelBufferCreate(nil, 16, 16, format,

@@ -7,6 +7,13 @@ public final class NativeVideoPixelBuffer {
     private var size = CGSize.zero
     private var pixelFormat: OSType = 0
     public init() {}
+    public static func supports(width: Int, height: Int) -> Bool {
+#if os(macOS)
+        return width > 0 && height > 0 && width <= 8192 && height <= 4320 && width * height <= 25_000_000
+#else
+        return width > 0 && height > 0 && width <= 5120 && height <= 4096 && width * height <= 16_777_216
+#endif
+    }
     public func convert(_ frame: LKRTCVideoFrame, region: CGRect? = nil) -> CVPixelBuffer? {
         if region == nil, let native = frame.buffer as? LKRTCCVPixelBuffer,
            native.cropX == 0, native.cropY == 0,
@@ -29,7 +36,7 @@ public final class NativeVideoPixelBuffer {
             width = min(fullWidth - x, Int(region.width * CGFloat(fullWidth))) / 2 * 2
             height = min(fullHeight - y, Int(region.height * CGFloat(fullHeight))) / 2 * 2
         }
-        guard width > 0, height > 0, width <= 4096, height <= 4096 else { return nil }
+        guard Self.supports(width: width, height: height) else { return nil }
         let dimensions = CGSize(width: width, height: height)
         if pool == nil || size != dimensions || pixelFormat != format {
             size = dimensions; pixelFormat = format

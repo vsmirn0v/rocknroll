@@ -961,7 +961,7 @@ public final class NativeGuestEngine {
                 try await media(["method": "rtc:track:settings:update", "trackSetting": [
                     "trackSids": [trackSID], "disabled": false, "width": width, "height": height, "quality": "HIGH"]])
             }
-            probeLog("subscribe", ["client": probeClient, "kind": track.type])
+            probeLog("subscribe", ["client": probeClient, "kind": track.type, "source": track.source ?? "UNKNOWN"])
         }
     }
 
@@ -1222,6 +1222,7 @@ public final class NativeGuestEngine {
             var stalledStreams: Set<String> = []
             var reception = GuestAudioReceptionDiagnostics()
             var videoStallMonitor = GuestVideoStallRecoveryMonitor()
+            var videoReception = GuestVideoReceptionDiagnostics()
             while !Task.isCancelled {
                 let fastVerify = self.map { engine in
                     peer.map { p in
@@ -1249,6 +1250,7 @@ public final class NativeGuestEngine {
                     previous = nil; priorDemand = nil; stalledStreams.removeAll()
                     tcpRelayEvidence[peer.target] = nil
                     videoStallMonitor.reset()
+                    videoReception.reset()
                     continue
                 }
                 if checkRelay {
@@ -1327,8 +1329,19 @@ public final class NativeGuestEngine {
                         await recoverStalledRemoteVideoTrack(publicationSID: recovery.publicationSID, attempt: recovery.attempt)
                         guard !Task.isCancelled, owns(peer), failure == nil else { return }
                     }
+                    if var videoFields = videoReception.observe(
+                        at: sampleTime,
+                        rows: rows,
+                        expectedCount: expectedVideoSubscriptions.count,
+                        boundTracks: boundVideos,
+                        connected: true
+                    ) {
+                        videoFields["attempt"] = peer.diagnosticID
+                        probeLog("guest-video-reception", videoFields)
+                    }
                 } else if peer.target == .subscriber {
                     videoStallMonitor.reset()
+                    videoReception.reset()
                 }
             }
         }

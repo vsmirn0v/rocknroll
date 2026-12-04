@@ -20,6 +20,7 @@ final class CompanionVideoSink: NSObject, LKRTCVideoRenderer, MTKViewDelegate, @
     private let lock = NSLock()
     private let preparationQueue = DispatchQueue(label: "NativeGuest.video-preparation", qos: .userInitiated)
     private let mirrored: Bool
+    private let onFirstFrame: (@Sendable () -> Void)?
     private let converter = NativeVideoPixelBuffer()
     private var latestInput: LKRTCVideoFrame?
     private var prepared: PreparedFrame?
@@ -30,6 +31,7 @@ final class CompanionVideoSink: NSObject, LKRTCVideoRenderer, MTKViewDelegate, @
     private var gpuInFlight = false
     private var redrawNeeded = false
     private var active = true
+    private var firstFrameNotified = false
     private var generation: UInt64 = 0
     private var lastRenderedTimestamp: Int64?
     private var crop: CGRect?
@@ -63,9 +65,10 @@ final class CompanionVideoSink: NSObject, LKRTCVideoRenderer, MTKViewDelegate, @
             "preparedTimestamp": prepared?.timestamp ?? -1]
     }
 #endif
-    init(mirrored: Bool) {
+    init(mirrored: Bool, onFirstFrame: (@Sendable () -> Void)? = nil) {
         precondition(Thread.isMainThread)
         self.mirrored = mirrored
+        self.onFirstFrame = onFirstFrame
         view = MTKView(frame: .zero, device: Self.device)
         super.init()
         view.framebufferOnly = false; view.isPaused = true; view.enableSetNeedsDisplay = false
@@ -150,18 +153,26 @@ final class CompanionVideoSink: NSObject, LKRTCVideoRenderer, MTKViewDelegate, @
         dispatchPrecondition(condition: .notOnQueue(.main))
         let pixel: CVPixelBuffer
         var image: CIImage
+        var directPixel: CVPixelBuffer?
+        var directImage: CIImage?
         if let native = frame.buffer as? LKRTCCVPixelBuffer {
-            pixel = native.pixelBuffer
-            let width = CVPixelBufferGetWidth(pixel), height = CVPixelBufferGetHeight(pixel)
+            let candidate = native.pixelBuffer
+            let width = CVPixelBufferGetWidth(candidate), height = CVPixelBufferGetHeight(candidate)
             let x = Int(native.cropX), y = Int(native.cropY), w = Int(native.cropWidth), h = Int(native.cropHeight)
-            guard width > 0, height > 0, x >= 0, y >= 0, w > 0, h > 0,
-                  x <= width, y <= height, w <= width - x, h <= height - y,
-                  frame.width > 0, frame.height > 0 else { return nil }
-            image = CIImage(cvPixelBuffer: pixel)
-            guard image.extent == CGRect(x: 0, y: 0, width: width, height: height) else { return nil }
-            image = image.cropped(to: CGRect(x: x, y: height - y - h, width: w, height: h))
-                .transformed(by: CGAffineTransform(translationX: -CGFloat(x), y: -CGFloat(height - y - h)))
-                .transformed(by: CGAffineTransform(scaleX: CGFloat(frame.width) / CGFloat(w), y: CGFloat(frame.height) / CGFloat(h)))
+            if width > 0, height > 0, x >= 0, y >= 0, w > 0, h > 0,
+               x <= width, y <= height, w <= width - x, h <= height - y,
+               frame.width > 0, frame.height > 0 {
+                let rawImage = CIImage(cvPixelBuffer: candidate)
+                if rawImage.extent == CGRect(x: 0, y: 0, width: width, height: height) {
+                    directPixel = candidate
+                    directImage = rawImage.cropped(to: CGRect(x: x, y: height - y - h, width: w, height: h))
+                        .transformed(by: CGAffineTransform(translationX: -CGFloat(x), y: -CGFloat(height - y - h)))
+                        .transformed(by: CGAffineTransform(scaleX: CGFloat(frame.width) / CGFloat(w), y: CGFloat(frame.height) / CGFloat(h)))
+                }
+            }
+        }
+        if let directPixel, let directImage {
+            pixel = directPixel; image = directImage
         } else {
             guard let converted = converter.convert(frame) else { return nil }
             pixel = converted; image = CIImage(cvPixelBuffer: pixel)
@@ -265,11 +276,17 @@ final class CompanionVideoSink: NSObject, LKRTCVideoRenderer, MTKViewDelegate, @
             guard let self else { return }
             self.lock.lock(); self.gpuInFlight = false
             guard self.active, self.generation == epoch else { self.lock.unlock(); return }
+            var shouldNotifyFirstFrame = false
             if completed.status == .completed, self.lastRenderedTimestamp.map({ prepared.timestamp > $0 }) ?? true {
                 self.lastRenderedTimestamp = prepared.timestamp; self.count += 1
                 self.presentationTimeline.record(ProcessInfo.processInfo.systemUptime)
+                if !self.firstFrameNotified {
+                    self.firstFrameNotified = true
+                    shouldNotifyFirstFrame = true
+                }
             }
             let next = self.scheduleDrawLocked(); self.lock.unlock()
+            if shouldNotifyFirstFrame { self.onFirstFrame?() }
             self.dispatchDraw(next)
         }
         lock.lock(); let valid = active && generation == epoch

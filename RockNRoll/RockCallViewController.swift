@@ -276,6 +276,8 @@ final class RockCallViewController: UIViewController, UIScrollViewDelegate, UICo
         let overlays: [NSLayoutConstraint]
         let badge: ParticipantMediaBadge
         let pin: UIButton
+        let waitingOverlay: UIView
+        let waitingSpinner: UIActivityIndicatorView
         var viewportSize = CGSize.zero
         var fittedFrame = CGRect.zero
     }
@@ -2569,7 +2571,11 @@ final class RockCallViewController: UIViewController, UIScrollViewDelegate, UICo
         let video = CallVideoView()
         // Use the same color-managed renderer as the floating video surface.
         video.layoutMode = .fit
-        video.onDisplaySizeChanged = { [weak self] in self?.updateShareScaleControl(); self?.view.setNeedsLayout() }
+        video.onDisplaySizeChanged = { [weak self] in
+            self?.updateShareScaleControl()
+            self?.updateVideoTileWaitingState(key: key)
+            self?.view.setNeedsLayout()
+        }
         video.track = track
         video.translatesAutoresizingMaskIntoConstraints = false
         let canvas = UIView()
@@ -2577,6 +2583,27 @@ final class RockCallViewController: UIViewController, UIScrollViewDelegate, UICo
         zoom.addSubview(canvas)
         canvas.addSubview(video)
         tile.addSubview(zoom)
+        let waitingOverlay = UIView()
+        waitingOverlay.isUserInteractionEnabled = false
+        waitingOverlay.backgroundColor = .clear
+        waitingOverlay.isHidden = true
+        waitingOverlay.translatesAutoresizingMaskIntoConstraints = false
+        let waitingSpinner = UIActivityIndicatorView(style: .medium)
+        waitingSpinner.color = .white
+        waitingSpinner.hidesWhenStopped = true
+        let waitingLabel = UILabel()
+        waitingLabel.text = L("Waiting for stream…")
+        waitingLabel.font = .preferredFont(forTextStyle: .callout)
+        waitingLabel.textColor = .secondaryLabel
+        waitingLabel.textAlignment = .center
+        waitingLabel.numberOfLines = 0
+        let waitingStack = UIStackView(arrangedSubviews: [waitingSpinner, waitingLabel])
+        waitingStack.axis = .vertical
+        waitingStack.alignment = .center
+        waitingStack.spacing = 12
+        waitingStack.translatesAutoresizingMaskIntoConstraints = false
+        waitingOverlay.addSubview(waitingStack)
+        tile.addSubview(waitingOverlay)
         let badge = ParticipantMediaBadge()
         badge.translatesAutoresizingMaskIntoConstraints = false
         tile.addSubview(badge)
@@ -2624,12 +2651,20 @@ final class RockCallViewController: UIViewController, UIScrollViewDelegate, UICo
             canvas.bottomAnchor.constraint(equalTo: zoom.contentLayoutGuide.bottomAnchor),
             canvas.widthAnchor.constraint(equalTo: zoom.frameLayoutGuide.widthAnchor),
             canvas.heightAnchor.constraint(equalTo: zoom.frameLayoutGuide.heightAnchor),
+            waitingOverlay.leadingAnchor.constraint(equalTo: tile.leadingAnchor),
+            waitingOverlay.trailingAnchor.constraint(equalTo: tile.trailingAnchor),
+            waitingOverlay.topAnchor.constraint(equalTo: tile.topAnchor),
+            waitingOverlay.bottomAnchor.constraint(equalTo: tile.bottomAnchor),
+            waitingStack.centerXAnchor.constraint(equalTo: waitingOverlay.centerXAnchor),
+            waitingStack.centerYAnchor.constraint(equalTo: waitingOverlay.centerYAnchor),
+            waitingStack.leadingAnchor.constraint(greaterThanOrEqualTo: waitingOverlay.leadingAnchor, constant: 16),
+            waitingStack.trailingAnchor.constraint(lessThanOrEqualTo: waitingOverlay.trailingAnchor, constant: -16),
             badge.trailingAnchor.constraint(lessThanOrEqualTo: pin.leadingAnchor, constant: -6),
             pin.widthAnchor.constraint(equalToConstant: 44),
             pin.heightAnchor.constraint(equalToConstant: 44)
         ])
         var entry = VideoTile(tile: tile, zoom: zoom, canvas: canvas, video: video, fitting: fitting,
-            overlays: overlays, badge: badge, pin: pin)
+            overlays: overlays, badge: badge, pin: pin, waitingOverlay: waitingOverlay, waitingSpinner: waitingSpinner)
         configureVideoTile(&entry, participant: participant, track: track,
                            isShare: isShare, primary: primary, key: key)
         videoTiles[key] = entry
@@ -2672,6 +2707,23 @@ final class RockCallViewController: UIViewController, UIScrollViewDelegate, UICo
             flipCamera.isHidden = studio?.canFlipCamera != true
             flipCamera.isEnabled = studio?.canFlipCamera == true
         }
+        updateVideoTileWaitingState(entry, isShare: isShare)
+    }
+
+    private func updateVideoTileWaitingState(_ entry: VideoTile, isShare: Bool) {
+        let showWaiting = isShare && (entry.video.displaySize.width <= 0 || entry.video.displaySize.height <= 0)
+        entry.waitingOverlay.isHidden = !showWaiting
+        if showWaiting {
+            entry.waitingSpinner.startAnimating()
+        } else {
+            entry.waitingSpinner.stopAnimating()
+        }
+    }
+
+    private func updateVideoTileWaitingState(key: String) {
+        guard let entry = videoTiles[key] else { return }
+        let isShare = streamPinTargets[key]?.isScreenShare == true
+        updateVideoTileWaitingState(entry, isShare: isShare)
     }
 
     func refreshSpeaking(room: Room, speakers: [Participant]? = nil) {

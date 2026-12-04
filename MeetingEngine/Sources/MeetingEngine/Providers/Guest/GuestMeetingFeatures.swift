@@ -426,7 +426,7 @@ struct GuestMeetingFeatures {
                     switch track["source"] as? String {
                     case "MICROPHONE": member.microphoneMuted = muted
                     case "CAMERA": member.cameraMuted = muted
-                    case "SCREEN_SHARE": member.sharingScreen = !muted
+                    case "SCREEN_SHARE": member.sharingScreen = member.sharingScreen || !muted
                     default: break
                     }
                 }
