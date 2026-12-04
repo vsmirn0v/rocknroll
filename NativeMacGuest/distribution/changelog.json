@@ -2,6 +2,16 @@
   "schemaVersion": 1,
   "mac": [
     {
+      "build": 188,
+      "version": "0.3.0",
+      "channel": "beta",
+      "date": "2026-12-04",
+      "commit": "5e20dc85",
+      "items": [
+        "Fix Restart & Update failing to restart the app when idle audio cleanup timed out or termination was already in progress."
+      ]
+    },
+    {
       "build": 187,
       "version": "0.3.0",
       "channel": "beta",
