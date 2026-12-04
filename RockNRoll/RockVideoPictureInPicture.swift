@@ -1,5 +1,6 @@
-import LiveKit
 import Combine
+import CoreMedia
+import LiveKit
 import UIKit
 
 /// A separate background-capable renderer leaves the in-call tile and zoom intact.
@@ -111,6 +112,7 @@ final class RockVideoPictureInPicture {
         floating.setSuspended(suspended)
     }
     func foregrounded() { floating.foregrounded() }
+    func snapshotFrame() -> (CMSampleBuffer, Int)? { video.snapshotFrame() }
 
     func clear() {
         floating.setSourceView(nil)

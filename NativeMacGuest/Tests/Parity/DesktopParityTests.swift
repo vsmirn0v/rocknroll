@@ -2553,4 +2553,82 @@ private final class DesktopActivitySpy: NSUserActivity {
         XCTAssertEqual(NativeDesktopReactionGroupPresentation.participantName(for: local), L("You"))
         XCTAssertEqual(NativeDesktopReactionGroupPresentation.caption(for: failedGroup), L("Not sent"))
     }
+
+    func testStagePosterCacheEvictionCapAndEpochGuard() async throws {
+        let cache = DesktopStagePosterCache(maxEntries: 2, maxLongEdge: 128, observeMemoryPressure: false)
+        let colorSpace = CGColorSpace(name: CGColorSpace.sRGB)!
+        func makeCGImage(width: Int = 16, height: Int = 12) throws -> CGImage {
+            let ctx = try XCTUnwrap(CGContext(data: nil, width: width, height: height, bitsPerComponent: 8,
+                bytesPerRow: width * 4, space: colorSpace, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
+            return try XCTUnwrap(ctx.makeImage())
+        }
+
+        let screenKey = DesktopStagePosterKey(participantID: "presenter", source: .screen)
+        let camA = DesktopStagePosterKey(participantID: "cam-a", source: .camera)
+        let camB = DesktopStagePosterKey(participantID: "cam-b", source: .camera)
+        let now = Date()
+        cache.store(key: camA, cgImage: try makeCGImage(), crop: nil, capturedAt: now.addingTimeInterval(-10))
+        cache.store(key: screenKey, cgImage: try makeCGImage(), crop: nil, capturedAt: now.addingTimeInterval(-5))
+        cache.store(key: camB, cgImage: try makeCGImage(), crop: nil, capturedAt: now)
+        XCTAssertEqual(cache.entries.count, 2, "Poster cache must stay bounded")
+        XCTAssertNotNil(cache.entry(for: "presenter", source: .screen), "Screen share poster is prioritized over older camera posters")
+        XCTAssertNil(cache.entry(for: "cam-a", source: .camera))
+
+        // Epoch guard: evicting before an off-main materialization finishes must never resurrect the poster.
+        let asyncKey = DesktopStagePosterKey(participantID: "async-peer", source: .screen)
+        cache.store(key: asyncKey, ciImage: CIImage(color: .blue).cropped(to: CGRect(x: 0, y: 0, width: 256, height: 144)), crop: nil)
+        cache.evict(key: asyncKey)
+        try await Task.sleep(for: .milliseconds(80))
+        XCTAssertNil(cache.entry(for: "async-peer", source: .screen))
+
+        // Downscaling cap check for oversized CIImage frames.
+        let bigKey = DesktopStagePosterKey(participantID: "big-peer", source: .screen)
+        cache.store(key: bigKey, ciImage: CIImage(color: .green).cropped(to: CGRect(x: 0, y: 0, width: 512, height: 256)), crop: nil)
+        try await spin { cache.entry(for: "big-peer", source: .screen) != nil }
+        let materialized = try XCTUnwrap(cache.entry(for: "big-peer", source: .screen))
+        XCTAssertLessThanOrEqual(max(materialized.image.width, materialized.image.height), 128)
+    }
+
+    func testStagePosterCacheEvictsWhenShareEndsWhileHiddenAndOnLeave() async throws {
+        let engine = DesktopTestEngine(), model = try model(engine)
+        try await model.connect()
+        engine.snapshot.participants = [.init(id: "sharer", name: "Sharer", sharing: true)]
+        engine.onState?(engine.snapshot)
+        let colorSpace = CGColorSpace(name: CGColorSpace.sRGB)!
+        let ctx = try XCTUnwrap(CGContext(data: nil, width: 16, height: 9, bitsPerComponent: 8,
+            bytesPerRow: 64, space: colorSpace, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
+        let cgImage = try XCTUnwrap(ctx.makeImage())
+
+        model.stagePosterCache.store(key: .init(participantID: "sharer", source: .screen), cgImage: cgImage, crop: nil)
+        model.setMediaPresentation(.hidden)
+        XCTAssertNotNil(model.focusedStagePoster(for: "sharer"))
+
+        // If the presenter stops sharing while the window is hidden, evict immediately.
+        engine.snapshot.participants = [.init(id: "sharer", name: "Sharer", sharing: false)]
+        engine.onState?(engine.snapshot)
+        XCTAssertNil(model.focusedStagePoster(for: "sharer"), "Ended share poster must be evicted synchronously")
+
+        // Re-populate and verify leave clears everything.
+        engine.snapshot.participants = [.init(id: "sharer", name: "Sharer", sharing: true)]
+        engine.onState?(engine.snapshot)
+        model.stagePosterCache.store(key: .init(participantID: "sharer", source: .screen), cgImage: cgImage, crop: nil)
+        XCTAssertNotNil(model.focusedStagePoster(for: "sharer"))
+        _ = await model.leave()
+        XCTAssertTrue(model.stagePosterCache.entries.isEmpty)
+    }
+
+    func testCompanionVideoSinkTakePreparedForPosterBeforeStop() async throws {
+        var pixels: CVPixelBuffer?
+        XCTAssertEqual(CVPixelBufferCreate(nil, 32, 18, kCVPixelFormatType_32BGRA,
+            [kCVPixelBufferIOSurfacePropertiesKey: [:]] as CFDictionary, &pixels), kCVReturnSuccess)
+        let buffer = try XCTUnwrap(pixels)
+        let sink = CompanionVideoSink(mirrored: false)
+        sink.setPresentation(crop: CGRect(x: 0.1, y: 0.2, width: 0.5, height: 0.5), zoom: 1, pan: .zero)
+        sink.renderFrame(LKRTCVideoFrame(buffer: LKRTCCVPixelBuffer(pixelBuffer: buffer), rotation: ._0, timeStampNs: 1))
+        try await spin { sink.takePreparedForPoster() != nil }
+        let captured = try XCTUnwrap(sink.takePreparedForPoster())
+        XCTAssertEqual(captured.crop, CGRect(x: 0.1, y: 0.2, width: 0.5, height: 0.5))
+        sink.stop()
+        XCTAssertNil(sink.takePreparedForPoster())
+    }
 }

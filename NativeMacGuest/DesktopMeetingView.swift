@@ -770,6 +770,7 @@ struct NativeDesktopMeetingView: View {
                     NativeDesktopZoomVideo(video: focused, name: name(focusedID), viewport: focusedViewport,
                         textFrame: textFrame, selectText: focused.source == .screen ? selectSharedText : nil,
                         snapshotRegistry: model.snapshotRegistry, snapshotController: model.snapshotController,
+                        posterCache: model.stagePosterCache,
                         immersive: model.immersive, onImmersive: { model.immersive.toggle() },
                         bottomOverlayInset: model.immersive && showsFooter ? Self.footerHeight : 0)
                         .overlay(alignment: .topLeading) {
@@ -780,6 +781,15 @@ struct NativeDesktopMeetingView: View {
                         .overlay(alignment: .topTrailing) { railRestoreButton }
                 } else if let person = model.participants.first(where: { $0.id == focusedID }), !model.focusedVideoExpected {
                     participantTile(person, compact: false)
+                } else if let poster = model.focusedStagePoster(for: focusedID) {
+                    NativeDesktopStagePosterView(entry: poster, viewport: focusedViewport)
+                        .clipShape(RoundedRectangle(cornerRadius: model.immersive ? 0 : 14))
+                        .overlay(alignment: .topLeading) {
+                            if model.focusedSharePresenter == nil || (!showsRail && model.panel != .participants) {
+                                speakerChip
+                            }
+                        }
+                        .overlay(alignment: .topTrailing) { railRestoreButton }
                 } else {
                     VStack(spacing: 16) { ProgressView(); Text(L("Waiting for stream…")); Text(name(focusedID)).foregroundStyle(.secondary) }
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -1101,6 +1111,7 @@ struct NativeDesktopZoomVideo: View {
     var selectText: (() -> Void)? = nil
     var snapshotRegistry: NativeDesktopSnapshotRegistry? = nil
     var snapshotController: NativeDesktopSnapshotController? = nil
+    var posterCache: DesktopStagePosterCache? = nil
     var immersive = false
     var onImmersive: (() -> Void)? = nil
     var bottomOverlayInset: CGFloat = 0
@@ -1129,6 +1140,10 @@ struct NativeDesktopZoomVideo: View {
                 snapshotScope: video.source == .screen ? .screenShare : .participantCamera,
                 onFirstFrame: { trackID in
                     if renderedTrackID != trackID { renderedTrackID = trackID }
+                },
+                onRetireFrame: { image, frameCrop in
+                    posterCache?.store(key: .init(participantID: video.participantID, source: video.source),
+                                       ciImage: image, crop: frameCrop)
                 }
             )
                 .contentShape(Rectangle())
@@ -1143,13 +1158,18 @@ struct NativeDesktopZoomVideo: View {
                 .onTapGesture(count: 2) { setZoom(zoom > 1 ? 1 : 2) }
                 .overlay {
                     if renderedTrackID != ObjectIdentifier(video.track) {
-                        VStack(spacing: 16) {
-                            ProgressView()
-                            Text(L("Waiting for stream…"))
-                            Text(name).foregroundStyle(.secondary)
+                        if let poster = posterCache?.entry(for: video.participantID, source: video.source) {
+                            NativeDesktopStagePosterView(entry: poster, viewport: viewport, crop: video.crop)
+                                .allowsHitTesting(false)
+                        } else {
+                            VStack(spacing: 16) {
+                                ProgressView()
+                                Text(L("Waiting for stream…"))
+                                Text(name).foregroundStyle(.secondary)
+                            }
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                            .allowsHitTesting(false)
                         }
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-                        .allowsHitTesting(false)
                     }
                 }
                 .overlay(alignment: .bottom) {
@@ -1610,7 +1630,14 @@ struct NativeDesktopMiniMeeting: View {
                         snapshotSourceID: video.id,
                         snapshotParticipantID: video.participantID,
                         snapshotSourceName: model.participants.first(where: { $0.id == video.participantID })?.name ?? "",
-                        snapshotScope: video.source == .screen ? .screenShare : .participantCamera
+                        snapshotScope: video.source == .screen ? .screenShare : .participantCamera,
+                        onRetireFrame: { image, frameCrop in
+                            model.stagePosterCache.store(
+                                key: .init(participantID: video.participantID, source: video.source),
+                                ciImage: image,
+                                crop: frameCrop
+                            )
+                        }
                     )
                 }
                 else if model.mediaPresentation == .floating, model.display == .all, let camera = model.localCamera {

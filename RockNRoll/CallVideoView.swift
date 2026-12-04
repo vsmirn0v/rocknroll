@@ -2,6 +2,56 @@ import Combine
 import CoreMedia
 import LiveKit
 import UIKit
+import VideoToolbox
+
+enum StagePosterImage {
+    /// Converts a sample buffer to an oriented, memory-capped UIImage on CPU/VideoToolbox
+    /// so background/resign transitions never rely on Metal or CIContext.
+    static func make(from sample: CMSampleBuffer, rotation: Int, mirrored: Bool, maxLongEdge: CGFloat = 1280) -> (image: UIImage, displaySize: CGSize)? {
+        guard let pixels = CMSampleBufferGetImageBuffer(sample) else { return nil }
+        var rawCG: CGImage?
+        guard VTCreateCGImageFromCVPixelBuffer(pixels, options: nil, imageOut: &rawCG) == noErr, let sourceCG = rawCG else {
+            return nil
+        }
+        let rawW = sourceCG.width
+        let rawH = sourceCG.height
+        guard rawW > 0, rawH > 0 else { return nil }
+        let sideways = rotation == 90 || rotation == 270
+        let displaySize = sideways ? CGSize(width: rawH, height: rawW) : CGSize(width: rawW, height: rawH)
+        let longest = max(rawW, rawH)
+        let finalCG: CGImage
+        if CGFloat(longest) > maxLongEdge {
+            let scale = maxLongEdge / CGFloat(longest)
+            let targetW = max(1, Int((CGFloat(rawW) * scale).rounded()))
+            let targetH = max(1, Int((CGFloat(rawH) * scale).rounded()))
+            if let ctx = CGContext(
+                data: nil,
+                width: targetW,
+                height: targetH,
+                bitsPerComponent: 8,
+                bytesPerRow: targetW * 4,
+                space: CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB(),
+                bitmapInfo: CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue
+            ) {
+                ctx.interpolationQuality = .high
+                ctx.draw(sourceCG, in: CGRect(x: 0, y: 0, width: targetW, height: targetH))
+                finalCG = ctx.makeImage() ?? sourceCG
+            } else {
+                finalCG = sourceCG
+            }
+        } else {
+            finalCG = sourceCG
+        }
+        let orientation: UIImage.Orientation
+        switch rotation {
+        case 90: orientation = mirrored ? .leftMirrored : .right
+        case 180: orientation = mirrored ? .downMirrored : .down
+        case 270: orientation = mirrored ? .rightMirrored : .left
+        default: orientation = mirrored ? .upMirrored : .up
+        }
+        return (UIImage(cgImage: finalCG, scale: 1, orientation: orientation), displaySize)
+    }
+}
 
 /// Shared bounded surface for decoded native and room tracks. Pixels enqueue
 /// off-main on iOS 17+, while geometry, mirroring and layout stay on the UI.
@@ -9,14 +59,36 @@ import UIKit
 final class CallVideoView: UIView, TrackDelegate {
     enum Layout { case fit, fill }
     private let video = GuestSampleBufferView()
+    private let posterImageView = UIImageView()
+    private var posterDisplaySize = CGSize.zero
+    var hasActivePoster: Bool { !posterImageView.isHidden && posterImageView.image != nil }
+    var hasLiveVideoSize: Bool {
+        if !roomFallback.isHidden, let size = roomFallback.track?.dimensions {
+            return size.width > 0 && size.height > 0
+        }
+        return video.displaySize.width > 0 && video.displaySize.height > 0
+    }
     var displaySize: CGSize {
         if !roomFallback.isHidden, let size = roomFallback.track?.dimensions {
             return CGSize(width: Int(size.width), height: Int(size.height))
         }
-        return video.displaySize
+        let live = video.displaySize
+        if live.width > 0 && live.height > 0 { return live }
+        return posterDisplaySize
     }
     var onDisplaySizeChanged: (() -> Void)?
+    var onFirstFramePresented: (() -> Void)?
     func snapshotFrame() -> (CMSampleBuffer, Int)? { video.snapshotFrame() }
+    func capturePosterImage() -> (image: UIImage, displaySize: CGSize)? {
+        guard let (sample, rotation) = snapshotFrame() else { return nil }
+        return StagePosterImage.make(from: sample, rotation: rotation, mirrored: isMirrored)
+    }
+    func setPoster(_ image: UIImage?, displaySize: CGSize) {
+        posterImageView.image = image
+        posterImageView.isHidden = (image == nil)
+        posterDisplaySize = (image == nil) ? .zero : displaySize
+        onDisplaySizeChanged?()
+    }
     private let roomFallback = VideoView()
     private var sink: RoomFloatingVideoSink?
     private var delivery: SampleBufferFrameDelivery?
@@ -50,7 +122,12 @@ final class CallVideoView: UIView, TrackDelegate {
         }
     }
     var layoutMode: Layout = .fit {
-        didSet { roomFallback.layoutMode = layoutMode == .fit ? .fit : .fill; video.contentMode = layoutMode == .fit ? .scaleAspectFit : .scaleAspectFill; cameraPreview?.contentMode = video.contentMode }
+        didSet {
+            roomFallback.layoutMode = layoutMode == .fit ? .fit : .fill
+            video.contentMode = layoutMode == .fit ? .scaleAspectFit : .scaleAspectFill
+            posterImageView.contentMode = video.contentMode
+            cameraPreview?.contentMode = video.contentMode
+        }
     }
     override init(frame: CGRect) {
         super.init(frame: frame)
@@ -62,6 +139,13 @@ final class CallVideoView: UIView, TrackDelegate {
         video.contentMode = .scaleAspectFit
         video.translatesAutoresizingMaskIntoConstraints = false; addSubview(video)
         NSLayoutConstraint.activate([video.leadingAnchor.constraint(equalTo: leadingAnchor), video.trailingAnchor.constraint(equalTo: trailingAnchor), video.topAnchor.constraint(equalTo: topAnchor), video.bottomAnchor.constraint(equalTo: bottomAnchor)])
+        posterImageView.contentMode = .scaleAspectFit
+        posterImageView.backgroundColor = .black
+        posterImageView.clipsToBounds = true
+        posterImageView.isUserInteractionEnabled = false
+        posterImageView.isHidden = true
+        posterImageView.translatesAutoresizingMaskIntoConstraints = false; addSubview(posterImageView)
+        NSLayoutConstraint.activate([posterImageView.leadingAnchor.constraint(equalTo: leadingAnchor), posterImageView.trailingAnchor.constraint(equalTo: trailingAnchor), posterImageView.topAnchor.constraint(equalTo: topAnchor), posterImageView.bottomAnchor.constraint(equalTo: bottomAnchor)])
         energy = MediaEnergyBudget.shared.$pressure.dropFirst().sink { [weak self] _ in
             Task { @MainActor [weak self] in
                 guard let self else { return }
@@ -96,6 +180,7 @@ final class CallVideoView: UIView, TrackDelegate {
         guard revision == bindingRevision else { return }
         roomFallback.isHidden = true
         video.isHidden = track == nil
+        if track == nil { setPoster(nil, displaySize: .zero) }
         guard let track else { return }
         if let source = track.cameraPreview {
             video.isHidden = true
@@ -116,7 +201,9 @@ final class CallVideoView: UIView, TrackDelegate {
             onDisplaySizeChanged?()
             return
         }
-        let delivery = video.makeFrameDelivery { _, _ in }
+        let delivery = video.makeFrameDelivery { [weak self] _, _ in
+            self?.handleLiveFramePresented()
+        }
         delivery.setActive(true); delivery.setEnabled(renderingEnabled); self.delivery = delivery
         let sink = RoomFloatingVideoSink(primeWhenUnwanted: false, backgroundDeliver: { delivery.deliver($0, rotation: $1) })
         if let roomTrack = track.roomTrack {
@@ -134,6 +221,16 @@ final class CallVideoView: UIView, TrackDelegate {
         sink.setAdaptiveSize(renderingEnabled ? bounds.size : .zero)
         lastRenderingEnabled = renderingEnabled
         track.add(sink)
+    }
+    private func handleLiveFramePresented() {
+        let hadPoster = hasActivePoster
+        if hadPoster {
+            posterImageView.image = nil
+            posterImageView.isHidden = true
+            posterDisplaySize = .zero
+            onDisplaySizeChanged?()
+        }
+        onFirstFramePresented?()
     }
     override func layoutSubviews() { super.layoutSubviews(); sink?.setAdaptiveSize(renderingEnabled ? bounds.size : .zero) }
     nonisolated func track(_ track: VideoTrack, didUpdateDimensions dimensions: Dimensions?) {

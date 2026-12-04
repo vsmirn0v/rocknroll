@@ -680,6 +680,12 @@ public sealed class CoreBridge : IDisposable
         uint height) =>
         MediaBridgeNative.rnr_renderer_present_i420(renderer, y, u, v, yStride, uStride, vStride, width, height) != 0;
 
+    public static bool ResizeRenderer(IntPtr renderer, uint width, uint height) =>
+        renderer != IntPtr.Zero && MediaBridgeNative.rnr_renderer_resize(renderer, width, height) != 0;
+
+    public static bool ClearRenderer(IntPtr renderer) =>
+        renderer != IntPtr.Zero && MediaBridgeNative.rnr_renderer_clear(renderer) != 0;
+
     public static void DestroyRendererAsync(IntPtr renderer)
     {
         if (renderer != IntPtr.Zero)
@@ -840,6 +846,9 @@ public sealed class CoreBridge : IDisposable
 
         [DllImport("RockNRoll.MediaBridge.dll", CallingConvention = CallingConvention.StdCall)]
         internal static extern int rnr_renderer_resize(IntPtr handle, uint width, uint height);
+
+        [DllImport("RockNRoll.MediaBridge.dll", CallingConvention = CallingConvention.StdCall)]
+        internal static extern int rnr_renderer_clear(IntPtr handle);
 
         [DllImport("RockNRoll.MediaBridge.dll", CallingConvention = CallingConvention.StdCall)]
         internal static extern void rnr_renderer_destroy_async(IntPtr handle);

@@ -1391,4 +1391,56 @@ final class CallPresentationTests: XCTestCase {
                            fold.sideBySide ? bounds.height : bounds.width)
         }
     }
+
+    func testStagePosterImageConvertsSampleWithRotationAndCapsSize() throws {
+        var pixels: CVPixelBuffer?
+        XCTAssertEqual(CVPixelBufferCreate(nil, 2560, 1440, kCVPixelFormatType_32BGRA,
+            [kCVPixelBufferIOSurfacePropertiesKey: [:]] as CFDictionary, &pixels), kCVReturnSuccess)
+        let buffer = try XCTUnwrap(pixels)
+        var format: CMVideoFormatDescription?
+        XCTAssertEqual(CMVideoFormatDescriptionCreateForImageBuffer(allocator: nil, imageBuffer: buffer, formatDescriptionOut: &format), noErr)
+        var timing = CMSampleTimingInfo(duration: .invalid, presentationTimeStamp: CMTime(value: 1, timescale: 30), decodeTimeStamp: .invalid)
+        var sample: CMSampleBuffer?
+        XCTAssertEqual(CMSampleBufferCreateReadyWithImageBuffer(allocator: nil, imageBuffer: buffer, formatDescription: try XCTUnwrap(format),
+            sampleTiming: &timing, sampleBufferOut: &sample), noErr)
+        let sampleBuffer = try XCTUnwrap(sample)
+
+        let landscape = try XCTUnwrap(StagePosterImage.make(from: sampleBuffer, rotation: 0, mirrored: false))
+        XCTAssertEqual(landscape.displaySize, CGSize(width: 2560, height: 1440))
+        XCTAssertEqual(landscape.image.imageOrientation, .up)
+        let cg = try XCTUnwrap(landscape.image.cgImage)
+        XCTAssertLessThanOrEqual(max(cg.width, cg.height), 1280)
+
+        let rotated = try XCTUnwrap(StagePosterImage.make(from: sampleBuffer, rotation: 90, mirrored: false))
+        XCTAssertEqual(rotated.displaySize, CGSize(width: 1440, height: 2560))
+        XCTAssertEqual(rotated.image.imageOrientation, .right)
+    }
+
+    func testCallVideoViewPreservesPosterDisplaySizeAcrossTrackRebindAndClearsWhenUnbound() throws {
+        let factory = LKRTCPeerConnectionFactory()
+        let source = factory.videoSource()
+        let firstTrack = factory.videoTrack(with: source, trackId: "share-1")
+        let secondTrack = factory.videoTrack(with: source, trackId: "share-2")
+        let view = CallVideoView(frame: CGRect(x: 0, y: 0, width: 320, height: 180))
+        view.track = .native(firstTrack)
+
+        UIGraphicsBeginImageContextWithOptions(CGSize(width: 16, height: 9), true, 1)
+        let image = try XCTUnwrap(UIGraphicsGetImageFromCurrentImageContext())
+        UIGraphicsEndImageContext()
+
+        view.setPoster(image, displaySize: CGSize(width: 1920, height: 1080))
+        XCTAssertTrue(view.hasActivePoster)
+        XCTAssertFalse(view.hasLiveVideoSize)
+        XCTAssertEqual(view.displaySize, CGSize(width: 1920, height: 1080))
+
+        // Rebinding a re-subscribed track must keep the poster and displaySize until a live frame renders.
+        view.track = .native(secondTrack)
+        XCTAssertTrue(view.hasActivePoster)
+        XCTAssertEqual(view.displaySize, CGSize(width: 1920, height: 1080))
+
+        // Unbinding clears the poster completely.
+        view.track = nil
+        XCTAssertFalse(view.hasActivePoster)
+        XCTAssertEqual(view.displaySize, .zero)
+    }
 }

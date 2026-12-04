@@ -278,8 +278,15 @@ final class RockCallViewController: UIViewController, UIScrollViewDelegate, UICo
         let pin: UIButton
         let waitingOverlay: UIView
         let waitingSpinner: UIActivityIndicatorView
+        let posterWaitingPill: UIView
+        let posterWaitingSpinner: UIActivityIndicatorView
         var viewportSize = CGSize.zero
         var fittedFrame = CGRect.zero
+    }
+    private struct SharePosterEntry {
+        let image: UIImage
+        let displaySize: CGSize
+        let capturedAt: Date
     }
     /// Borrows decoded pixels from the existing source; an unmounted thumbnail has no render demand.
     private final class ParticipantPreview: UIView {
@@ -299,6 +306,9 @@ final class RockCallViewController: UIViewController, UIScrollViewDelegate, UICo
         }
     }
     private var videoTiles: [String: VideoTile] = [:]
+    private var sharePosterCache: [String: SharePosterEntry] = [:]
+    private var posterRevealTasks: [String: Task<Void, Never>] = [:]
+    private var posterWaitingRevealed: Set<String> = []
     private var flipCameraConstraints: [NSLayoutConstraint] = []
     private var currentPrimaryKey: String?
     private var floatingVideo: RockVideoPictureInPicture?
@@ -401,7 +411,13 @@ final class RockCallViewController: UIViewController, UIScrollViewDelegate, UICo
     deinit {
         copiedToastDismissTask?.cancel()
         snapshotStateObserver?.cancel()
+        posterRevealTasks.values.forEach { $0.cancel() }
         stageVisibilityObservers.forEach(NotificationCenter.default.removeObserver)
+    }
+
+    override func didReceiveMemoryWarning() {
+        super.didReceiveMemoryWarning()
+        clearSharePosterCache()
     }
 
     override func loadView() {
@@ -1843,10 +1859,20 @@ final class RockCallViewController: UIViewController, UIScrollViewDelegate, UICo
             stageVisibilityObservers.append(NotificationCenter.default.addObserver(forName: name, object: nil, queue: .main) { [weak self] notification in
                 MainActor.assumeIsolated {
                     guard let self else { return }
+                    if notification.name == UIApplication.willResignActiveNotification {
+                        self.captureActiveSharePosters()
+                    }
                     if notification.name == UIApplication.willResignActiveNotification || notification.name == UIApplication.didEnterBackgroundNotification {
                         self.stageApplicationActive = false
                     } else if notification.name == UIApplication.didBecomeActiveNotification {
                         self.stageApplicationActive = true
+                        self.absorbFloatingPiPPosterIfNeeded()
+                        for (key, entry) in self.videoTiles where self.streamPinTargets[key]?.isScreenShare == true {
+                            if entry.video.hasActivePoster, !entry.video.hasLiveVideoSize {
+                                let pid = self.streamPinTargets[key]?.participantID
+                                self.schedulePosterWaitingReveal(for: key, capturedAt: pid.flatMap { self.sharePosterCache[$0]?.capturedAt })
+                            }
+                        }
                     } else if let window = notification.object as? UIWindow, window !== self.view.window { return }
                     // This only changes inline renderers. PiP has its own share sink and demand key.
                     _ = self.visibleVideoQualities(foreground: self.stageApplicationActive, wantsVideo: false)
@@ -2036,7 +2062,12 @@ final class RockCallViewController: UIViewController, UIScrollViewDelegate, UICo
         identityTiles = identityTiles.filter { activeIDs.contains($0.key) }
         identityViews = identityViews.filter { activeIDs.contains($0.key) }
         let liveShareOwners = Set(participants.filter { !$0.isLocal && $0.screenShareOn }.map(\.id))
-        if !preservingPinDuringReconnect { retainedShares = retainedShares.filter { liveShareOwners.contains($0.key) } }
+        if displayMode == .audioOnly {
+            clearSharePosterCache()
+        } else if !preservingPinDuringReconnect {
+            retainedShares = retainedShares.filter { liveShareOwners.contains($0.key) }
+            sharePosterCache = sharePosterCache.filter { liveShareOwners.contains($0.key) }
+        }
         if let selectedShare, !liveShareOwners.contains(selectedShare.participantID), !preservingPinDuringReconnect {
             self.selectedShare = nil; cameraFocusShare = nil
         }
@@ -2130,10 +2161,27 @@ final class RockCallViewController: UIViewController, UIScrollViewDelegate, UICo
         if focused {
             if let primary { tiles.addArrangedSubview(videoTile(for: primary.0, publication: primary.1, track: primary.2, primary: true)) }
             else if currentPrimaryTarget?.isScreenShare == true {
-                let placeholder = UILabel(); placeholder.text = L("Reconnecting to shared screen…")
-                placeholder.textColor = .lightGray; placeholder.textAlignment = .center
-                placeholder.accessibilityIdentifier = currentPrimaryTarget.map(streamID)
-                tiles.addArrangedSubview(placeholder)
+                if let target = currentPrimaryTarget, let poster = sharePosterCache[target.participantID] {
+                    let container = UIView()
+                    container.backgroundColor = .black
+                    container.accessibilityIdentifier = streamID(target)
+                    let posterView = UIImageView(image: poster.image)
+                    posterView.contentMode = .scaleAspectFit
+                    posterView.translatesAutoresizingMaskIntoConstraints = false
+                    container.addSubview(posterView)
+                    NSLayoutConstraint.activate([
+                        posterView.leadingAnchor.constraint(equalTo: container.leadingAnchor),
+                        posterView.trailingAnchor.constraint(equalTo: container.trailingAnchor),
+                        posterView.topAnchor.constraint(equalTo: container.topAnchor),
+                        posterView.bottomAnchor.constraint(equalTo: container.bottomAnchor)
+                    ])
+                    tiles.addArrangedSubview(container)
+                } else {
+                    let placeholder = UILabel(); placeholder.text = L("Reconnecting to shared screen…")
+                    placeholder.textColor = .lightGray; placeholder.textAlignment = .center
+                    placeholder.accessibilityIdentifier = currentPrimaryTarget.map(streamID)
+                    tiles.addArrangedSubview(placeholder)
+                }
             }
             else if let owner = participants.first(where: { $0.id == requested?.participantID }) ??
                 participants.first(where: { $0.id == activeSpeaker.current?.id }) ?? snapshot.remoteParticipants.first {
@@ -2604,6 +2652,28 @@ final class RockCallViewController: UIViewController, UIScrollViewDelegate, UICo
         waitingStack.translatesAutoresizingMaskIntoConstraints = false
         waitingOverlay.addSubview(waitingStack)
         tile.addSubview(waitingOverlay)
+        let posterWaitingPill = UIView()
+        posterWaitingPill.isUserInteractionEnabled = false
+        posterWaitingPill.backgroundColor = UIColor.black.withAlphaComponent(0.68)
+        posterWaitingPill.layer.cornerRadius = 14
+        posterWaitingPill.clipsToBounds = true
+        posterWaitingPill.isHidden = true
+        posterWaitingPill.translatesAutoresizingMaskIntoConstraints = false
+        let posterWaitingSpinner = UIActivityIndicatorView(style: .medium)
+        posterWaitingSpinner.color = .white
+        posterWaitingSpinner.transform = CGAffineTransform(scaleX: 0.75, y: 0.75)
+        posterWaitingSpinner.hidesWhenStopped = true
+        let posterWaitingLabel = UILabel()
+        posterWaitingLabel.text = L("Waiting for stream…")
+        posterWaitingLabel.font = .preferredFont(forTextStyle: .caption1)
+        posterWaitingLabel.textColor = .white
+        let posterWaitingStack = UIStackView(arrangedSubviews: [posterWaitingSpinner, posterWaitingLabel])
+        posterWaitingStack.axis = .horizontal
+        posterWaitingStack.alignment = .center
+        posterWaitingStack.spacing = 6
+        posterWaitingStack.translatesAutoresizingMaskIntoConstraints = false
+        posterWaitingPill.addSubview(posterWaitingStack)
+        tile.addSubview(posterWaitingPill)
         let badge = ParticipantMediaBadge()
         badge.translatesAutoresizingMaskIntoConstraints = false
         tile.addSubview(badge)
@@ -2659,12 +2729,21 @@ final class RockCallViewController: UIViewController, UIScrollViewDelegate, UICo
             waitingStack.centerYAnchor.constraint(equalTo: waitingOverlay.centerYAnchor),
             waitingStack.leadingAnchor.constraint(greaterThanOrEqualTo: waitingOverlay.leadingAnchor, constant: 16),
             waitingStack.trailingAnchor.constraint(lessThanOrEqualTo: waitingOverlay.trailingAnchor, constant: -16),
+            posterWaitingPill.topAnchor.constraint(equalTo: tile.topAnchor, constant: 12),
+            posterWaitingPill.centerXAnchor.constraint(equalTo: tile.centerXAnchor),
+            posterWaitingPill.leadingAnchor.constraint(greaterThanOrEqualTo: tile.leadingAnchor, constant: 16),
+            posterWaitingPill.trailingAnchor.constraint(lessThanOrEqualTo: tile.trailingAnchor, constant: -16),
+            posterWaitingStack.leadingAnchor.constraint(equalTo: posterWaitingPill.leadingAnchor, constant: 10),
+            posterWaitingStack.trailingAnchor.constraint(equalTo: posterWaitingPill.trailingAnchor, constant: -10),
+            posterWaitingStack.topAnchor.constraint(equalTo: posterWaitingPill.topAnchor, constant: 5),
+            posterWaitingStack.bottomAnchor.constraint(equalTo: posterWaitingPill.bottomAnchor, constant: -5),
             badge.trailingAnchor.constraint(lessThanOrEqualTo: pin.leadingAnchor, constant: -6),
             pin.widthAnchor.constraint(equalToConstant: 44),
             pin.heightAnchor.constraint(equalToConstant: 44)
         ])
         var entry = VideoTile(tile: tile, zoom: zoom, canvas: canvas, video: video, fitting: fitting,
-            overlays: overlays, badge: badge, pin: pin, waitingOverlay: waitingOverlay, waitingSpinner: waitingSpinner)
+            overlays: overlays, badge: badge, pin: pin, waitingOverlay: waitingOverlay, waitingSpinner: waitingSpinner,
+            posterWaitingPill: posterWaitingPill, posterWaitingSpinner: posterWaitingSpinner)
         configureVideoTile(&entry, participant: participant, track: track,
                            isShare: isShare, primary: primary, key: key)
         videoTiles[key] = entry
@@ -2679,7 +2758,26 @@ final class RockCallViewController: UIViewController, UIScrollViewDelegate, UICo
             entry.tile.backgroundColor = .black
         }
         entry.tile.accessibilityLabel = "\(participant.name ?? L("Musician")) \(isShare ? L("screen share") : L("video"))"
-        if entry.video.track?.identity != track.identity { entry.video.track = track }
+        entry.video.onFirstFramePresented = { [weak self] in
+            guard let self else { return }
+            self.posterRevealTasks[key]?.cancel()
+            self.posterRevealTasks.removeValue(forKey: key)
+            self.posterWaitingRevealed.remove(key)
+            self.updateVideoTileWaitingState(key: key)
+        }
+        if entry.video.track?.identity != track.identity {
+            if isShare, let poster = sharePosterCache[participant.id] {
+                entry.video.setPoster(poster.image, displaySize: poster.displaySize)
+            }
+            entry.video.track = track
+        } else if isShare, !entry.video.hasLiveVideoSize, !entry.video.hasActivePoster, let poster = sharePosterCache[participant.id] {
+            entry.video.setPoster(poster.image, displaySize: poster.displaySize)
+        } else if !isShare, entry.video.hasActivePoster {
+            entry.video.setPoster(nil, displaySize: .zero)
+        }
+        if isShare, entry.video.hasActivePoster, !entry.video.hasLiveVideoSize {
+            schedulePosterWaitingReveal(for: key, capturedAt: sharePosterCache[participant.id]?.capturedAt)
+        }
         entry.video.layoutMode = .fit
         entry.video.isMirrored = participant.isLocal && !isShare &&
             CameraPreviewPresentation.isMirrored(device: studio?.liveCaptureDevice?())
@@ -2707,23 +2805,96 @@ final class RockCallViewController: UIViewController, UIScrollViewDelegate, UICo
             flipCamera.isHidden = studio?.canFlipCamera != true
             flipCamera.isEnabled = studio?.canFlipCamera == true
         }
-        updateVideoTileWaitingState(entry, isShare: isShare)
+        updateVideoTileWaitingState(entry, isShare: isShare, key: key)
     }
 
-    private func updateVideoTileWaitingState(_ entry: VideoTile, isShare: Bool) {
-        let showWaiting = isShare && (entry.video.displaySize.width <= 0 || entry.video.displaySize.height <= 0)
+    private func updateVideoTileWaitingState(_ entry: VideoTile, isShare: Bool, key: String = "") {
+        let waitingForLive = isShare && !entry.video.hasLiveVideoSize
+        let hasPoster = entry.video.hasActivePoster
+        let showWaiting = waitingForLive && !hasPoster
+        let showPosterPill = waitingForLive && hasPoster && posterWaitingRevealed.contains(key)
         entry.waitingOverlay.isHidden = !showWaiting
         if showWaiting {
             entry.waitingSpinner.startAnimating()
         } else {
             entry.waitingSpinner.stopAnimating()
         }
+        entry.posterWaitingPill.isHidden = !showPosterPill
+        if showPosterPill {
+            entry.posterWaitingSpinner.startAnimating()
+        } else {
+            entry.posterWaitingSpinner.stopAnimating()
+        }
     }
 
     private func updateVideoTileWaitingState(key: String) {
         guard let entry = videoTiles[key] else { return }
         let isShare = streamPinTargets[key]?.isScreenShare == true
-        updateVideoTileWaitingState(entry, isShare: isShare)
+        updateVideoTileWaitingState(entry, isShare: isShare, key: key)
+    }
+
+    private func storeSharePoster(_ entry: SharePosterEntry, for participantID: String) {
+        sharePosterCache[participantID] = entry
+        if sharePosterCache.count > 2,
+           let victim = sharePosterCache.filter({ $0.key != participantID }).min(by: { $0.value.capturedAt < $1.value.capturedAt })?.key {
+            sharePosterCache.removeValue(forKey: victim)
+        }
+    }
+
+    private func captureActiveSharePosters() {
+        for (key, entry) in videoTiles where streamPinTargets[key]?.isScreenShare == true {
+            guard let participantID = streamPinTargets[key]?.participantID,
+                  let captured = entry.video.capturePosterImage() else { continue }
+            let poster = SharePosterEntry(image: captured.image, displaySize: captured.displaySize, capturedAt: Date())
+            storeSharePoster(poster, for: participantID)
+            entry.video.setPoster(poster.image, displaySize: poster.displaySize)
+            posterRevealTasks[key]?.cancel()
+            posterRevealTasks.removeValue(forKey: key)
+            posterWaitingRevealed.remove(key)
+            updateVideoTileWaitingState(entry, isShare: true, key: key)
+        }
+    }
+
+    private func absorbFloatingPiPPosterIfNeeded() {
+        guard let target = selectedShare ?? (currentPrimaryTarget?.isScreenShare == true ? currentPrimaryTarget : nil),
+              let (sample, rotation) = floatingVideo?.snapshotFrame(),
+              let captured = StagePosterImage.make(from: sample, rotation: rotation, mirrored: false) else { return }
+        let poster = SharePosterEntry(image: captured.image, displaySize: captured.displaySize, capturedAt: Date())
+        storeSharePoster(poster, for: target.participantID)
+        for (key, entry) in videoTiles where streamPinTargets[key] == target && !entry.video.hasLiveVideoSize {
+            entry.video.setPoster(poster.image, displaySize: poster.displaySize)
+            schedulePosterWaitingReveal(for: key, capturedAt: poster.capturedAt)
+            updateVideoTileWaitingState(entry, isShare: true, key: key)
+        }
+    }
+
+    private func schedulePosterWaitingReveal(for key: String, capturedAt: Date?) {
+        guard posterRevealTasks[key] == nil, !posterWaitingRevealed.contains(key) else { return }
+        let age = capturedAt.map { Date().timeIntervalSince($0) } ?? 0
+        if age >= 15 {
+            posterWaitingRevealed.insert(key)
+            updateVideoTileWaitingState(key: key)
+            return
+        }
+        posterRevealTasks[key] = Task { @MainActor [weak self] in
+            do { try await Task.sleep(for: .milliseconds(500)) } catch { return }
+            guard let self else { return }
+            self.posterRevealTasks.removeValue(forKey: key)
+            guard let entry = self.videoTiles[key], entry.video.hasActivePoster, !entry.video.hasLiveVideoSize else { return }
+            self.posterWaitingRevealed.insert(key)
+            self.updateVideoTileWaitingState(entry, isShare: self.streamPinTargets[key]?.isScreenShare == true, key: key)
+        }
+    }
+
+    private func clearSharePosterCache() {
+        posterRevealTasks.values.forEach { $0.cancel() }
+        posterRevealTasks.removeAll()
+        posterWaitingRevealed.removeAll()
+        sharePosterCache.removeAll()
+        for (key, entry) in videoTiles where entry.video.hasActivePoster {
+            entry.video.setPoster(nil, displaySize: .zero)
+            updateVideoTileWaitingState(entry, isShare: streamPinTargets[key]?.isScreenShare == true, key: key)
+        }
     }
 
     func refreshSpeaking(room: Room, speakers: [Participant]? = nil) {
@@ -3183,9 +3354,13 @@ final class RockCallViewController: UIViewController, UIScrollViewDelegate, UICo
         floatingVideo?.setSuspended(isHeld || displayMode == .audioOnly)
     }
 
-    func restoreFromFloatingVideo() { floatingVideo?.foregrounded() }
+    func restoreFromFloatingVideo() {
+        absorbFloatingPiPPosterIfNeeded()
+        floatingVideo?.foregrounded()
+    }
 
     func endFloatingVideo() {
+        clearSharePosterCache()
         textCapture?.finish(); panelOwner.retire(); activeSpeaker.end(); floatingVideo?.end(); localShareRenderer.setTrack(nil); localSharePreview.end()
         presenterSource = nil; presenterCompanion.configure(name: "", preview: nil); presenterPreview.video.track = nil
     }

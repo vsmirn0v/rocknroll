@@ -24,6 +24,8 @@ public sealed partial class MainWindow : Window
     private FloatingPipWindow? _pipWindow;
     private IntPtr _primaryRenderer = IntPtr.Zero;
     private readonly IntPtr[] _tileRenderers = new IntPtr[3];
+    private readonly object _cachedPrimaryFrameLock = new();
+    private VideoFrameDto? _cachedPrimaryFrame;
     private string? _selectedCameraId;
     private bool _populatingDevices;
     private readonly DispatcherQueueTimer _toastTimer;
@@ -56,6 +58,8 @@ public sealed partial class MainWindow : Window
 
         StatusBanner.Text = "Ready (mic & camera start off)";
         Closed += OnWindowClosed;
+        Activated += OnWindowActivated;
+        PrimaryVideoPanel.SizeChanged += OnPrimaryVideoPanelSizeChanged;
 
         RecentRoomsList.ItemsSource = new[]
         {
@@ -421,6 +425,50 @@ public sealed partial class MainWindow : Window
     {
         if (_primaryRenderer != IntPtr.Zero) return;
         _primaryRenderer = CreatePanelRenderer(PrimaryVideoPanel);
+        if (_primaryRenderer != IntPtr.Zero)
+        {
+            VideoFrameDto? cached;
+            lock (_cachedPrimaryFrameLock)
+            {
+                cached = _cachedPrimaryFrame;
+            }
+            if (cached != null)
+            {
+                PresentI420IntoRenderer(
+                    _primaryRenderer,
+                    cached.Y,
+                    cached.U,
+                    cached.V,
+                    (int)cached.YStride,
+                    (int)cached.UStride,
+                    (int)cached.VStride,
+                    cached.Width,
+                    cached.Height);
+            }
+        }
+    }
+
+    private void OnWindowActivated(object sender, WindowActivatedEventArgs args)
+    {
+        if (args.WindowActivationState == WindowActivationState.Deactivated) return;
+        if (_activeSessionId != null && PrimaryVideoPanel.Visibility == Visibility.Visible)
+        {
+            bool created = _primaryRenderer == IntPtr.Zero;
+            EnsurePrimaryRendererInitialized();
+            if (!created && PrimaryVideoPanel.ActualWidth > 0 && PrimaryVideoPanel.ActualHeight > 0)
+            {
+                uint w = (uint)Math.Round(PrimaryVideoPanel.ActualWidth);
+                uint h = (uint)Math.Round(PrimaryVideoPanel.ActualHeight);
+                CoreBridge.ResizeRenderer(_primaryRenderer, w, h);
+            }
+        }
+    }
+
+    private void OnPrimaryVideoPanelSizeChanged(object sender, SizeChangedEventArgs e)
+    {
+        IntPtr renderer = Volatile.Read(ref _primaryRenderer);
+        if (renderer == IntPtr.Zero || e.NewSize.Width <= 0 || e.NewSize.Height <= 0) return;
+        CoreBridge.ResizeRenderer(renderer, (uint)Math.Round(e.NewSize.Width), (uint)Math.Round(e.NewSize.Height));
     }
 
     private void EnsureTileRenderersInitialized()
@@ -600,6 +648,10 @@ public sealed partial class MainWindow : Window
                     if (frame != null)
                     {
                         lastSeq = frame.Sequence;
+                        lock (_cachedPrimaryFrameLock)
+                        {
+                            _cachedPrimaryFrame = frame;
+                        }
                         PresentI420IntoRenderer(
                             Volatile.Read(ref _primaryRenderer),
                             frame.Y,
@@ -689,6 +741,19 @@ public sealed partial class MainWindow : Window
                         }
                         var ordered = _core.OrderParticipants(allInputs);
                         var sharingIds = allInputs.Where(x => x.IsSharing).Select(x => x.Id).ToArray();
+                        bool clearedEndedShare = false;
+                        lock (_cachedPrimaryFrameLock)
+                        {
+                            if (_cachedPrimaryFrame is { IsScreenShare: true } cached && !sharingIds.Contains(cached.ParticipantId))
+                            {
+                                _cachedPrimaryFrame = null;
+                                clearedEndedShare = true;
+                            }
+                        }
+                        if (clearedEndedShare)
+                        {
+                            CoreBridge.ClearRenderer(Volatile.Read(ref _primaryRenderer));
+                        }
                         var plan = _core.ComputeVideoSubscriptions(ordered, 0, 9, sharingIds.FirstOrDefault(), null, sharingIds);
                         subscribedCameras = plan.SubscribedCameraIds.ToArray();
                         string summary = $"Participants ({ordered.Count}) · Video subs: {plan.SubscribedCameraIds.Count} cam / {plan.SubscribedShareIds.Count} share";
@@ -1078,6 +1143,10 @@ public sealed partial class MainWindow : Window
 
         _pipWindow?.Close();
         _pipWindow = null;
+        lock (_cachedPrimaryFrameLock)
+        {
+            _cachedPrimaryFrame = null;
+        }
 
         ReleaseRenderersAsync();
 

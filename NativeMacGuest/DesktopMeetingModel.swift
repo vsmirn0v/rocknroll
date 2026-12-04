@@ -1190,6 +1190,7 @@ import UniformTypeIdentifiers
     private var focusAffinity: (participant: String, source: NativeDesktopVideoSource)?
     enum MediaPresentation { case meeting, floating, infoCard, hidden }
     @Published private(set) var mediaPresentation: MediaPresentation = .meeting
+    let stagePosterCache = DesktopStagePosterCache()
     private var floatingParticipantID: String?
     /// Floating video follows the active speaker only after the speaker holds
     /// for this long, so a lively discussion does not flicker the PiP between
@@ -1316,6 +1317,7 @@ import UniformTypeIdentifiers
             chat.$unreadCoverageIsLimited.dropFirst().map { _ in () }.eraseToAnyPublisher()
         ).sink { [weak self] in self?.objectWillChange.send() }.store(in: &subscriptions)
         chat.reactionHistory.objectWillChange.sink { [weak self] in self?.objectWillChange.send() }.store(in: &subscriptions)
+        stagePosterCache.objectWillChange.sink { [weak self] in self?.objectWillChange.send() }.store(in: &subscriptions)
         if let saved = UserDefaults.standard.object(forKey: meetingVolumeKey) as? Double { meetingVolume = Self.clampedVolume(saved) }
         let initialVolume = meetingVolume
         Task { [engine] in await engine.setPlayoutVolume(initialVolume) }
@@ -1695,6 +1697,19 @@ import UniformTypeIdentifiers
         if focusAffinity?.participant == id, focusAffinity?.source == .screen { return person.sharing == true }
         return display == .all && (person.cameraOn == true || person.sharing == true)
     }
+    func focusedStagePoster(for participantID: String) -> DesktopStagePosterEntry? {
+        guard display != .audioOnly,
+              let person = participants.first(where: { $0.id == participantID }) else { return nil }
+        if person.sharing == true,
+           let screen = stagePosterCache.entry(for: participantID, source: .screen) {
+            return screen
+        }
+        if display == .all, person.cameraOn != false,
+           let camera = stagePosterCache.entry(for: participantID, source: .camera) {
+            return camera
+        }
+        return nil
+    }
     /// The person whose voice is live: a remote speaker first, else this Mac.
     var activeSpeaker: NativeDesktopParticipant? {
         participants.first { $0.speaking == true && !$0.isLocal } ?? participants.first { $0.speaking == true }
@@ -1948,6 +1963,18 @@ import UniformTypeIdentifiers
             }
         }
         updateFloatingAnchor(); updateDemand()
+        var activePosterKeys = Set<DesktopStagePosterKey>()
+        if display != .audioOnly {
+            for person in value.participants {
+                if person.sharing == true {
+                    activePosterKeys.insert(.init(participantID: person.id, source: .screen))
+                }
+                if display == .all, person.cameraOn != false {
+                    activePosterKeys.insert(.init(participantID: person.id, source: .camera))
+                }
+            }
+        }
+        stagePosterCache.evictInactive(activeKeys: activePosterKeys)
         if previous.cameraOn != value.cameraOn || previous.phase != value.phase { refreshSystemReactions() }
         if galleryPage >= galleryPages { galleryPage = max(0, galleryPages - 1) }
         if value.phase == .failed && value.endedByOrganizer {
@@ -2692,6 +2719,7 @@ import UniformTypeIdentifiers
         cancelWorkspaceApprovedOutputs()
         snapshotController.teardown()
         snapshotRegistry.removeAll()
+        stagePosterCache.evictAll()
         participation.stop(.meetingEnded)
         captureCoordinator.beginLeave(sessionID: sessionID); power.stop()
         closed = true; generation = UUID(); snapshot.phase = .leaving; headset.end()

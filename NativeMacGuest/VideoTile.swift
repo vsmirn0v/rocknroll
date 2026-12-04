@@ -223,6 +223,11 @@ final class CompanionVideoSink: NSObject, LKRTCVideoRenderer, MTKViewDelegate, @
         let capturedImage = image
         return await Task.detached(priority: .userInitiated) { SharedTextImage.materialize(capturedImage) }.value
     }
+    func takePreparedForPoster() -> (image: CIImage, crop: CGRect?)? {
+        lock.lock(); defer { lock.unlock() }
+        guard active, let prepared else { return nil }
+        return (prepared.image, crop)
+    }
     var frames: Int { lock.lock(); defer { lock.unlock() }; return count }
     func presentationWindow(from start: Double, to end: Double) -> GuestFrameWindow {
         lock.lock(); defer { lock.unlock() }

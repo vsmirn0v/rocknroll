@@ -1,8 +1,9 @@
 use iced::widget::shader::{self, wgpu};
 use iced::widget::image;
 use iced::{Element, Length, Rectangle};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 const YUV_BT709_WGSL: &str = include_str!("../shaders/yuv_bt709.wgsl");
 
@@ -158,10 +159,28 @@ impl DecodedVideoFrame {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum VideoSourceKind {
+    Camera,
+    Screen,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct FrameCacheKey {
+    pub participant_id: String,
+    pub kind: VideoSourceKind,
+}
+
+#[derive(Debug, Clone)]
+struct CachedVideoFrame {
+    frame: DecodedVideoFrame,
+    updated_at: Instant,
+}
+
 /// Raw-buffer decoded frame snapshot store (off UI thread, zero overlays or window chrome).
 #[derive(Debug, Default, Clone)]
 pub struct MeetingSnapshotStore {
-    frames: Arc<Mutex<HashMap<String, DecodedVideoFrame>>>,
+    frames: Arc<Mutex<HashMap<FrameCacheKey, CachedVideoFrame>>>,
 }
 
 impl MeetingSnapshotStore {
@@ -170,20 +189,71 @@ impl MeetingSnapshotStore {
     }
 
     pub fn update_frame(&self, frame: DecodedVideoFrame) {
+        self.update_frame_for(VideoSourceKind::Camera, frame);
+    }
+
+    pub fn update_frame_for(&self, kind: VideoSourceKind, frame: DecodedVideoFrame) {
+        let key = FrameCacheKey {
+            participant_id: frame.participant_id.clone(),
+            kind,
+        };
         if let Ok(mut map) = self.frames.lock() {
-            map.insert(frame.participant_id.clone(), frame);
+            map.insert(
+                key,
+                CachedVideoFrame {
+                    frame,
+                    updated_at: Instant::now(),
+                },
+            );
         }
     }
 
     pub fn snapshot_rgba(&self, participant_id: &str) -> Option<(u32, u32, Vec<u8>)> {
-        let map = self.frames.lock().ok()?;
-        let frame = map.get(participant_id)?;
+        let frame = self.latest_frame(participant_id)?;
         Some((frame.width, frame.height, frame.to_rgba8()))
     }
 
     pub fn latest_frame(&self, participant_id: &str) -> Option<DecodedVideoFrame> {
+        self.latest_frame_for(participant_id, VideoSourceKind::Screen)
+            .or_else(|| self.latest_frame_for(participant_id, VideoSourceKind::Camera))
+    }
+
+    pub fn latest_frame_for(
+        &self,
+        participant_id: &str,
+        kind: VideoSourceKind,
+    ) -> Option<DecodedVideoFrame> {
         let map = self.frames.lock().ok()?;
-        map.get(participant_id).cloned()
+        let key = FrameCacheKey {
+            participant_id: participant_id.to_string(),
+            kind,
+        };
+        map.get(&key).map(|entry| entry.frame.clone())
+    }
+
+    pub fn latest_frame_age_ms(&self, participant_id: &str, kind: VideoSourceKind) -> Option<u128> {
+        let map = self.frames.lock().ok()?;
+        let key = FrameCacheKey {
+            participant_id: participant_id.to_string(),
+            kind,
+        };
+        map.get(&key)
+            .map(|entry| entry.updated_at.elapsed().as_millis())
+    }
+
+    pub fn evict(&self, participant_id: &str, kind: VideoSourceKind) {
+        if let Ok(mut map) = self.frames.lock() {
+            map.remove(&FrameCacheKey {
+                participant_id: participant_id.to_string(),
+                kind,
+            });
+        }
+    }
+
+    pub fn retain_active(&self, active: &HashSet<FrameCacheKey>) {
+        if let Ok(mut map) = self.frames.lock() {
+            map.retain(|k, _| active.contains(k));
+        }
     }
 
     pub fn clear(&self) {
@@ -526,5 +596,50 @@ mod tests {
         assert_eq!(nv_rgba.len(), 4 * 4 * 4);
         assert!(nv_rgba[0] > 210);
         assert_eq!(uniforms_bytes(VideoColorMatrix::Bt709Limited, false)[0], 1);
+    }
+
+    #[test]
+    fn separates_camera_and_screen_and_evicts_stopped_shares() {
+        let store = MeetingSnapshotStore::new();
+        store.update_frame_for(
+            VideoSourceKind::Camera,
+            DecodedVideoFrame::dummy_color_bars("alice", 32, 18, 1),
+        );
+        store.update_frame_for(
+            VideoSourceKind::Screen,
+            DecodedVideoFrame::dummy_nv12("alice", 64, 36, 2),
+        );
+        assert_eq!(
+            store
+                .latest_frame_for("alice", VideoSourceKind::Screen)
+                .unwrap()
+                .width,
+            64
+        );
+        assert_eq!(
+            store
+                .latest_frame_for("alice", VideoSourceKind::Camera)
+                .unwrap()
+                .width,
+            32
+        );
+        // Prefer screen share when resolving latest_frame().
+        assert_eq!(store.latest_frame("alice").unwrap().width, 64);
+
+        // Evict ended screen share while keeping camera.
+        let active = HashSet::from([FrameCacheKey {
+            participant_id: "alice".into(),
+            kind: VideoSourceKind::Camera,
+        }]);
+        store.retain_active(&active);
+        assert!(store
+            .latest_frame_for("alice", VideoSourceKind::Screen)
+            .is_none());
+        assert!(store
+            .latest_frame_for("alice", VideoSourceKind::Camera)
+            .is_some());
+
+        store.clear();
+        assert!(store.latest_frame("alice").is_none());
     }
 }

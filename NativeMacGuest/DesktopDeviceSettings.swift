@@ -480,6 +480,7 @@ struct NativeDesktopVideoView: NSViewRepresentable {
     var snapshotSourceName: String? = nil
     var snapshotScope: MeetingSnapshotScope = .participantCamera
     var onFirstFrame: ((ObjectIdentifier) -> Void)? = nil
+    var onRetireFrame: ((CIImage, CGRect?) -> Void)? = nil
     func makeCoordinator() -> Coordinator { Coordinator() }
     func makeNSView(context: Context) -> NSView {
         let host = NativeDesktopVideoHost(); host.wantsLayer = true; host.layer?.backgroundColor = NSColor.black.cgColor
@@ -493,7 +494,7 @@ struct NativeDesktopVideoView: NSViewRepresentable {
             sourceName: snapshotSourceName,
             scope: snapshotScope
         )
-        context.coordinator.bind(track: track, mirrored: mirrored, crop: crop, zoom: zoom, pan: pan, onFirstFrame: onFirstFrame, host: host)
+        context.coordinator.bind(track: track, mirrored: mirrored, crop: crop, zoom: zoom, pan: pan, onFirstFrame: onFirstFrame, onRetireFrame: onRetireFrame, host: host)
         bindTextCapture(context.coordinator)
         return host
     }
@@ -505,7 +506,7 @@ struct NativeDesktopVideoView: NSViewRepresentable {
             sourceName: snapshotSourceName,
             scope: snapshotScope
         )
-        context.coordinator.bind(track: track, mirrored: mirrored, crop: crop, zoom: zoom, pan: pan, onFirstFrame: onFirstFrame, host: view)
+        context.coordinator.bind(track: track, mirrored: mirrored, crop: crop, zoom: zoom, pan: pan, onFirstFrame: onFirstFrame, onRetireFrame: onRetireFrame, host: view)
         bindTextCapture(context.coordinator)
     }
     private func bindTextCapture(_ coordinator: Coordinator) {
@@ -526,6 +527,7 @@ struct NativeDesktopVideoView: NSViewRepresentable {
         private var zoom: CGFloat = 1
         private var pan = CGSize.zero
         private var onFirstFrame: ((ObjectIdentifier) -> Void)?
+        private var onRetireFrame: ((CIImage, CGRect?) -> Void)?
         private weak var snapshotRegistry: NativeDesktopSnapshotRegistry?
         private var snapshotSourceID: String?
         private var snapshotParticipantID: String?
@@ -554,11 +556,11 @@ struct NativeDesktopVideoView: NSViewRepresentable {
             guard track === expectedTrack, crop == expectedCrop, mirrored == expectedMirrored else { return nil }
             return await sink?.snapshotImage(expectedCrop: expectedCrop)
         }
-        func bind(track: LKRTCVideoTrack, mirrored: Bool, crop: CGRect?, zoom: CGFloat, pan: CGSize, onFirstFrame: ((ObjectIdentifier) -> Void)? = nil, host: NSView) {
+        func bind(track: LKRTCVideoTrack, mirrored: Bool, crop: CGRect?, zoom: CGFloat, pan: CGSize, onFirstFrame: ((ObjectIdentifier) -> Void)? = nil, onRetireFrame: ((CIImage, CGRect?) -> Void)? = nil, host: NSView) {
             if self.track !== track || self.mirrored != mirrored {
                 retireRenderer(); self.track = track; self.mirrored = mirrored
             }
-            self.crop = crop; self.zoom = zoom; self.pan = pan; self.onFirstFrame = onFirstFrame
+            self.crop = crop; self.zoom = zoom; self.pan = pan; self.onFirstFrame = onFirstFrame; self.onRetireFrame = onRetireFrame
             refreshVisibility(host: host)
         }
         func refreshVisibility(host: NSView) {
@@ -605,6 +607,9 @@ struct NativeDesktopVideoView: NSViewRepresentable {
             if let old = registeredSnapshotID {
                 snapshotRegistry?.unregister(id: old, token: snapshotToken)
                 registeredSnapshotID = nil
+            }
+            if let (image, frameCrop) = sink?.takePreparedForPoster() {
+                onRetireFrame?(image, frameCrop)
             }
             sink?.stop()
             if let sink {

@@ -20,10 +20,14 @@ public:
                           int yStride, int uStride, int vStride,
                           uint32_t width, uint32_t height);
     bool Resize(uint32_t width, uint32_t height);
+    bool Clear();
     bool CaptureRawSnapshotBGRA(std::vector<uint8_t>& outBytes, uint32_t& outWidth, uint32_t& outHeight) const;
 
 private:
+    bool CreateDeviceLocked();
     bool EnsureSwapChainSize(uint32_t width, uint32_t height);
+    bool PresentBgraBytesLocked(const uint8_t* bgra, uint32_t width, uint32_t height);
+    bool PresentCachedBgraLocked();
 
     mutable std::mutex mutex_;
     Microsoft::WRL::ComPtr<ID3D11Device> device_;
@@ -31,8 +35,10 @@ private:
     Microsoft::WRL::ComPtr<IDXGISwapChain1> swapChain_;
     Microsoft::WRL::ComPtr<IUnknown> panelUnknown_;
     std::vector<uint8_t> bgraBuffer_;
-    uint32_t width_ = 0;
-    uint32_t height_ = 0;
+    uint32_t frameWidth_ = 0;
+    uint32_t frameHeight_ = 0;
+    uint32_t swapChainWidth_ = 0;
+    uint32_t swapChainHeight_ = 0;
 };
 
 }  // namespace rocknroll::media
@@ -51,5 +57,6 @@ __declspec(dllexport) int __stdcall rnr_renderer_present_i420(
     uint32_t width,
     uint32_t height);
 __declspec(dllexport) int __stdcall rnr_renderer_resize(void* handle, uint32_t width, uint32_t height);
+__declspec(dllexport) int __stdcall rnr_renderer_clear(void* handle);
 __declspec(dllexport) void __stdcall rnr_renderer_destroy_async(void* handle);
 }

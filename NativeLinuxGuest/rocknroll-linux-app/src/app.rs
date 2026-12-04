@@ -9,8 +9,10 @@ use crate::updater::{check_updates_combined, UpdateChannel, UpdateCheckReport};
 #[cfg(feature = "livekit-webrtc")]
 use crate::video_widget::{PlanarFrameData, VideoColorMatrix};
 use crate::video_widget::{
-    software_render_forced, video_tile_view, DecodedVideoFrame, MeetingSnapshotStore,
+    software_render_forced, video_tile_view, DecodedVideoFrame, FrameCacheKey,
+    MeetingSnapshotStore, VideoSourceKind,
 };
+use std::collections::HashSet;
 use chrono::Utc;
 use iced::keyboard::{self, key::Named, Key, Modifiers};
 use iced::widget::{
@@ -417,18 +419,26 @@ impl RockLinuxApp {
                             if let Some(sess) = guard.as_ref() {
                                 if let Some(vf) = sess.poll_latest_video_frame(call.last_video_seq) {
                                     call.last_video_seq = vf.sequence;
-                                    self.snapshots.update_frame(DecodedVideoFrame {
-                                        participant_id: vf.participant_id,
-                                        width: vf.width,
-                                        height: vf.height,
-                                        color_matrix: VideoColorMatrix::Bt709Limited,
-                                        data: PlanarFrameData::I420 {
-                                            y: vf.y,
-                                            u: vf.u,
-                                            v: vf.v,
+                                    let kind = if vf.is_screen_share {
+                                        VideoSourceKind::Screen
+                                    } else {
+                                        VideoSourceKind::Camera
+                                    };
+                                    self.snapshots.update_frame_for(
+                                        kind,
+                                        DecodedVideoFrame {
+                                            participant_id: vf.participant_id,
+                                            width: vf.width,
+                                            height: vf.height,
+                                            color_matrix: VideoColorMatrix::Bt709Limited,
+                                            data: PlanarFrameData::I420 {
+                                                y: vf.y,
+                                                u: vf.u,
+                                                v: vf.v,
+                                            },
+                                            generation: vf.sequence,
                                         },
-                                        generation: vf.sequence,
-                                    });
+                                    );
                                 }
                                 let live_parts = sess.list_participants();
                                 if !live_parts.is_empty() {
@@ -453,6 +463,27 @@ impl RockLinuxApp {
                                     }
                                     call.ordered_ids = call.roster_cache.order(&next);
                                     call.participants = next;
+                                    let active_keys: HashSet<FrameCacheKey> = call
+                                        .participants
+                                        .iter()
+                                        .flat_map(|p| {
+                                            let mut keys = Vec::new();
+                                            if p.is_sharing {
+                                                keys.push(FrameCacheKey {
+                                                    participant_id: p.id.clone(),
+                                                    kind: VideoSourceKind::Screen,
+                                                });
+                                            }
+                                            if p.has_video {
+                                                keys.push(FrameCacheKey {
+                                                    participant_id: p.id.clone(),
+                                                    kind: VideoSourceKind::Camera,
+                                                });
+                                            }
+                                            keys
+                                        })
+                                        .collect();
+                                    self.snapshots.retain_active(&active_keys);
                                 }
                             }
                         }
@@ -481,6 +512,27 @@ impl RockLinuxApp {
                         }
                         call.ordered_ids = call.roster_cache.order(&next);
                         call.participants = next;
+                        let active_keys: HashSet<FrameCacheKey> = call
+                            .participants
+                            .iter()
+                            .flat_map(|p| {
+                                let mut keys = Vec::new();
+                                if p.is_sharing {
+                                    keys.push(FrameCacheKey {
+                                        participant_id: p.id.clone(),
+                                        kind: VideoSourceKind::Screen,
+                                    });
+                                }
+                                if p.has_video {
+                                    keys.push(FrameCacheKey {
+                                        participant_id: p.id.clone(),
+                                        kind: VideoSourceKind::Camera,
+                                    });
+                                }
+                                keys
+                            })
+                            .collect();
+                        self.snapshots.retain_active(&active_keys);
                         for chat in jitsi.drain_chat_messages() {
                             call.chat_messages.push((chat.sender_name, chat.text));
                         }
@@ -489,15 +541,24 @@ impl RockLinuxApp {
                                 Some(format!("{}: {}", react.sender_name, react.reaction));
                         }
                     }
-                    for p in &call.participants {
-                        if self.snapshots.latest_frame(&p.id).is_none() {
-                            let frame = DecodedVideoFrame::dummy_color_bars(
-                                &p.id,
-                                320,
-                                180,
-                                self.frame_gen,
-                            );
-                            self.snapshots.update_frame(frame);
+                    let has_live_backend = {
+                        #[cfg(feature = "livekit-webrtc")]
+                        let livekit_active = call.livekit.is_some();
+                        #[cfg(not(feature = "livekit-webrtc"))]
+                        let livekit_active = false;
+                        livekit_active || call.jitsi.is_some()
+                    };
+                    if !has_live_backend {
+                        for p in &call.participants {
+                            if self.snapshots.latest_frame(&p.id).is_none() {
+                                let frame = DecodedVideoFrame::dummy_color_bars(
+                                    &p.id,
+                                    320,
+                                    180,
+                                    self.frame_gen,
+                                );
+                                self.snapshots.update_frame(frame);
+                            }
                         }
                     }
                     if let Some(toast) = jitsi_reaction_toast {
@@ -1053,12 +1114,10 @@ impl RockLinuxApp {
                     if self.call.is_some() {
                         match self.hardware.compositor.active_call_close_action {
                             WindowCloseAction::HideToTrayAndReleaseVideo => {
-                                self.snapshots.clear();
                                 self.show_toast("Minimized to tray while call remains active");
                                 return window::minimize(wid, true);
                             }
                             WindowCloseAction::MinimizeAndRaisePipAndReleaseVideo => {
-                                self.snapshots.clear();
                                 self.show_toast(
                                     "No system tray: minimized window & opened Floating PiP",
                                 );
@@ -1361,27 +1420,73 @@ impl RockLinuxApp {
             return column![text("No active meeting. Join from Home.").size(16)].into();
         };
 
+        let sharing_ids: Vec<String> = call
+            .participants
+            .iter()
+            .filter(|p| p.is_sharing && !p.is_local)
+            .map(|p| p.id.clone())
+            .collect();
         let sub_plan = compute_viewport_subscriptions(
             &call.ordered_ids,
             call.gallery_page * GALLERY_PAGE_SIZE,
             GALLERY_PAGE_SIZE,
             None,
             call.focused_participant.as_deref(),
-            &[],
+            &sharing_ids,
         );
 
+        let has_live_backend = {
+            #[cfg(feature = "livekit-webrtc")]
+            let livekit_active = call.livekit.is_some();
+            #[cfg(not(feature = "livekit-webrtc"))]
+            let livekit_active = false;
+            livekit_active || call.jitsi.is_some()
+        };
+
         let mut gallery = row![].spacing(10);
-        for pid in &sub_plan.subscribed_camera_ids {
-            let frame = self
-                .snapshots
-                .latest_frame(pid)
-                .unwrap_or_else(|| DecodedVideoFrame::dummy_color_bars(pid, 320, 180, self.frame_gen));
+        for pid in sub_plan
+            .subscribed_share_ids
+            .iter()
+            .chain(sub_plan.subscribed_camera_ids.iter())
+        {
+            let is_share = sub_plan.subscribed_share_ids.contains(pid);
+            let cached_frame = if is_share {
+                self.snapshots.latest_frame_for(pid, VideoSourceKind::Screen)
+            } else {
+                self.snapshots.latest_frame_for(pid, VideoSourceKind::Camera)
+            };
+            let updating_stale = is_share
+                && has_live_backend
+                && self
+                    .snapshots
+                    .latest_frame_age_ms(pid, VideoSourceKind::Screen)
+                    .map(|ms| ms > 500)
+                    .unwrap_or(false);
+            let surface: Element<'_, Message> = if let Some(frame) = cached_frame {
+                video_tile_view(&frame, software_render_forced())
+            } else if has_live_backend {
+                container(text("Waiting for stream…").size(12))
+                    .center_x(Length::Fill)
+                    .center_y(Length::Fill)
+                    .into()
+            } else {
+                let fallback =
+                    DecodedVideoFrame::dummy_color_bars(pid, 320, 180, self.frame_gen);
+                video_tile_view(&fallback, software_render_forced())
+            };
+            let title = if is_share && updating_stale {
+                format!("{pid} (Screen · Updating…)")
+            } else if is_share {
+                format!("{pid} (Screen)")
+            } else {
+                pid.clone()
+            };
             let tile = column![
-                container(video_tile_view(&frame, software_render_forced()))
+                container(surface)
                     .width(Length::Fixed(300.0))
                     .height(Length::Fixed(170.0)),
                 row![
-                    text(pid.clone()).size(12),
+                    text(title).size(12),
                     horizontal_space(),
                     button("Focus").on_press(Message::PinParticipant(Some(pid.clone()))),
                     button("Snap").on_press(Message::CaptureSnapshot(pid.clone())),
@@ -1483,9 +1588,31 @@ impl RockLinuxApp {
             .map(|c| c.room_label.as_str())
             .unwrap_or("Rock'n'Roll PiP");
         let muted = self.call.as_ref().map(|c| c.muted).unwrap_or(true);
-        let frame = DecodedVideoFrame::dummy_color_bars("pip-stage", 280, 140, self.frame_gen);
+        let pip_frame = self
+            .call
+            .as_ref()
+            .and_then(|c| {
+                c.participants
+                    .iter()
+                    .find(|p| p.is_sharing && !p.is_local)
+                    .and_then(|p| self.snapshots.latest_frame_for(&p.id, VideoSourceKind::Screen))
+                    .or_else(|| {
+                        c.focused_participant
+                            .as_deref()
+                            .and_then(|id| self.snapshots.latest_frame(id))
+                    })
+                    .or_else(|| {
+                        c.participants
+                            .iter()
+                            .find(|p| !p.is_local)
+                            .and_then(|p| self.snapshots.latest_frame(&p.id))
+                    })
+            })
+            .unwrap_or_else(|| {
+                DecodedVideoFrame::dummy_color_bars("pip-stage", 280, 140, self.frame_gen)
+            });
         column![
-            container(video_tile_view(&frame, software_render_forced()))
+            container(video_tile_view(&pip_frame, software_render_forced()))
                 .width(Length::Fill)
                 .height(Length::Fixed(130.0)),
             row![

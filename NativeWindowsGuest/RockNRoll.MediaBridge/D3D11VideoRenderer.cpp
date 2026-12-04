@@ -113,8 +113,13 @@ D3D11VideoRenderer::~D3D11VideoRenderer() {
     device_.Reset();
 }
 
-bool D3D11VideoRenderer::Initialize(IUnknown* swapChainPanelNative) {
-    std::lock_guard<std::mutex> lock(mutex_);
+bool D3D11VideoRenderer::CreateDeviceLocked() {
+    swapChain_.Reset();
+    context_.Reset();
+    device_.Reset();
+    swapChainWidth_ = 0;
+    swapChainHeight_ = 0;
+
     UINT flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT;
     D3D_FEATURE_LEVEL levels[] = { D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_10_0 };
 
@@ -128,7 +133,12 @@ bool D3D11VideoRenderer::Initialize(IUnknown* swapChainPanelNative) {
             levels, ARRAYSIZE(levels), D3D11_SDK_VERSION,
             &device_, nullptr, &context_);
     }
-    if (FAILED(hr)) {
+    return SUCCEEDED(hr);
+}
+
+bool D3D11VideoRenderer::Initialize(IUnknown* swapChainPanelNative) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!CreateDeviceLocked()) {
         return false;
     }
 
@@ -139,22 +149,24 @@ bool D3D11VideoRenderer::Initialize(IUnknown* swapChainPanelNative) {
 bool D3D11VideoRenderer::EnsureSwapChainSize(uint32_t width, uint32_t height) {
     if (!device_ || width == 0 || height == 0) return false;
     if (!panelUnknown_) {
-        width_ = width;
-        height_ = height;
+        swapChainWidth_ = width;
+        swapChainHeight_ = height;
         return true;
     }
 
     if (swapChain_) {
-        if (width_ == width && height_ == height) {
+        if (swapChainWidth_ == width && swapChainHeight_ == height) {
             return true;
         }
         HRESULT hr = swapChain_->ResizeBuffers(2, width, height, DXGI_FORMAT_B8G8R8A8_UNORM, 0);
         if (SUCCEEDED(hr)) {
-            width_ = width;
-            height_ = height;
+            swapChainWidth_ = width;
+            swapChainHeight_ = height;
             return true;
         }
         swapChain_.Reset();
+        swapChainWidth_ = 0;
+        swapChainHeight_ = 0;
     }
 
     Microsoft::WRL::ComPtr<IDXGIDevice> dxgiDevice;
@@ -193,14 +205,68 @@ bool D3D11VideoRenderer::EnsureSwapChainSize(uint32_t width, uint32_t height) {
         }
     }
 
-    width_ = width;
-    height_ = height;
+    swapChainWidth_ = width;
+    swapChainHeight_ = height;
     return true;
+}
+
+bool D3D11VideoRenderer::PresentBgraBytesLocked(const uint8_t* bgra, uint32_t width, uint32_t height) {
+    if (!device_ || !context_ || !bgra || width == 0 || height == 0) return false;
+    if (!EnsureSwapChainSize(width, height)) {
+        return false;
+    }
+    if (!swapChain_) {
+        return true;
+    }
+
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        Microsoft::WRL::ComPtr<ID3D11Texture2D> backBuffer;
+        HRESULT hr = swapChain_->GetBuffer(0, IID_PPV_ARGS(&backBuffer));
+        if (SUCCEEDED(hr) && backBuffer) {
+            context_->UpdateSubresource(backBuffer.Get(), 0, nullptr, bgra, width * 4, 0);
+            hr = swapChain_->Present(1, 0);
+            if (SUCCEEDED(hr)) {
+                return true;
+            }
+        }
+        if (hr != DXGI_ERROR_DEVICE_REMOVED && hr != DXGI_ERROR_DEVICE_RESET) {
+            return false;
+        }
+        if (!CreateDeviceLocked() || !EnsureSwapChainSize(width, height) || !swapChain_) {
+            return false;
+        }
+    }
+    return false;
+}
+
+bool D3D11VideoRenderer::PresentCachedBgraLocked() {
+    if (frameWidth_ == 0 || frameHeight_ == 0 || bgraBuffer_.size() < static_cast<size_t>(frameWidth_) * frameHeight_ * 4) {
+        return false;
+    }
+    return PresentBgraBytesLocked(bgraBuffer_.data(), frameWidth_, frameHeight_);
 }
 
 bool D3D11VideoRenderer::Resize(uint32_t width, uint32_t height) {
     std::lock_guard<std::mutex> lock(mutex_);
+    if (frameWidth_ > 0 && frameHeight_ > 0 && !bgraBuffer_.empty()) {
+        return PresentCachedBgraLocked();
+    }
     return EnsureSwapChainSize(width, height);
+}
+
+bool D3D11VideoRenderer::Clear() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    bgraBuffer_.clear();
+    frameWidth_ = 0;
+    frameHeight_ = 0;
+    if (!device_ || !context_) return true;
+    uint32_t clearW = swapChainWidth_ > 0 ? swapChainWidth_ : 640;
+    uint32_t clearH = swapChainHeight_ > 0 ? swapChainHeight_ : 360;
+    std::vector<uint8_t> black(static_cast<size_t>(clearW) * clearH * 4, 0);
+    for (size_t i = 3; i < black.size(); i += 4) {
+        black[i] = 255;
+    }
+    return PresentBgraBytesLocked(black.data(), clearW, clearH);
 }
 
 bool D3D11VideoRenderer::PresentI420Frame(
@@ -220,18 +286,9 @@ bool D3D11VideoRenderer::PresentI420Frame(
     }
 
     ConvertI420ToBgraBT709(y, u, v, yStride, uStride, vStride, width, height, bgraBuffer_);
-    if (!EnsureSwapChainSize(width, height)) {
-        return false;
-    }
-
-    if (swapChain_) {
-        Microsoft::WRL::ComPtr<ID3D11Texture2D> backBuffer;
-        if (SUCCEEDED(swapChain_->GetBuffer(0, IID_PPV_ARGS(&backBuffer))) && backBuffer) {
-            context_->UpdateSubresource(backBuffer.Get(), 0, nullptr, bgraBuffer_.data(), width * 4, 0);
-            swapChain_->Present(1, 0);
-        }
-    }
-    return true;
+    frameWidth_ = width;
+    frameHeight_ = height;
+    return PresentCachedBgraLocked();
 }
 
 bool D3D11VideoRenderer::CaptureRawSnapshotBGRA(
@@ -239,9 +296,9 @@ bool D3D11VideoRenderer::CaptureRawSnapshotBGRA(
     uint32_t& outWidth,
     uint32_t& outHeight) const {
     std::lock_guard<std::mutex> lock(mutex_);
-    if (width_ == 0 || height_ == 0 || bgraBuffer_.empty()) return false;
-    outWidth = width_;
-    outHeight = height_;
+    if (frameWidth_ == 0 || frameHeight_ == 0 || bgraBuffer_.empty()) return false;
+    outWidth = frameWidth_;
+    outHeight = frameHeight_;
     outBytes = bgraBuffer_;
     return true;
 }
@@ -281,6 +338,12 @@ __declspec(dllexport) int __stdcall rnr_renderer_resize(void* handle, uint32_t w
     if (!handle) return 0;
     auto* renderer = static_cast<rocknroll::media::D3D11VideoRenderer*>(handle);
     return renderer->Resize(width, height) ? 1 : 0;
+}
+
+__declspec(dllexport) int __stdcall rnr_renderer_clear(void* handle) {
+    if (!handle) return 0;
+    auto* renderer = static_cast<rocknroll::media::D3D11VideoRenderer*>(handle);
+    return renderer->Clear() ? 1 : 0;
 }
 
 __declspec(dllexport) void __stdcall rnr_renderer_destroy_async(void* handle) {
