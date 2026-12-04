@@ -2537,21 +2537,28 @@
 "Deny" = "Отклонить";
 
 /* Native update status and safety */
+"An update is ready to install." = "Обновление готово к установке.";
 "An update is waiting until the meeting ends." = "Обновление ожидает завершения встречи.";
+"An update will install when you quit." = "Обновление установится при выходе из приложения.";
 "Another copy of RockNRoll is already running." = "Уже запущена другая копия Rock’n’Roll.";
 "Build %ld was downloaded earlier. Build %ld is newer: install %ld now and the app checks again after it restarts, or download %ld directly." = "Ранее была загружена сборка %ld. Уже доступна более новая сборка %ld. Установите сборку %ld, и после перезапуска приложение снова проверит обновления, или скачайте сборку %ld напрямую.";
 "Checking for updates…" = "Проверка обновлений…";
 "Checking in the background. Installation will wait until the meeting ends." = "Обновления проверяются в фоновом режиме. Установка начнётся после завершения встречи.";
 "Download build %ld" = "Скачать сборку %ld";
+"Downloading update…" = "Загрузка обновления…";
 "Finish updating to build %ld before joining a meeting." = "Завершите обновление до сборки %ld, прежде чем подключаться к встрече.";
 "Installed version" = "Установленная версия";
+"Installing update…" = "Установка обновления…";
 "Media could not stop safely for the update. Leave any private check and try again." = "Не удалось безопасно остановить звук и видео для обновления. Завершите проверку устройств, если она открыта, и повторите попытку.";
+"Preparing update…" = "Подготовка обновления…";
 "The update build number is invalid or older than the pending update." = "Номер сборки недействителен или меньше номера уже подготовленного обновления.";
 "The update has not been safely prepared." = "Обновление ещё не подготовлено к безопасной установке.";
 "The update installer may already be running." = "Возможно, программа установки обновления уже запущена.";
 "The update will install after the meeting ends." = "Обновление установится после завершения встречи.";
 "Update safety could not be verified: %@" = "Не удалось проверить безопасность обновления: %@";
 "Updates install only when no meeting is active." = "Обновления устанавливаются, когда нет активных встреч.";
+"Version %@ (%ld) is available." = "Доступна версия %@ (%ld).";
+"Version %@ (%ld) will install when you quit." = "Версия %@ (%ld) установится при выходе из приложения.";
 
 /* Participate lifecycle */
 "Access to the approved notes expired. Review the notes before using them again." = "Срок доступа к одобренным заметкам истёк. Проверьте заметки, прежде чем снова разрешить их использование.";

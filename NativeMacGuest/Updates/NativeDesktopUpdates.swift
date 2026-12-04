@@ -38,6 +38,7 @@ import SwiftUI
     private var stagedInstallAction: (() -> Void)?
     private var stagedAppcastItem: SUAppcastItem?
     private var driver: MeetingSafeUpdateDriver!
+    var userDriver: SPUUserDriver { driver }
     private(set) var updater: SPUUpdater!
     var busy: () -> Bool = { true }
     var channelLocked: Bool { safety.recoveryTargetBuild != nil || prepared || updater?.sessionInProgress == true }
@@ -50,6 +51,8 @@ import SwiftUI
     private var stage2Requested = false
     private var cycleActive = false
     private var cycleEpoch = UUID()
+    private var activeUpdateItem: SUAppcastItem?
+    private var extractedUpdate: (version: String, build: Int)?
     private var mediaPreparedForInstall = false
     private var mediaPreparation: Task<Bool, Never>?
     private let mediaGate: NativeDesktopUpdateMediaGate
@@ -81,6 +84,7 @@ import SwiftUI
         updater = SPUUpdater(hostBundle: .main, applicationBundle: .main, userDriver: driver, delegate: self)
         safety.objectWillChange.sink { [weak self] in self?.objectWillChange.send() }.store(in: &subscriptions)
         updater.publisher(for: \.canCheckForUpdates).sink { [weak self] _ in self?.objectWillChange.send() }.store(in: &subscriptions)
+        updater.publisher(for: \.sessionInProgress).sink { [weak self] _ in self?.objectWillChange.send() }.store(in: &subscriptions)
         if let target = safety.recoveryTargetBuild {
             status = L("Finish updating to build %ld before joining a meeting.", target)
             prepared = true
@@ -149,6 +153,10 @@ import SwiftUI
         }
         guard updater.canCheckForUpdates else { return }
         if busy() {
+            if updater.sessionInProgress {
+                status = L("An update is waiting until the meeting ends.")
+                return
+            }
             status = L("Checking in the background. Installation will wait until the meeting ends.")
             updater.checkForUpdatesInBackground()
         } else { updater.checkForUpdates() }
@@ -309,20 +317,37 @@ import SwiftUI
     func updater(_ updater: SPUUpdater, mayPerform updateCheck: SPUUpdateCheck) throws {
         guard !safety.installationReserved else { throw NativeUpdateSafety.SafetyError.installerMayRun }
         status = L("Checking for updates…")
-        cycleActive = true; cycleEpoch = UUID(); installWhenIdle = nil; deferred.removeAll(); driver.invalidate()
+        cycleActive = true; cycleEpoch = UUID(); activeUpdateItem = nil; installWhenIdle = nil; deferred.removeAll(); driver.invalidate()
+        probeLog("update-check-started", ["kind": updateCheck.rawValue])
     }
     func allowedChannels(for updater: SPUUpdater) -> Set<String> { beta ? ["beta"] : [] }
     func updaterShouldPromptForPermissionToCheck(forUpdates updater: SPUUpdater) -> Bool { false }
     func updater(_ updater: SPUUpdater, didFindValidUpdate item: SUAppcastItem) {
+        activeUpdateItem = item
         guard let target = Int(item.versionString) else { return }
         _ = makeDiff(for: item, targetBuild: target)
         refreshChangelogHistory()
+        probeLog("update-found", ["build": target])
     }
     func updater(_ updater: SPUUpdater, shouldProceedWithUpdate item: SUAppcastItem, updateCheck: SPUUpdateCheck) throws {
         guard cycleActive, let target = Int(item.versionString) else { throw NativeUpdateSafety.SafetyError.invalidBuild }
+        activeUpdateItem = item
         try safety.prepareUpdate(targetBuild: target); prepared = true
     }
-    func updater(_ updater: SPUUpdater, willExtractUpdate item: SUAppcastItem) { safety.markInstallerMayRun() }
+    func updater(_ updater: SPUUpdater, willDownloadUpdate item: SUAppcastItem, with request: NSMutableURLRequest) {
+        activeUpdateItem = item
+        status = L("Downloading update…")
+        probeLog("update-download-started", ["build": Int(item.versionString) ?? 0])
+    }
+    func updater(_ updater: SPUUpdater, willExtractUpdate item: SUAppcastItem) {
+        activeUpdateItem = item
+        safety.markInstallerMayRun()
+        if let target = Int(item.versionString) {
+            extractedUpdate = (item.displayVersionString, target)
+        }
+        status = L("Preparing update…")
+        probeLog("update-extract-started", ["build": Int(item.versionString) ?? 0])
+    }
     func updater(_ updater: SPUUpdater, willInstallUpdate item: SUAppcastItem) { stage2Requested = true }
     func updaterShouldRelaunchApplication(_ updater: SPUUpdater) -> Bool {
         let alreadyReserved = safety.installationReserved
@@ -335,14 +360,16 @@ import SwiftUI
         ])
         return allowed
     }
-    func updater(_ updater: SPUUpdater, willInstallUpdateOnQuit item: SUAppcastItem, immediateInstallationBlock action: @escaping () -> Void) -> Bool {
-        guard cycleActive, prepareChoice(item), let target = Int(item.versionString) else { return true }
+    @discardableResult
+    private func stageUpdate(_ item: SUAppcastItem, action: @escaping () -> Void) -> Bool {
+        guard cycleActive, prepareChoice(item), let target = Int(item.versionString) else { return false }
         let epoch = cycleEpoch
         let diff = makeDiff(for: item, targetBuild: target)
         stagedAppcastItem = item
         stagedUpdate = StagedUpdate(version: item.displayVersionString, build: target, diff: diff)
         stagedInstallNotice = nil
         bannerDismissedBuild = nil
+        extractedUpdate = (item.displayVersionString, target)
         refreshChangelogHistory()
         stagedInstallAction = { [weak self] in
             guard let self, self.cycleActive, self.cycleEpoch == epoch else { return }
@@ -350,21 +377,61 @@ import SwiftUI
         }
         compareWithPublished(item)
         status = L("Version %@ (%ld) is ready to install.", item.displayVersionString, target)
+        probeLog("update-ready", ["build": target])
         return true
+    }
+    func noteUpdateFound(_ item: SUAppcastItem, state: SPUUserUpdateState) {
+        activeUpdateItem = item
+        guard let target = Int(item.versionString) else { return }
+        status = state.stage == .installing
+            ? L("Version %@ (%ld) is ready to install.", item.displayVersionString, target)
+            : L("Version %@ (%ld) is available.", item.displayVersionString, target)
+    }
+    func noteDownloadInitiated() {
+        status = L("Downloading update…")
+    }
+    func noteExtractionStarted() {
+        status = L("Preparing update…")
+    }
+    func noteInstallingUpdate() {
+        status = L("Installing update…")
+    }
+    func stageInteractiveReadyUpdate(install: @escaping () -> Void) {
+        guard let item = activeUpdateItem else {
+            status = L("An update is ready to install.")
+            return
+        }
+        _ = stageUpdate(item, action: install)
+    }
+    func updater(_ updater: SPUUpdater, willInstallUpdateOnQuit item: SUAppcastItem, immediateInstallationBlock action: @escaping () -> Void) -> Bool {
+        stageUpdate(item, action: action)
     }
     func updater(_ updater: SPUUpdater, didAbortWithError error: Error) {
         status = error.localizedDescription
+        let nsError = error as NSError
+        probeLog("update-aborted", ["domain": nsError.domain, "code": nsError.code])
         if !stage2Requested { safety.releaseReservationAfterVerifiedStage2NotRequested() }
         invalidateCycle()
     }
     func updater(_ updater: SPUUpdater, didFinishUpdateCycleFor updateCheck: SPUUpdateCheck, error: Error?) {
         invalidateCycle()
         clearPreparedIfSafe()
-        if error == nil, !prepared { status = L("Updates install only when no meeting is active.") }
+        probeLog("update-cycle-finished", ["prepared": prepared, "hasError": error != nil])
+        if error == nil {
+            if !prepared {
+                status = L("Updates install only when no meeting is active.")
+            } else if let target = safety.recoveryTargetBuild {
+                status = L("Finish updating to build %ld before joining a meeting.", target)
+            } else if let extracted = extractedUpdate {
+                status = L("Version %@ (%ld) will install when you quit.", extracted.version, extracted.build)
+            } else {
+                status = L("An update will install when you quit.")
+            }
+        }
     }
     private func invalidateCycle() {
         let epoch = cycleEpoch
-        cycleActive = false; cycleEpoch = UUID(); installWhenIdle = nil; stagedInstallAction = nil
+        cycleActive = false; cycleEpoch = UUID(); activeUpdateItem = nil; installWhenIdle = nil; stagedInstallAction = nil
         stagedUpdate = nil; stagedInstallNotice = nil; stagedAppcastItem = nil; showingChangelogSheet = false; newerThanDownloaded = nil
         deferred.removeAll(); driver.invalidate()
         refreshChangelogHistory()
@@ -416,8 +483,10 @@ import SwiftUI
     }
     func show(_ request: SPUUpdatePermissionRequest, reply: @escaping (SUUpdatePermissionResponse) -> Void) { present { self.standard.show(request, reply: reply) } }
     func showUserInitiatedUpdateCheck(cancellation: @escaping () -> Void) { present { self.standard.showUserInitiatedUpdateCheck(cancellation: cancellation) } }
+    func showUpdateInFocus() { present { self.standard.showUpdateInFocus() } }
     func showUpdateFound(with item: SUAppcastItem, state: SPUUserUpdateState, reply: @escaping (SPUUserUpdateChoice) -> Void) {
         let token = generation
+        owner?.noteUpdateFound(item, state: state)
         if state.stage != .notDownloaded { owner?.compareWithPublished(item) }
         present { self.standard.showUpdateFound(with: item, state: state) { choice in
             guard self.generation == token else { return }
@@ -429,19 +498,36 @@ import SwiftUI
     func showUpdateReleaseNotesFailedToDownloadWithError(_ error: Error) { present { self.standard.showUpdateReleaseNotesFailedToDownloadWithError(error) } }
     func showUpdateNotFoundWithError(_ error: Error, acknowledgement: @escaping () -> Void) { present { self.standard.showUpdateNotFoundWithError(error, acknowledgement: acknowledgement) } }
     func showUpdaterError(_ error: Error, acknowledgement: @escaping () -> Void) { present { self.standard.showUpdaterError(error, acknowledgement: acknowledgement) } }
-    func showDownloadInitiated(cancellation: @escaping () -> Void) { present { self.standard.showDownloadInitiated(cancellation: cancellation) } }
+    func showDownloadInitiated(cancellation: @escaping () -> Void) {
+        owner?.noteDownloadInitiated()
+        present { self.standard.showDownloadInitiated(cancellation: cancellation) }
+    }
     func showDownloadDidReceiveExpectedContentLength(_ length: UInt64) { standard.showDownloadDidReceiveExpectedContentLength(length) }
     func showDownloadDidReceiveData(ofLength length: UInt64) { standard.showDownloadDidReceiveData(ofLength: length) }
-    func showDownloadDidStartExtractingUpdate() { present { self.standard.showDownloadDidStartExtractingUpdate() } }
+    func showDownloadDidStartExtractingUpdate() {
+        owner?.noteExtractionStarted()
+        present { self.standard.showDownloadDidStartExtractingUpdate() }
+    }
     func showExtractionReceivedProgress(_ progress: Double) { standard.showExtractionReceivedProgress(progress) }
     func showReady(toInstallAndRelaunch reply: @escaping (SPUUserUpdateChoice) -> Void) {
         let token = generation
+        var replied = false
+        let replyOnce: (SPUUserUpdateChoice) -> Void = { [weak self] choice in
+            guard let self, self.generation == token, !replied else { return }
+            replied = true
+            reply(choice)
+        }
+        owner?.stageInteractiveReadyUpdate {
+            replyOnce(.install)
+        }
         present { self.standard.showReady { choice in
-            guard self.generation == token else { return }; self.owner?.installChoice(choice, reply: reply)
+            guard self.generation == token, !replied else { return }
+            self.owner?.installChoice(choice, reply: replyOnce)
         } }
     }
     func showInstallingUpdate(withApplicationTerminated terminated: Bool, retryTerminatingApplication retry: @escaping () -> Void) {
         let token = generation
+        owner?.noteInstallingUpdate()
         present { self.standard.showInstallingUpdate(withApplicationTerminated: terminated) {
             guard self.generation == token, !terminated else { return }
             self.owner?.installChoice(.install) { if $0 == .install { retry() } }

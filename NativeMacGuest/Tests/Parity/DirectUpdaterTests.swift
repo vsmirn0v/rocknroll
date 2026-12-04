@@ -180,8 +180,8 @@ private actor DirectUpdaterCalendar: CalendarReading {
         updates.updater(updates.updater, didFinishUpdateCycleFor: .updates, error: failure)
         var replies = 0, installerBlocks = 0
         updates.installChoice(.install) { _ in replies += 1 }
-        _ = updates.updater(updates.updater, willInstallUpdateOnQuit: item,
-                            immediateInstallationBlock: { installerBlocks += 1 })
+        XCTAssertFalse(updates.updater(updates.updater, willInstallUpdateOnQuit: item,
+                            immediateInstallationBlock: { installerBlocks += 1 }))
         XCTAssertFalse(updates.updaterShouldRelaunchApplication(updates.updater))
         XCTAssertFalse(updates.prepareChoice(item), "A stale UI choice cannot rearm a completed cycle")
         XCTAssertThrowsError(try updates.updater(updates.updater, shouldProceedWithUpdate: item, updateCheck: .updates))
@@ -292,8 +292,8 @@ private actor DirectUpdaterCalendar: CalendarReading {
         let item = try prepare(fixture)
         var presentations = 0, installerBlocks = 0
         updates.showWhenIdle { presentations += 1 }
-        _ = updates.updater(updates.updater, willInstallUpdateOnQuit: item,
-                            immediateInstallationBlock: { installerBlocks += 1 })
+        XCTAssertTrue(updates.updater(updates.updater, willInstallUpdateOnQuit: item,
+                            immediateInstallationBlock: { installerBlocks += 1 }))
         updates.updater(updates.updater, didAbortWithError: failure)
         updates.updater(updates.updater, didFinishUpdateCycleFor: .updates, error: failure)
         busy = false; updates.activityChanged()
@@ -511,6 +511,72 @@ private actor DirectUpdaterCalendar: CalendarReading {
         XCTAssertEqual(installCalls, 0)
         XCTAssertNotNil(updates.stagedInstallNotice)
         XCTAssertEqual(updates.stagedInstallNotice, updates.status)
+    }
+
+    func testUserDriverImplementsShowUpdateInFocus() throws {
+        let fixture = try fixture()
+        XCTAssertTrue((fixture.updates.userDriver as AnyObject).responds(to: #selector(SPUUserDriver.showUpdateInFocus)))
+    }
+
+    func testInteractiveUpdateProgressAndReadyStagesInAppRestartAndRepliesOnce() throws {
+        let fixture = try fixture(), updates = fixture.updates
+        var busy = false
+        updates.busy = { busy }
+        try begin(fixture, check: .updates)
+        XCTAssertEqual(updates.status, L("Checking for updates…"))
+
+        let item = try self.item("102", shortVersion: "0.3.0", description: "### 0.3.0 (102) — 2026-12-04\n- Fix updater hang")
+        updates.updater(updates.updater, didFindValidUpdate: item)
+        try updates.updater(updates.updater, shouldProceedWithUpdate: item, updateCheck: .updates)
+        XCTAssertTrue(fixture.fenceExists)
+
+        updates.updater(updates.updater, willDownloadUpdate: item, with: NSMutableURLRequest(url: URL(string: "https://example.test/RockNRoll-102.dmg")!))
+        XCTAssertEqual(updates.status, L("Downloading update…"))
+
+        updates.updater(updates.updater, willExtractUpdate: item)
+        XCTAssertEqual(updates.status, L("Preparing update…"))
+
+        var stageReplies = 0
+        updates.stageInteractiveReadyUpdate { stageReplies += 1 }
+        XCTAssertEqual(updates.stagedUpdate?.build, 102)
+        XCTAssertEqual(updates.status, L("Version %@ (%ld) is ready to install.", "0.3.0", 102))
+
+        busy = true
+        var replies: [SPUUserUpdateChoice] = []
+        updates.userDriver.showReady { replies.append($0) }
+
+        XCTAssertEqual(updates.stagedUpdate?.build, 102)
+        XCTAssertTrue(updates.showsBanner)
+        XCTAssertTrue(updates.canTriggerCheckOrReview)
+        XCTAssertEqual(updates.status, L("An update is waiting until the meeting ends."))
+
+        busy = false
+        updates.installStagedUpdate()
+        XCTAssertEqual(replies, [.install])
+        XCTAssertEqual(stageReplies, 0)
+        XCTAssertTrue(fixture.safety.installationReserved)
+
+        updates.installStagedUpdate()
+        XCTAssertEqual(replies, [.install])
+    }
+
+    func testDismissingExtractedUpdateClearsCheckingStatusToInstallOnQuit() throws {
+        let fixture = try fixture(), updates = fixture.updates
+        updates.busy = { false }
+        let item = try prepare(fixture)
+        updates.updater(updates.updater, willExtractUpdate: item)
+        XCTAssertEqual(updates.status, L("Preparing update…"))
+
+        updates.updater(updates.updater, didFinishUpdateCycleFor: .updates, error: nil)
+        XCTAssertTrue(fixture.fenceExists)
+        XCTAssertEqual(updates.status, L("Version %@ (%ld) will install when you quit.", "0.3.0", 101))
+    }
+
+    func testWillInstallUpdateOnQuitReturnsFalseWhenCycleInactive() throws {
+        let fixture = try fixture(), updates = fixture.updates
+        let item = try self.item("101")
+        XCTAssertFalse(updates.updater(updates.updater, willInstallUpdateOnQuit: item, immediateInstallationBlock: {}))
+        XCTAssertNil(updates.stagedUpdate)
     }
 }
 #endif

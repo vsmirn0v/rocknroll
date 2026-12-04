@@ -2538,21 +2538,28 @@
 "Deny" = "Deny";
 
 /* Native update status and safety */
+"An update is ready to install." = "An update is ready to install.";
 "An update is waiting until the meeting ends." = "An update is waiting until the meeting ends.";
+"An update will install when you quit." = "An update will install when you quit.";
 "Another copy of RockNRoll is already running." = "Another copy of RockNRoll is already running.";
 "Build %ld was downloaded earlier. Build %ld is newer: install %ld now and the app checks again after it restarts, or download %ld directly." = "Build %ld was downloaded earlier. Build %ld is newer: install %ld now and the app checks again after it restarts, or download %ld directly.";
 "Checking for updates…" = "Checking for updates…";
 "Checking in the background. Installation will wait until the meeting ends." = "Checking in the background. Installation will wait until the meeting ends.";
 "Download build %ld" = "Download build %ld";
+"Downloading update…" = "Downloading update…";
 "Finish updating to build %ld before joining a meeting." = "Finish updating to build %ld before joining a meeting.";
 "Installed version" = "Installed version";
+"Installing update…" = "Installing update…";
 "Media could not stop safely for the update. Leave any private check and try again." = "Media could not stop safely for the update. Leave any private check and try again.";
+"Preparing update…" = "Preparing update…";
 "The update build number is invalid or older than the pending update." = "The update build number is invalid or older than the pending update.";
 "The update has not been safely prepared." = "The update has not been safely prepared.";
 "The update installer may already be running." = "The update installer may already be running.";
 "The update will install after the meeting ends." = "The update will install after the meeting ends.";
 "Update safety could not be verified: %@" = "Update safety could not be verified: %@";
 "Updates install only when no meeting is active." = "Updates install only when no meeting is active.";
+"Version %@ (%ld) is available." = "Version %@ (%ld) is available.";
+"Version %@ (%ld) will install when you quit." = "Version %@ (%ld) will install when you quit.";
 
 /* Participate lifecycle */
 "Access to the approved notes expired. Review the notes before using them again." = "Access to the approved notes expired. Review the notes before using them again.";
