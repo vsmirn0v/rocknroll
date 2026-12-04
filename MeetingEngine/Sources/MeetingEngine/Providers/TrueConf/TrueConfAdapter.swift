@@ -506,7 +506,7 @@ extension TrueConfTransport: TrueConfSignalingTransport {}
 
         var signaledUnmute = false
         let cleanup: @MainActor () async -> Void = { [weak self, weak publisher] in
-            synthTrack.isEnabled = false
+            NativeVideoTrackSinkQueue.setTrackEnabled(false, on: synthTrack)
             await Task { @MainActor in
                 _ = await publisher?.setSyntheticAudioTrack(nil)
                 if signaledUnmute, let self, !self.microphoneIntent, let transport = self.transport {
@@ -738,7 +738,10 @@ extension TrueConfTransport: TrueConfSignalingTransport {}
         }
         if let track = peer.microphoneTrack { audio?.registerMicrophoneTrack(track) }
         peer.onMicrophoneTrack = { [weak self] track in
-            guard let self, self.supervisor.generation == attempt else { track.isEnabled = false; return }
+            guard let self, self.supervisor.generation == attempt else {
+                NativeVideoTrackSinkQueue.setTrackEnabled(false, on: track)
+                return
+            }
             self.audio?.registerMicrophoneTrack(track)
         }
         peer.onCandidate = { [weak self] value in
@@ -1012,7 +1015,8 @@ extension TrueConfTransport: TrueConfSignalingTransport {}
             speaking: nil), at: 0)
         // TrueConf sends one composite. Local demand can stop its renderer,
         // but cannot pretend to unsubscribe one person's pixels on the wire.
-        for track in tracks.values { track.isEnabled = visibleParticipantIDs?.isEmpty != true }
+        let enabled = visibleParticipantIDs?.isEmpty != true
+        for track in tracks.values { NativeVideoTrackSinkQueue.setTrackEnabled(enabled, on: track) }
         snapshot.participants = people
         let sortedVideo = video.sorted { $0.id < $1.id }
         if !NativeDesktopExternalVideo.listEquals(incomingVideo, sortedVideo) {

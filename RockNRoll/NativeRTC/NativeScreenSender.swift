@@ -21,10 +21,17 @@ final class NativeScreenSender {
     private let onEnd: (String?) -> Void
     var latestFrame: LKRTCVideoFrame? { sink.latestFrame }
     func replayLatestFrame() { sink.replayLatestFrame() }
-    init(factory: LKRTCPeerConnectionFactory, preview: LocalSharePreview,
+    convenience init(factory: LKRTCPeerConnectionFactory, preview: LocalSharePreview,
+                     onFirstFrame: @escaping () -> Void, onEnd: @escaping (String?) -> Void) {
+        let source = factory.videoSource(forScreenCast: true)
+        let track = factory.videoTrack(with: source, trackId: "screen")
+        self.init(source: source, track: track, preview: preview, onFirstFrame: onFirstFrame, onEnd: onEnd)
+    }
+
+    init(source: LKRTCVideoSource, track: LKRTCVideoTrack, preview: LocalSharePreview,
          onFirstFrame: @escaping () -> Void, onEnd: @escaping (String?) -> Void) {
-        source = factory.videoSource(forScreenCast: true)
-        track = factory.videoTrack(with: source, trackId: "screen")
+        self.source = source
+        self.track = track
         self.preview = preview; self.onEnd = onEnd
         sink = Sink(source: source, preview: preview, onFirst: onFirstFrame)
         energySubscription = MediaEnergyBudget.shared.$pressure.removeDuplicates().sink { [weak sink] pressure in

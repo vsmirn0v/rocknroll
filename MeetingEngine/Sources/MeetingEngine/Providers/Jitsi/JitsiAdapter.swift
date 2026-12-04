@@ -588,7 +588,7 @@ import LiveKitWebRTC
         let synthTrack = pair.1
         guard await peer.setSyntheticAudioTrack(synthTrack) else { return false }
         defer {
-            synthTrack.isEnabled = false
+            NativeVideoTrackSinkQueue.setTrackEnabled(false, on: synthTrack)
             Task { @MainActor [weak peer] in _ = await peer?.setSyntheticAudioTrack(nil) }
         }
 
@@ -1238,7 +1238,10 @@ import LiveKitWebRTC
         }
         if let track = rtcPeer.microphoneTrack { audio?.registerMicrophoneTrack(track) }
         rtcPeer.onMicrophoneTrack = { [weak self] track in
-            guard let self, self.supervisor.generation == attempt else { track.isEnabled = false; return }
+            guard let self, self.supervisor.generation == attempt else {
+                NativeVideoTrackSinkQueue.setTrackEnabled(false, on: track)
+                return
+            }
             self.audio?.registerMicrophoneTrack(track)
         }
         rtcPeer.onCandidate = { [weak self] value in
@@ -1439,7 +1442,7 @@ import LiveKitWebRTC
             let source: NativeDesktopVideoSource = meta.isScreenShare ? .screen : .camera
             let isVisible = (visibleParticipantIDs?.contains(meta.participantID) ?? true)
                 && (source == .screen || demandCameras)
-            track.isEnabled = isVisible
+            NativeVideoTrackSinkQueue.setTrackEnabled(isVisible, on: track)
             videos.append(.init(
                 id: "\(meta.participantID).\(source.rawValue).\(mid)",
                 participantID: meta.participantID,

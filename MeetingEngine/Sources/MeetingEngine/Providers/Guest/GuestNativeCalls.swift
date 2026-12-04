@@ -1,7 +1,16 @@
 import Foundation
 import LiveKitWebRTC
 
-enum GuestNativeCallError: Error, Equatable { case timedOut(String) }
+enum GuestNativeCallError: LocalizedError, Equatable {
+    case timedOut(String)
+
+    var errorDescription: String? {
+        switch self {
+        case .timedOut:
+            return NSLocalizedString("Media operation timed out. Please retry or rejoin the meeting.", comment: "")
+        }
+    }
+}
 
 public enum GuestMicrophoneTrackObservation: String, Sendable {
     case enabled, disabled, unavailable

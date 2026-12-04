@@ -123,7 +123,26 @@ public extension SharedAudioModule {
 public protocol MeetingAudioSender: AnyObject {
     var isEnabled: Bool { get set }
 }
-extension LKRTCAudioTrack: MeetingAudioSender {}
+
+/// Non-blocking wrapper around `LKRTCAudioTrack` so main-thread mute/unmute/leave
+/// transitions never block on WebRTC's signaling thread when media is stalled.
+public final class NativeAudioTrackSender: MeetingAudioSender {
+    public let track: LKRTCAudioTrack
+    private var enabled: Bool
+
+    public init(track: LKRTCAudioTrack, initialEnabled: Bool = false) {
+        self.track = track
+        self.enabled = initialEnabled
+    }
+
+    public var isEnabled: Bool {
+        get { enabled }
+        set {
+            enabled = newValue
+            NativeVideoTrackSinkQueue.setTrackEnabled(newValue, on: track)
+        }
+    }
+}
 
 public enum SharedAudioEngineError: LocalizedError, Equatable {
     case cleanupFailed, setupFailed, detached

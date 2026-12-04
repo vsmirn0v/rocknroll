@@ -1,5 +1,6 @@
 import AVFoundation
 import Foundation
+import LiveKitWebRTC
 import XCTest
 @testable import MeetingEngine
 @testable import RockNativeDesktop
@@ -284,5 +285,21 @@ private final class OutputGainFixture: NSObject {
             XCTAssertTrue(stopped)
             XCTAssertEqual((owner.snapshot["sharedPlayoutGate"] as? [String: Any])?["retired"] as? Bool, true)
         }
+    }
+
+    @MainActor func testStartupPlaybackGainWithLiveTrackDoesNotBlockMainActor() async {
+        let factory = LKRTCPeerConnectionFactory(encoderFactory: LKRTCDefaultVideoEncoderFactory(), decoderFactory: LKRTCDefaultVideoDecoderFactory())
+        let track = factory.audioTrack(with: factory.audioSource(with: nil), trackId: "remote-audio")
+        let gain = GuestStartupPlaybackGain(sound: true)
+        gain.register(track)
+
+        let unblock = NativeVideoTrackSinkQueue.blockTrackControlForTesting()
+        XCTAssertTrue(gain.open())
+        gain.setSound(false)
+        gain.close()
+        unblock()
+        await NativeVideoTrackSinkQueue.drainTrackControlForTesting()
+        XCTAssertFalse(gain.isOpen)
+        XCTAssertFalse(gain.hasSources)
     }
 }

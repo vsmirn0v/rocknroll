@@ -344,7 +344,8 @@ import XCTest
         XCTAssertTrue(infra.factory === factory, "Both meetings use one factory")
         XCTAssertNil(GuestAudioOwnerLease(privateCheck: true), "A private check cannot start beside the shared owner")
         let track = factory.audioTrack(with: factory.audioSource(with: nil), trackId: "microphone")
-        daily.addSender(track)
+        daily.addSender(NativeAudioTrackSender(track: track, initialEnabled: true))
+        await NativeVideoTrackSinkQueue.drainTrackControlForTesting()
         XCTAssertFalse(track.isEnabled)
         ok(await infra.detach()); ok(await daily.detach())
         XCTAssertFalse(engine.cleanupFailed)
@@ -530,13 +531,36 @@ import XCTest
         }
     }
 
-    func testLiveTracksActAsSenders() {
+    func testLiveTracksActAsSenders() async {
         let factory = LKRTCPeerConnectionFactory(encoderFactory: LKRTCDefaultVideoEncoderFactory(), decoderFactory: LKRTCDefaultVideoDecoderFactory())
         let track = factory.audioTrack(with: factory.audioSource(with: nil), trackId: "microphone")
         track.isEnabled = true
-        let sender: MeetingAudioSender = track
+        let sender = NativeAudioTrackSender(track: track, initialEnabled: true)
         sender.isEnabled = false
+        await NativeVideoTrackSinkQueue.drainTrackControlForTesting()
         XCTAssertFalse(track.isEnabled)
+    }
+
+    func testNativeAudioTrackSenderDoesNotBlockMainActorAndCoalesces() async {
+        let factory = LKRTCPeerConnectionFactory(encoderFactory: LKRTCDefaultVideoEncoderFactory(), decoderFactory: LKRTCDefaultVideoDecoderFactory())
+        let track = factory.audioTrack(with: factory.audioSource(with: nil), trackId: "microphone")
+        track.isEnabled = false
+        let sender = NativeAudioTrackSender(track: track)
+        let unblock = NativeVideoTrackSinkQueue.blockTrackControlForTesting()
+        sender.isEnabled = true
+        sender.isEnabled = false
+        XCTAssertFalse(sender.isEnabled)
+        unblock()
+        await NativeVideoTrackSinkQueue.drainTrackControlForTesting()
+        XCTAssertFalse(track.isEnabled)
+
+        let unblock2 = NativeVideoTrackSinkQueue.blockTrackControlForTesting()
+        sender.isEnabled = false
+        sender.isEnabled = true
+        XCTAssertTrue(sender.isEnabled)
+        unblock2()
+        await NativeVideoTrackSinkQueue.drainTrackControlForTesting()
+        XCTAssertTrue(track.isEnabled)
     }
 
     func testSpontaneousStopRebuildingClearsOnDetachAndUnmute() async throws {

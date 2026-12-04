@@ -83,8 +83,15 @@ final class GuestStartupPlaybackGain: @unchecked Sendable {
     var soundEnabled: Bool { locked { sound } }
     private func locked<T>(_ body: () -> T) -> T { lock.lock(); defer { lock.unlock() }; return body() }
     func register(_ track: LKRTCAudioTrack, streamIDs: [String] = []) {
+        // Called on WebRTC's signaling thread: capture and zero source gain synchronously
+        // so audio never leaks before MainActor reconciles, while later MainActor gain
+        // updates never block waiting on a stalled WebRTC signaling thread.
+        let initialGain = track.source.volume
+        track.source.volume = 0
         register(identity: track, source: .init(trackID: track.trackId, streamIDs: streamIDs),
-            gain: { track.source.volume }, setGain: { track.source.volume = $0 })
+            gain: { initialGain }, setGain: { [weak track] volume in
+                if let track { NativeVideoTrackSinkQueue.setAudioSourceVolume(volume, on: track) }
+            })
     }
     func register(identity: NSObject, source: Source = .init(trackID: nil), gain: () -> Double, setGain: @escaping (Double) -> Void) {
         let original = gain() // SDK getter outside the metadata lock.

@@ -1,4 +1,6 @@
 import AppKit
+import CoreMedia
+import LiveKitWebRTC
 import SwiftUI
 import XCTest
 @testable import MeetingEngine
@@ -30,4 +32,72 @@ import XCTest
         XCTAssertNil(session.contentDraft)
         _ = await session.close()
     }
+
+    func testStopSharingTimeoutClearsLocalStateAndAllowsSubsequentClose() async throws {
+        LKRTCInitializeSSL()
+        let factory = LKRTCPeerConnectionFactory(encoderFactory: LKRTCDefaultVideoEncoderFactory(), decoderFactory: LKRTCDefaultVideoDecoderFactory())
+        let suite = "ShareTimeout.\(UUID())", preferences = UserDefaults(suiteName: suite)!
+        defer { preferences.removePersistentDomain(forName: suite) }
+
+        let capture = StubPresenterCapture()
+        var unpublishAttempts = 0
+        let session = NativeDesktopPresenterSession(
+            factory: { factory },
+            liveCamera: { nil },
+            publish: { _, _ in },
+            unpublish: {
+                unpublishAttempts += 1
+                if unpublishAttempts == 1 { throw GuestNativeCallError.timedOut("remove-screen-video") }
+            },
+            preferences: preferences,
+            makeCapture: { _, _ in capture }
+        )
+
+        await session.open()
+        try await session.startSharing()
+        XCTAssertTrue(session.isSharing)
+
+        do {
+            try await session.stopSharing()
+            XCTFail("Expected stopSharing to rethrow unpublish timeout")
+        } catch let error as GuestNativeCallError {
+            XCTAssertEqual(error, .timedOut("remove-screen-video"))
+            XCTAssertFalse(error.localizedDescription.isEmpty)
+        }
+
+        XCTAssertFalse(session.isSharing)
+        XCTAssertFalse(session.isPublishing)
+        XCTAssertNotNil(session.error)
+
+        // Subsequent stopSharing must not stay latched to the prior failed Task.
+        try await session.stopSharing()
+        XCTAssertEqual(unpublishAttempts, 2)
+
+        let closed = await session.close()
+        XCTAssertFalse(closed)
+        XCTAssertEqual(capture.stops, 1)
+    }
+}
+
+private final class StubPresenterCapture: NativeDesktopPresenterCapture, @unchecked Sendable {
+    var onEnd: (@Sendable (Error?) -> Void)?
+    var onDimensions: (@Sendable (CGSize) -> Void)?
+    var stops = 0
+
+    func start() async throws -> GuestCameraInfo {
+        .init(deviceName: "fixture", width: 1600, height: 1000, fps: 30,
+              requestedWidth: 1600, requestedHeight: 1000, requestedFPS: 30, sessionPreset: "fixture",
+              minimumFrameDuration: CMTime(value: 1, timescale: 30), maximumFrameDuration: CMTime(value: 1, timescale: 30),
+              pixelFormat: kCVPixelFormatType_32BGRA, mirrored: false, rotationDegrees: 0)
+    }
+    func cancel() {}
+    func stop() async throws { stops += 1 }
+    func snapshot() -> GuestCameraSnapshot {
+        .init(frames: 1, advancingPTS: 1, dropped: 0, width: 1600, height: 1000,
+              pixelFormat: kCVPixelFormatType_32BGRA, systemBackgroundSelected: nil,
+              systemBackgroundActive: nil, observedReaction: false)
+    }
+    func performReaction() async -> Bool { false }
+    func setScene(_ scene: PresenterScene?) {}
+    func setCamera(_ pixels: CVPixelBuffer?) {}
 }

@@ -446,7 +446,8 @@ final class IOSScreenShareCapture {
             "width": Int(profile.width),
             "height": Int(profile.height)
         ])
-        let created = makeSender(attempt: attempt, profile: profile, codec: codec)
+        let created = await makeSender(attempt: attempt, profile: profile, codec: codec)
+        guard generation == attempt, !stopping else { return }
         sender = created
         do {
             try await created.start(broadcast: broadcast)
@@ -481,7 +482,8 @@ final class IOSScreenShareCapture {
             "width": Int(profile.width),
             "height": Int(profile.height)
         ])
-        let created = makeSender(attempt: attempt, profile: profile, codec: codec)
+        let created = await makeSender(attempt: attempt, profile: profile, codec: codec)
+        guard generation == attempt, !stopping else { return }
         sender = created
         do {
             try created.startComposed()
@@ -554,7 +556,10 @@ final class IOSScreenShareCapture {
     func startForTesting(profile: GuestVideoProfile = GuestVideoProfile(width: 1920, height: 1080, fps: 15, maximumBitrate: 1_500_000), codec: String = "h264") {
         generation = UUID()
         let attempt = generation
-        let created = makeSender(attempt: attempt, profile: profile, codec: codec)
+        let factory = session?.factory ?? Self.videoFactory
+        let source = factory.videoSource(forScreenCast: true)
+        let track = factory.videoTrack(with: source, trackId: "screen")
+        let created = makeSender(source: source, track: track, attempt: attempt, profile: profile, codec: codec)
         sender = created
     }
 
@@ -573,9 +578,26 @@ final class IOSScreenShareCapture {
 
     // MARK: - Private
 
-    private func makeSender(attempt: UUID, profile: GuestVideoProfile, codec: String) -> NativeScreenSender {
+    private func makeSender(attempt: UUID, profile: GuestVideoProfile, codec: String) async -> NativeScreenSender {
+        let factory = session?.factory ?? Self.videoFactory
+        let (source, track) = await NativeVideoTrackSinkQueue.makeVideoTrack(
+            factory: factory,
+            screenCast: true,
+            trackId: "screen"
+        )
+        return makeSender(source: source, track: track, attempt: attempt, profile: profile, codec: codec)
+    }
+
+    private func makeSender(
+        source: LKRTCVideoSource,
+        track: LKRTCVideoTrack,
+        attempt: UUID,
+        profile: GuestVideoProfile,
+        codec: String
+    ) -> NativeScreenSender {
         NativeScreenSender(
-            factory: session?.factory ?? Self.videoFactory,
+            source: source,
+            track: track,
             preview: preview,
             onFirstFrame: { [weak self] in
                 guard let self, self.generation == attempt, !self.stopping,

@@ -300,7 +300,13 @@ extension NativeDesktopShareCapture: NativeDesktopPresenterCapture {}
             guard !cleanupFailed else { throw NativeDesktopRTCError.cleanupFailed }
             guard let factory = factory ?? factoryProvider() else { throw NativeDesktopPresenterError.notReady }
             self.factory = factory
-            let videoSource = factory.videoSource(forScreenCast: true), track = factory.videoTrack(with: videoSource, trackId: "private-presenter-\(token)")
+            let (videoSource, track) = await NativeVideoTrackSinkQueue.makeVideoTrack(
+                factory: factory,
+                screenCast: true,
+                trackId: "private-presenter-\(token)"
+            )
+            try Task.checkCancellation()
+            guard generation == token, opened, !cleanupFailed else { throw CancellationError() }
             let value = makeCapture(videoSource, next == .canvas), owner = PresenterCaptureOwner(value)
             value.setSelectionMode(selectionMode)
             capture = value; captureOwner = owner; value.setScene(scene)
@@ -433,14 +439,26 @@ extension NativeDesktopShareCapture: NativeDesktopPresenterCapture {}
             case .owned(let lease): cameraLeaseToken = lease
             }
             guard let factory else { throw NativeDesktopPresenterError.notReady }
-            let source = factory.videoSource(), value = makeCamera(source), owner = PresenterCaptureOwner(value)
+            let source = await NativeVideoTrackSinkQueue.makeVideoSource(factory: factory)
+            try Task.checkCancellation()
+            guard cameraGeneration == token, includeCamera, opened,
+                  cameraLeaseToken.map(cameraLease.isCurrent) == true else { throw CancellationError() }
+            let value = makeCamera(source), owner = PresenterCaptureOwner(value)
             cameraOwner = owner
             do {
                 _ = try await value.start()
                 try Task.checkCancellation()
                 guard cameraGeneration == token, includeCamera, opened,
                       cameraLeaseToken.map(cameraLease.isCurrent) == true else { throw CancellationError() }
-                cameraTrack = factory.videoTrack(with: source, trackId: "private-presenter-camera-\(token)")
+                let track = await NativeVideoTrackSinkQueue.makeVideoTrack(
+                    factory: factory,
+                    source: source,
+                    trackId: "private-presenter-camera-\(token)"
+                )
+                try Task.checkCancellation()
+                guard cameraGeneration == token, includeCamera, opened,
+                      cameraLeaseToken.map(cameraLease.isCurrent) == true else { throw CancellationError() }
+                cameraTrack = track
                 attachCameraTap()
             } catch { try await owner.stop(); throw error }
         }
@@ -511,7 +529,7 @@ extension NativeDesktopShareCapture: NativeDesktopPresenterCapture {}
         encodingReport = nil
         activeEncodingPreference = encodingPreference == .textDetail && !supportsVP9 ? .efficient : encodingPreference
         let token = UUID(); publicationGeneration = token; isPublishing = true; error = nil
-        track.isEnabled = true; publicationMayExist = true
+        NativeVideoTrackSinkQueue.setTrackEnabled(true, on: track); publicationMayExist = true
         let task = Task { try Task.checkCancellation(); try await publish(track, profile) }
         publication = task
         do {
@@ -529,15 +547,22 @@ extension NativeDesktopShareCapture: NativeDesktopPresenterCapture {}
         encodingReport = nil
         if let stoppingShare { try await stoppingShare.value; return }
         publicationGeneration = UUID()
-        let pending = publication; pending?.cancel(); previewTrack?.isEnabled = false
+        let pending = publication; pending?.cancel()
+        if let track = previewTrack { NativeVideoTrackSinkQueue.setTrackEnabled(false, on: track) }
         let task = Task {
             _ = await pending?.result
+            defer {
+                isSharing = false; isPublishing = false; publication = nil
+            }
             if publicationMayExist { try await unpublish() }
-            publicationMayExist = false; isSharing = false; isPublishing = false; publication = nil
-            if !isClosing { previewTrack?.isEnabled = true }
+            publicationMayExist = false
+            if !isClosing, let track = previewTrack {
+                NativeVideoTrackSinkQueue.setTrackEnabled(true, on: track)
+            }
         }
         stoppingShare = task
-        do { try await task.value; stoppingShare = nil }
+        defer { stoppingShare = nil }
+        do { try await task.value }
         catch { failCleanup(error); throw error }
     }
     @discardableResult func close() async -> Bool {
@@ -548,7 +573,8 @@ extension NativeDesktopShareCapture: NativeDesktopPresenterCapture {}
         staged?.invalidateBorrowedCamera()
         opened = false; isClosing = true; generation = UUID(); cameraGeneration = UUID()
         let pending = preparation, owner = captureOwner
-        pending?.cancel(); owner?.capture.cancel(); previewTrack?.isEnabled = false
+        pending?.cancel(); owner?.capture.cancel()
+        if let track = previewTrack { NativeVideoTrackSinkQueue.setTrackEnabled(false, on: track) }
         cameraOperation?.cancel(); cameraOwner?.capture.cancel(); detachCameraTap()
         let task = Task { () -> Bool in
             var clean = !cleanupFailed

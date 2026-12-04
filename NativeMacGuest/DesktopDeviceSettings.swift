@@ -225,7 +225,14 @@ extension GuestSystemAudio: NativeDesktopPrivateAudioOwner {
                 }.value
                 guard generation == token else { return }
                 self.factory = factory
-                let source = factory.videoSource()
+                let source = await NativeVideoTrackSinkQueue.makeVideoSource(factory: factory)
+                guard generation == token, !Task.isCancelled else {
+                    if let lease = self.cameraLease {
+                        NativeDesktopCameraLease.shared.release(lease)
+                        self.cameraLease = nil
+                    }
+                    return
+                }
                 let camera = GuestCamera(source: source, deviceID: cameraID.isEmpty ? nil : cameraID)
                 preview = camera
                 _ = try await camera.start()
@@ -236,7 +243,19 @@ extension GuestSystemAudio: NativeDesktopPrivateAudioOwner {
                     catch { if let cameraLease { NativeDesktopCameraLease.shared.reportFailedStop(cameraLease) } }
                     return
                 }
-                previewTrack = factory.videoTrack(with: source, trackId: "private-camera-preview")
+                let track = await NativeVideoTrackSinkQueue.makeVideoTrack(
+                    factory: factory,
+                    source: source,
+                    trackId: "private-camera-preview"
+                )
+                guard generation == token, !Task.isCancelled,
+                      NativeDesktopCameraLease.shared.isCurrent(cameraLease) else {
+                    camera.cancel()
+                    do { try await camera.stop() }
+                    catch { NativeDesktopCameraLease.shared.reportFailedStop(cameraLease) }
+                    return
+                }
+                previewTrack = track
             } catch {
                 guard generation == token else { return }
                 self.error = Self.cameraPreviewErrorDescription(error); await stop()

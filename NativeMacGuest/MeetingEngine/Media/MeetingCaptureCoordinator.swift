@@ -93,13 +93,13 @@ final class MeetingCaptureCoordinator {
                 guard !isClosed(), !isTransferHeld() else { throw CancellationError() }
                 setLocalShare(track)
             }, unpublish: {
+                defer { setLocalShare(nil) }
                 guard let activeEngine = engine() else { return }
                 if let meetingSession = activeEngine as? MeetingSession, meetingSession.supportsScreenSharePublication {
                     try await meetingSession.stopScreenShare()
                 } else {
                     try await activeEngine.setScreenTrack(nil)
                 }
-                setLocalShare(nil)
             })
         session.onDimensions = { profile in
             guard !isClosed(), let meetingSession = engine() as? MeetingSession,
@@ -166,7 +166,7 @@ final class MeetingCaptureCoordinator {
     }
 
     func scheduleJoinCameraPrime(isEligible: @escaping @MainActor () -> Bool,
-                                 videoSource: @escaping @MainActor () -> LKRTCVideoSource?,
+                                 videoSource: @escaping @MainActor () async -> LKRTCVideoSource?,
                                  onReport: @escaping @MainActor ([String: Any]) -> Void,
                                  onCleanupError: @escaping @MainActor (String) -> Void) {
         let prime = joinCameraPrime ?? NativeDesktopJoinCameraPrime()
@@ -296,7 +296,10 @@ final class MeetingCaptureCoordinator {
                     guard let factory = activeEngine.factory else {
                         throw NativeDesktopError.unavailable(L("Connect before sharing."))
                     }
-                    let source = factory.videoSource(forScreenCast: true)
+                    let source = await NativeVideoTrackSinkQueue.makeVideoSource(factory: factory, screenCast: true)
+                    guard isValidGeneration(), shareToken == shareGeneration, !isClosed() else {
+                        throw CancellationError()
+                    }
                     shareSource = source
                     let capture = NativeDesktopShareCapture(source: source, canvasOnly: canvas, externalFrames: externalFrames)
                     configure(capture, shareToken: shareToken, isValidGeneration: isValidGeneration,
@@ -307,7 +310,10 @@ final class MeetingCaptureCoordinator {
                     guard isValidGeneration(), shareToken == shareGeneration, !isClosed() else {
                         throw CancellationError()
                     }
-                    let track = factory.videoTrack(with: source, trackId: UUID().uuidString)
+                    let track = await NativeVideoTrackSinkQueue.makeVideoTrack(factory: factory, source: source, trackId: UUID().uuidString)
+                    guard isValidGeneration(), shareToken == shareGeneration, !isClosed() else {
+                        throw CancellationError()
+                    }
                     try await activeEngine.setScreenTrack(track)
                     setLocalShare(track)
                 }
@@ -371,11 +377,16 @@ final class MeetingCaptureCoordinator {
                      setSharingPending: @escaping @MainActor (Bool) -> Void,
                      setLocalShare: @escaping @MainActor (LKRTCVideoTrack?) -> Void,
                      onError: @escaping @MainActor (String) -> Void) async -> Bool {
+        var presenterStopped = true
         do { try await presenterStorage?.stopSharing() }
-        catch { onError(error.localizedDescription); return false }
-        return await retireShare(waitForStartup: true, engine: engine, isSnapshotSharing: isSnapshotSharing,
-                                 setSharingPending: setSharingPending, setLocalShare: setLocalShare,
-                                 onError: onError)
+        catch {
+            presenterStopped = false
+            onError(error.localizedDescription)
+        }
+        let retired = await retireShare(waitForStartup: true, engine: engine, isSnapshotSharing: isSnapshotSharing,
+                                        setSharingPending: setSharingPending, setLocalShare: setLocalShare,
+                                        onError: onError)
+        return presenterStopped && retired
     }
 
     func retireShare(waitForStartup: Bool,

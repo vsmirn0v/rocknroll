@@ -533,7 +533,7 @@ extension TelemostTransport: TelemostSignalingTransport {}
 
         var signaledUnmute = false
         let cleanup: @MainActor () async -> Void = { [weak self, weak publisher] in
-            synthTrack.isEnabled = false
+            NativeVideoTrackSinkQueue.setTrackEnabled(false, on: synthTrack)
             await Task { @MainActor in
                 _ = await publisher?.setSyntheticAudioTrack(nil)
                 if signaledUnmute, let self, !self.microphoneIntent, let transport = self.transport {
@@ -751,7 +751,10 @@ extension TelemostTransport: TelemostSignalingTransport {}
         }
         if let track = peer.microphoneTrack { audio?.registerMicrophoneTrack(track) }
         peer.onMicrophoneTrack = { [weak self] track in
-            guard let self, supervisor.generation == attempt else { track.isEnabled = false; return }
+            guard let self, supervisor.generation == attempt else {
+                NativeVideoTrackSinkQueue.setTrackEnabled(false, on: track)
+                return
+            }
             audio?.registerMicrophoneTrack(track)
         }
         peer.onCandidate = { [weak self] value in
@@ -980,7 +983,8 @@ extension TelemostTransport: TelemostSignalingTransport {}
         }
         for track in tracks.values {
             let owners = trackOwnersByID[ObjectIdentifier(track)] ?? []
-            track.isEnabled = visibleParticipantIDs.map { allowed in owners.contains(where: allowed.contains) } ?? true
+            let enabled = visibleParticipantIDs.map { allowed in owners.contains(where: allowed.contains) } ?? true
+            NativeVideoTrackSinkQueue.setTrackEnabled(enabled, on: track)
         }
         snapshot.participants = people
         let sortedVideo = video.sorted { $0.id < $1.id }

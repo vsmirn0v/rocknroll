@@ -236,6 +236,7 @@ private final class FakeCapture: NativeDesktopPresenterCapture, @unchecked Senda
         try await until { beganPublish }
         let closing = Task { await race.close() }
         try await until { race.isClosing }
+        await NativeVideoTrackSinkQueue.drainTrackControlForTesting()
         try expect(!priorTrack.isEnabled && raceCapture.cancels > 0, "Close revokes producer and published track before waiting for provider acknowledgement")
         publishGate.finish(.success(())); _ = await publishing.result
         let closed = await closing.value
@@ -525,6 +526,31 @@ private final class FakeCapture: NativeDesktopPresenterCapture, @unchecked Senda
         try expect(importSession.contentDraft == nil && importSession.scene.image == nil && importSession.isSharing,
                    "A late image-panel completion cannot recreate a cancelled draft or change live content")
         _ = await importSession.close()
+        let timeoutCapture = FakeCapture()
+        var unpublishAttempts = 0
+        let timeoutSession = NativeDesktopPresenterSession(
+            factory: { factory },
+            liveCamera: { nil },
+            publish: { _, _ in },
+            unpublish: {
+                unpublishAttempts += 1
+                if unpublishAttempts == 1 { throw GuestNativeCallError.timedOut("remove-screen-video") }
+            },
+            preferences: preferences,
+            makeCapture: { _, _ in timeoutCapture }
+        )
+        await timeoutSession.open()
+        try await timeoutSession.startSharing()
+        var stopThrew = false
+        do { try await timeoutSession.stopSharing() }
+        catch { stopThrew = true }
+        try expect(stopThrew && !timeoutSession.isSharing && !timeoutSession.isPublishing,
+                   "A timed-out unpublish still clears local Presenter sharing state instead of leaving it wedged")
+        try await timeoutSession.stopSharing()
+        try expect(unpublishAttempts == 2, "A failed stopSharing must not permanently latch stoppingShare")
+        let timeoutClosed = await timeoutSession.close()
+        try expect(!timeoutClosed && timeoutCapture.stops == 1,
+                   "Close still stops ScreenCaptureKit capture even after an unpublish timeout")
         print("PASS: \(checks) Presenter privacy, ownership, cancellation, publication, geometry, undo/redo and exported-pixel assertions; no system capture or live meeting")
     }
 }

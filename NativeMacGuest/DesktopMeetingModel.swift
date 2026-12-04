@@ -1878,7 +1878,10 @@ import UniformTypeIdentifiers
                     snapshot.phase == .connected && cameraCommand == self.cameraCommand &&
                     !snapshot.cameraOn && requestedCamera != true
             },
-            videoSource: { [weak self] in self?.engine.factory?.videoSource() },
+            videoSource: { [weak self] in
+                guard let factory = self?.engine.factory else { return nil }
+                return await NativeVideoTrackSinkQueue.makeVideoSource(factory: factory)
+            },
             onReport: { [weak self] report in self?.joinReadinessReport["camera"] = report },
             onCleanupError: { [weak self] message in self?.error = message })
     }
@@ -2339,8 +2342,11 @@ import UniformTypeIdentifiers
     }
     /// Stop from the control bar or banner; a Presenter not open in the panel is released.
     func endShare() async {
-        guard await stopSharing() else { return }
-        if panel != .presenter, !captureCoordinator.isPresenterSharing { _ = await captureCoordinator.closePresenter() }
+        let stopped = await stopSharing()
+        if panel != .presenter, !captureCoordinator.isPresenterSharing {
+            _ = await captureCoordinator.closePresenter()
+        }
+        guard stopped else { return }
     }
     var soundSymbol: String {
         guard snapshot.playoutOn else { return "speaker.slash" }

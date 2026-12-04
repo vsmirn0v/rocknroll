@@ -202,7 +202,7 @@ import LiveKitWebRTC
 
     public func cancel() { cancelled = true; capture?.cancel() }
 
-    public func run(source: () -> LKRTCVideoSource?) async throws {
+    public func run(source: () async -> LKRTCVideoSource?) async throws {
         guard !cancelled, !Task.isCancelled else { throw CancellationError() }
         guard authorized() else { report = ["state": "skipped", "reason": "authorization"]; return }
         guard let reservation = try lease.acquirePreparationIfVacant(owner: id, revoke: { [weak self] in try await self?.stop() }) else {
@@ -213,10 +213,12 @@ import LiveKitWebRTC
         do {
             try Task.checkCancellation()
             guard !cancelled, lease.isCurrent(reservation), authorized() else { throw CancellationError() }
-            guard let source = source() else {
+            guard let source = await source() else {
                 report = ["state": "skipped", "reason": "factoryUnavailable"]
                 try await stop(); return
             }
+            try Task.checkCancellation()
+            guard !cancelled, lease.isCurrent(reservation), authorized() else { throw CancellationError() }
             let capture = makeCapture(source); self.capture = capture
             report = ["state": "starting", "startedUptime": began]
             // Whole-start budget: no frame means cancel, then wait for real cleanup.

@@ -95,6 +95,10 @@ public final class GuestPeer: NSObject, LKRTCPeerConnectionDelegate {
     var localAudioTrack: LKRTCAudioTrack? { audioTrack }
     var localVideoTrack: LKRTCVideoTrack? { videoTrack }
     var localScreenVideoTrack: LKRTCVideoTrack? { screenTrack }
+    private(set) var hasActiveLocalAudioTrack = false
+    private(set) var hasActiveLocalVideoTrack = false
+    private var audioMuteGeneration: UInt64 = 0
+    private var videoMuteGeneration: UInt64 = 0
     private(set) var screenSource: LKRTCVideoSource?
     private var screenTrack: LKRTCVideoTrack?
     private var screenSender: LKRTCRtpSender?
@@ -296,7 +300,7 @@ public final class GuestPeer: NSObject, LKRTCPeerConnectionDelegate {
         let constraints = physicalAudio ? profile.audioConstraints : [
             "googEchoCancellation": "false", "googNoiseSuppression": "false", "googAutoGainControl": "false"]
         let factory = factory
-        return try await native.run("prepare-audio") {
+        let track = try await native.run("prepare-audio") {
             let source = factory.audioSource(with: LKRTCMediaConstraints(mandatoryConstraints: constraints, optionalConstraints: nil))
             // WebRTC creates tracks enabled. Disable before anyone can attach it, so a
             // microphone track never sends until an unmute enables it.
@@ -304,6 +308,8 @@ public final class GuestPeer: NSObject, LKRTCPeerConnectionDelegate {
             track.isEnabled = false
             return track
         }
+        hasActiveLocalAudioTrack = false
+        return track
     }
 
     /// `enabled: false` returns the track already disabled, before anyone can attach it.
@@ -319,6 +325,7 @@ public final class GuestPeer: NSObject, LKRTCPeerConnectionDelegate {
             return (source, track)
         }
         self.source = source
+        hasActiveLocalVideoTrack = enabled
         return track
     }
 
@@ -463,7 +470,8 @@ public final class GuestPeer: NSObject, LKRTCPeerConnectionDelegate {
     func setSyntheticAudioTrack(_ track: LKRTCAudioTrack?, restoreAudioEnabled: Bool = false) async -> Bool {
         guard !closed else { return false }
         let sender = audioSender, micTrack = audioTrack
-        return (try? await native.run("set-synthetic-audio") { () -> Bool in
+        let token = audioMuteGeneration
+        let updated = (try? await native.run("set-synthetic-audio") { () -> Bool in
             guard let sender else { return false }
             if let track {
                 track.isEnabled = true
@@ -474,6 +482,10 @@ public final class GuestPeer: NSObject, LKRTCPeerConnectionDelegate {
             }
             return true
         }) ?? false
+        if updated, track == nil, audioMuteGeneration == token {
+            hasActiveLocalAudioTrack = restoreAudioEnabled
+        }
+        return updated
     }
 
     func applyAudioProcessing(_ options: LKRTCAudioProcessingOptions) async {
@@ -500,16 +512,20 @@ public final class GuestPeer: NSObject, LKRTCPeerConnectionDelegate {
         guard !closed else { throw GuestPeerError.closed }
         if video {
             guard let videoSender, let videoTrack else { throw GuestPeerError.malformed }
+            let token = videoMuteGeneration
             // Stop RTP before advertising mute. Reactivation reinitializes the
             // encoder layer, producing an independently decodable resume frame.
             try await native.run(mute ? "mute-video" : "unmute-video") {
                 try Self.setSending(!mute, track: videoTrack, sender: videoSender)
             }
+            if videoMuteGeneration == token { hasActiveLocalVideoTrack = !mute }
         } else {
             let track = audioTrack
+            let token = audioMuteGeneration
             try await native.run(mute ? "mute-audio" : "unmute-audio") {
                 track?.isEnabled = !mute
             }
+            if audioMuteGeneration == token { hasActiveLocalAudioTrack = !mute }
         }
     }
 
@@ -517,12 +533,16 @@ public final class GuestPeer: NSObject, LKRTCPeerConnectionDelegate {
     /// so a pending unmute that completes late is turned off again.
     func suppress(video: Bool) {
         if video {
+            videoMuteGeneration &+= 1
+            hasActiveLocalVideoTrack = false
             let track = videoTrack, sender = videoSender
             native.post("suppress-video") {
                 track?.isEnabled = false
                 if let track, let sender { try? Self.setSending(false, track: track, sender: sender) }
             }
         } else {
+            audioMuteGeneration &+= 1
+            hasActiveLocalAudioTrack = false
             let track = audioTrack
             native.post("suppress-audio") {
                 track?.isEnabled = false
@@ -852,6 +872,8 @@ public final class GuestPeer: NSObject, LKRTCPeerConnectionDelegate {
             closeHook?()
 #endif
         }
+        audioMuteGeneration &+= 1; videoMuteGeneration &+= 1
+        hasActiveLocalAudioTrack = false; hasActiveLocalVideoTrack = false
         audioTrack = nil; audioSender = nil; videoTrack = nil; videoSender = nil; source = nil
         screenTrack = nil; screenSender = nil; screenSource = nil
     }

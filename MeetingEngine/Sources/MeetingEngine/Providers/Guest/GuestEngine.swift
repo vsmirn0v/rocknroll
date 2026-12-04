@@ -1935,7 +1935,7 @@ public final class NativeGuestEngine {
         guard await publisher.setSyntheticAudioTrack(synthTrack) else { return failed("attachTrack") }
 
         let cleanup: @MainActor () async -> Bool = { [weak self, weak publisher] in
-            synthTrack.isEnabled = false
+            NativeVideoTrackSinkQueue.setTrackEnabled(false, on: synthTrack)
             return await Task { @MainActor in
                 let restoreMicEnabled = {
                     guard let self, !wasMutedOnServer else { return false }
@@ -2018,7 +2018,7 @@ public final class NativeGuestEngine {
             try await waitForSoftRecoveryIfNeeded()
             try checkActive()
             if localMuteIntent[video] == false, let sid = published[video ? "video" : "audio"], serverMute[sid] == false {
-                if video ? (publisher?.localVideoTrack?.isEnabled == true) : (systemAudio?.isMicrophoneMuted == false && publisher?.localAudioTrack?.isEnabled == true) {
+                if video ? (publisher?.hasActiveLocalVideoTrack == true) : (systemAudio?.isMicrophoneMuted == false && publisher?.hasActiveLocalAudioTrack == true) {
                     return
                 }
             }

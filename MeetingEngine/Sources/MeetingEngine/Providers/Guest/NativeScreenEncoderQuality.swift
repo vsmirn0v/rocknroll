@@ -49,7 +49,12 @@ final class NativeScreenH264Encoder: NSObject, LKRTCVideoEncoder {
             while let colorWrapper = target as? NativeH264ColorEncoder {
                 target = colorWrapper.base
             }
-            screenQualityConfigured = configure(Unmanaged.passUnretained(target as AnyObject).toOpaque(), 24, 0) == 1
+            // Keep quality-over-speed (prioritizeSpeed = 0) while matching WebRTC's
+            // kHighH264QpThreshold (39). Passing a lower maxQP triggers the current
+            // M157 framework's mid-stream VTCompressionSession teardown/reset on BWE
+            // swings across width*height/2 bps, which can hang CFRelease and crash
+            // VideoToolbox's XPC callback.
+            screenQualityConfigured = configure(Unmanaged.passUnretained(target as AnyObject).toOpaque(), 39, 0) == 1
         }
         #if DEBUG
         if result == 0 {

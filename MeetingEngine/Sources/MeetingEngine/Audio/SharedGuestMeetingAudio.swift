@@ -17,6 +17,7 @@ import LiveKitWebRTC
     private(set) var meetingLevel: Double = 1
     /// Called after the meeting volume changes so the session re-applies track levels.
     var onLevelChange: (() -> Void)?
+    private var microphoneSenders: [ObjectIdentifier: NativeAudioTrackSender] = [:]
 #if DEBUG
     let sharedPlayoutGateForTesting = GuestSharedPlayoutGate(enabled: false)
     var startupCallbackEvidence: [String: Any] { owner.startupCallbackEvidence }
@@ -39,6 +40,7 @@ import LiveKitWebRTC
     /// A new attempt starts muted with no senders and this meeting's sound intent.
     func beginAttempt(sound: Bool) async -> Bool {
         attachment.removeAllSenders()
+        microphoneSenders.removeAll()
         let muted = await attachment.setMuted(true)
         let output = await attachment.setSound(sound)
         return muted && output
@@ -46,11 +48,13 @@ import LiveKitWebRTC
     /// The attempt's tracks are gone; the meeting stays attached for the next one.
     func endAttempt(clean: Bool) async -> Bool {
         attachment.removeAllSenders()
+        microphoneSenders.removeAll()
         let muted = await attachment.setMuted(true)
         return clean && muted
     }
     func prepareAttemptHandoff(timeout: TimeInterval) async -> Bool {
         attachment.removeAllSenders()
+        microphoneSenders.removeAll()
         let muted = await attachment.setMuted(true)
         let warmInput = owner.snapshot["microphoneOptIn"] as? Bool == true
         guard attachment.isTalk || warmInput || attachment.soundOn || attachment.transcriptionOutput else { return muted }
@@ -86,8 +90,20 @@ import LiveKitWebRTC
     var privateInputMeterEvidence: [String: Any] { owner.privateInputMeterEvidence }
     var playoutMeterEvidence: [String: Any] { owner.playoutMeterEvidence }
 
-    func registerMicrophoneTrack(_ track: LKRTCAudioTrack) { attachment.addSender(track) }
-    func unregisterMicrophoneTrack(_ track: LKRTCAudioTrack) { attachment.removeSender(track) }
+    func registerMicrophoneTrack(_ track: LKRTCAudioTrack) {
+        let key = ObjectIdentifier(track)
+        let sender = microphoneSenders[key] ?? {
+            let created = NativeAudioTrackSender(track: track)
+            microphoneSenders[key] = created
+            return created
+        }()
+        attachment.addSender(sender)
+    }
+    func unregisterMicrophoneTrack(_ track: LKRTCAudioTrack) {
+        if let sender = microphoneSenders.removeValue(forKey: ObjectIdentifier(track)) {
+            attachment.removeSender(sender)
+        }
+    }
     func activateMicrophone(timeout: TimeInterval?) async -> Bool { await engine.activateInput(for: attachment) }
     func setMicrophoneMuted(_ muted: Bool, timeout: TimeInterval) async -> Bool {
         if await attachment.setMuted(muted) { return true }
@@ -130,7 +146,9 @@ import LiveKitWebRTC
 
     /// The track's volume follows this meeting's sound and volume (0 with sound off).
     func addReceivedTrack(_ track: LKRTCAudioTrack, id: String) {
-        addReceived(id: id) { [weak track] volume in track?.source.volume = volume }
+        addReceived(id: id) { [weak track] volume in
+            if let track { NativeVideoTrackSinkQueue.setAudioSourceVolume(volume, on: track) }
+        }
     }
     func addReceived(id: String, setVolume: @escaping (Double) -> Void) {
         attachment.addReceived(id: id, setVolume: setVolume)
@@ -141,6 +159,7 @@ import LiveKitWebRTC
     /// the module mute follows in order and the next unmute re-applies the intent.
     func retireTracks() {
         attachment.removeAllSenders(); attachment.removeAllReceived()
+        microphoneSenders.removeAll()
         attachment.suppress()
     }
     func refreshSnapshot(timeout: TimeInterval) async -> Bool { await owner.refreshSnapshot(timeout: timeout) }
