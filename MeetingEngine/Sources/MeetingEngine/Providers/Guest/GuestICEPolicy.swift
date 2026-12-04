@@ -331,6 +331,11 @@ struct GuestICETransportSample {
 }
 
 struct GuestVideoStallRecoveryMonitor {
+    enum RecoveryReason: String, Equatable {
+        case initialZeroFrames
+        case decodeFreeze
+    }
+
     struct BoundTrack {
         let trackID: String
         let publicationSID: String
@@ -344,25 +349,67 @@ struct GuestVideoStallRecoveryMonitor {
         let attempt: Int
         let packetsReceived: Int
         let framesDecoded: Int
+        let reason: RecoveryReason
+
+        init(
+            trackID: String,
+            publicationSID: String,
+            source: String?,
+            attempt: Int,
+            packetsReceived: Int,
+            framesDecoded: Int,
+            reason: RecoveryReason = .initialZeroFrames
+        ) {
+            self.trackID = trackID
+            self.publicationSID = publicationSID
+            self.source = source
+            self.attempt = attempt
+            self.packetsReceived = packetsReceived
+            self.framesDecoded = framesDecoded
+            self.reason = reason
+        }
     }
 
     private struct State {
-        let firstSeen: TimeInterval
-        var attempts: Int
-        var lastAttemptAt: TimeInterval?
+        var firstSeen: TimeInterval
+        var zeroFrameAttempts: Int = 0
+        var lastZeroFrameAttemptAt: TimeInterval?
+        var lastFramesDecoded: Int = 0
+        var lastPacketsReceived: Int = 0
+        var lastDecodedProgressAt: TimeInterval?
+        var packetsAtFreezeAnchor: Int = 0
+        var freezeDetectedAt: TimeInterval?
+        var freezeAttempts: Int = 0
+        var lastFreezeAttemptAt: TimeInterval?
     }
 
     let stallThreshold: TimeInterval
     let maxAttempts: Int
+    let maxBackoffInterval: TimeInterval
+    let freezeThreshold: TimeInterval
     private var states: [String: State] = [:]
 
-    init(stallThreshold: TimeInterval = 4.0, maxAttempts: Int = 2) {
+    init(
+        stallThreshold: TimeInterval = 4.0,
+        maxAttempts: Int = .max,
+        maxBackoffInterval: TimeInterval = 30.0,
+        freezeThreshold: TimeInterval = 10.0
+    ) {
         self.stallThreshold = stallThreshold
         self.maxAttempts = maxAttempts
+        self.maxBackoffInterval = max(stallThreshold, maxBackoffInterval)
+        self.freezeThreshold = freezeThreshold
     }
 
     mutating func reset() {
         states.removeAll()
+    }
+
+    private func backoffInterval(forAttempt attempt: Int) -> TimeInterval {
+        if attempt <= 2 { return stallThreshold }
+        if attempt == 3 { return min(maxBackoffInterval, stallThreshold * 2) }
+        if attempt == 4 { return min(maxBackoffInterval, stallThreshold * 4) }
+        return maxBackoffInterval
     }
 
     mutating func observe(at now: TimeInterval, boundTracks: [BoundTrack], rows: [[String: Any]]) -> [RecoveryAction] {
@@ -377,23 +424,68 @@ struct GuestVideoStallRecoveryMonitor {
             }
             let framesDecoded = (row?["framesDecoded"] as? NSNumber)?.intValue ?? 0
             let packetsReceived = (row?["packetsReceived"] as? NSNumber)?.intValue ?? 0
-            if framesDecoded > 0 {
-                states.removeValue(forKey: bound.publicationSID)
+            var entry = states[bound.publicationSID] ?? State(firstSeen: now)
+            if framesDecoded == 0 {
+                if entry.lastFramesDecoded > 0 {
+                    entry = State(firstSeen: now)
+                }
+                let nextAttempt = entry.zeroFrameAttempts + 1
+                let anchor = entry.lastZeroFrameAttemptAt ?? entry.firstSeen
+                let interval = backoffInterval(forAttempt: nextAttempt)
+                if entry.zeroFrameAttempts < maxAttempts && now - anchor >= interval {
+                    entry.zeroFrameAttempts = nextAttempt
+                    entry.lastZeroFrameAttemptAt = now
+                    actions.append(RecoveryAction(
+                        trackID: bound.trackID,
+                        publicationSID: bound.publicationSID,
+                        source: bound.source,
+                        attempt: entry.zeroFrameAttempts,
+                        packetsReceived: packetsReceived,
+                        framesDecoded: 0,
+                        reason: .initialZeroFrames
+                    ))
+                }
+                entry.lastPacketsReceived = packetsReceived
+                states[bound.publicationSID] = entry
                 continue
             }
-            var entry = states[bound.publicationSID] ?? State(firstSeen: now, attempts: 0, lastAttemptAt: nil)
-            let anchor = entry.lastAttemptAt ?? entry.firstSeen
-            if entry.attempts < maxAttempts && now - anchor >= stallThreshold {
-                entry.attempts += 1
-                entry.lastAttemptAt = now
-                actions.append(RecoveryAction(
-                    trackID: bound.trackID,
-                    publicationSID: bound.publicationSID,
-                    source: bound.source,
-                    attempt: entry.attempts,
-                    packetsReceived: packetsReceived,
-                    framesDecoded: framesDecoded
-                ))
+
+            entry.zeroFrameAttempts = 0
+            entry.lastZeroFrameAttemptAt = nil
+            if framesDecoded > entry.lastFramesDecoded || entry.lastDecodedProgressAt == nil {
+                entry.lastFramesDecoded = framesDecoded
+                entry.lastPacketsReceived = packetsReceived
+                entry.packetsAtFreezeAnchor = packetsReceived
+                entry.lastDecodedProgressAt = now
+                entry.freezeDetectedAt = nil
+                entry.freezeAttempts = 0
+                entry.lastFreezeAttemptAt = nil
+            } else {
+                // Static slides produce few packets; only treat flat framesDecoded
+                // as a decode freeze after a full freezeThreshold once active RTP packets keep arriving.
+                if bound.source == "SCREEN_SHARE", packetsReceived >= entry.packetsAtFreezeAnchor + 10 {
+                    if entry.freezeDetectedAt == nil {
+                        entry.freezeDetectedAt = now
+                    }
+                    let anchor = entry.lastFreezeAttemptAt ?? entry.freezeDetectedAt ?? now
+                    let nextFreezeAttempt = entry.freezeAttempts + 1
+                    let interval = nextFreezeAttempt == 1 ? freezeThreshold : maxBackoffInterval
+                    if entry.freezeAttempts < maxAttempts && now - anchor >= interval {
+                        entry.freezeAttempts = nextFreezeAttempt
+                        entry.lastFreezeAttemptAt = now
+                        entry.packetsAtFreezeAnchor = packetsReceived
+                        actions.append(RecoveryAction(
+                            trackID: bound.trackID,
+                            publicationSID: bound.publicationSID,
+                            source: bound.source,
+                            attempt: entry.freezeAttempts,
+                            packetsReceived: packetsReceived,
+                            framesDecoded: framesDecoded,
+                            reason: .decodeFreeze
+                        ))
+                    }
+                }
+                entry.lastPacketsReceived = packetsReceived
             }
             states[bound.publicationSID] = entry
         }

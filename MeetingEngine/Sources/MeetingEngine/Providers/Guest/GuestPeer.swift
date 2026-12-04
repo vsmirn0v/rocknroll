@@ -87,6 +87,7 @@ public final class GuestPeer: NSObject, LKRTCPeerConnectionDelegate {
 #endif
     var isICEFailedOrDisconnected: Bool { lastICEState == .failed || lastICEState == .disconnected }
     private var incomingVideo: [(video: GuestRemoteVideo, sink: GuestTrackRenderer)] = []
+    var onFirstVideoFrame: (() -> Void)?
     var onIncomingVideoChange: (([GuestRemoteVideo]) -> Void)? {
         didSet { onIncomingVideoChange?(receivedVideo) }
     }
@@ -854,6 +855,7 @@ public final class GuestPeer: NSObject, LKRTCPeerConnectionDelegate {
         audioTracks.forEach { startupPlaybackGain?.remove($0) }
         incomingVideo.forEach { $0.sink.stop() }; incomingVideo.removeAll()
         onIncomingVideoChange?([]); onIncomingVideoChange = nil
+        onFirstVideoFrame = nil
         incomingAudio.removeAll()
         onIncomingAudioChange = nil
         localICE.removeAll(); remoteICE.removeAll(); sendCandidate = nil
@@ -1108,7 +1110,12 @@ public final class GuestPeer: NSObject, LKRTCPeerConnectionDelegate {
                         onIncomingVideoChange?(receivedVideo)
                     }
                 } else {
-                    let sink = GuestTrackRenderer(counter: renderer, track: track)
+                    let sink = GuestTrackRenderer(counter: renderer, track: track) { [weak self] in
+                        Task { @MainActor [weak self] in
+                            guard let self, !self.closed else { return }
+                            self.onFirstVideoFrame?()
+                        }
+                    }
                     incomingVideo.append((GuestRemoteVideo(id: UUID().uuidString, track: track,
                         streamIDs: streamIDs), sink))
                     native.post("add-video-sink") { track.add(sink) }
@@ -1304,21 +1311,36 @@ final class GuestTrackRenderer: NSObject, LKRTCVideoRenderer, @unchecked Sendabl
     private let lock = NSLock()
     private let counter: GuestFrameCounter
     private weak var track: LKRTCVideoTrack?
+    private let onFirstFrame: (@Sendable () -> Void)?
     private let sourceID = UUID()
     private var active = true
-    init(counter: GuestFrameCounter, track: LKRTCVideoTrack? = nil) {
+    private var reportedFirstFrame = false
+    init(counter: GuestFrameCounter, track: LKRTCVideoTrack? = nil, onFirstFrame: (@Sendable () -> Void)? = nil) {
         self.counter = counter
         self.track = track
+        self.onFirstFrame = onFirstFrame
         super.init()
     }
     func setSize(_ size: CGSize) {}
     func renderFrame(_ frame: LKRTCVideoFrame?) {
-        lock.lock(); defer { lock.unlock() }
-        guard active else { return }
+        let firstFrameCallback: (@Sendable () -> Void)?
+        lock.lock()
+        guard active else {
+            lock.unlock()
+            return
+        }
         if let frame, let track {
             NativeVideoTrackSinkQueue.cacheLatestFrame(frame, for: track)
         }
         counter.renderFrame(frame, sourceID: sourceID)
+        if frame != nil && !reportedFirstFrame {
+            reportedFirstFrame = true
+            firstFrameCallback = onFirstFrame
+        } else {
+            firstFrameCallback = nil
+        }
+        lock.unlock()
+        firstFrameCallback?()
     }
     func stop() {
         lock.lock(); defer { lock.unlock() }

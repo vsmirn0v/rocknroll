@@ -1008,7 +1008,15 @@ final class IOSMeetingSessionController: ObservableObject, CallEngine, Identifia
         }
         if lastDemand != demand {
             lastDemand = demand
-            Task { [weak self] in try? await self?.session.setVideoDemand(demand) }
+            Task { [weak self] in
+                do {
+                    try await self?.session.setVideoDemand(demand)
+                } catch {
+                    if !Task.isCancelled, self?.lastDemand == demand {
+                        self?.lastDemand = nil
+                    }
+                }
+            }
         }
     }
 

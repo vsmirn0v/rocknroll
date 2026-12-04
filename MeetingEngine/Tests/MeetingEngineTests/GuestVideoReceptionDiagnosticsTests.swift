@@ -262,4 +262,155 @@ final class GuestVideoReceptionDiagnosticsTests: XCTestCase {
         let presenter = features.snapshot.participants.first { $0.id == "remote-1" }
         XCTAssertEqual(presenter?.sharingScreen, true)
     }
+
+    func testVideoStallRecoveryMonitorUsesExponentialBackoffPastAttemptTwo() {
+        var monitor = GuestVideoStallRecoveryMonitor()
+        let track = GuestVideoStallRecoveryMonitor.BoundTrack(
+            trackID: "track-screen-backoff",
+            publicationSID: "TR_screen_backoff",
+            source: "SCREEN_SHARE"
+        )
+        let rows: [[String: Any]] = [[
+            "type": "inbound-rtp",
+            "kind": "video",
+            "trackIdentifier": "track-screen-backoff",
+            "packetsReceived": 30,
+            "framesDecoded": 0
+        ]]
+
+        XCTAssertEqual(monitor.observe(at: 0, boundTracks: [track], rows: rows), [])
+        XCTAssertEqual(monitor.observe(at: 4, boundTracks: [track], rows: rows).map(\.attempt), [1])
+        XCTAssertEqual(monitor.observe(at: 8, boundTracks: [track], rows: rows).map(\.attempt), [2])
+        XCTAssertEqual(monitor.observe(at: 15.9, boundTracks: [track], rows: rows), [])
+        XCTAssertEqual(monitor.observe(at: 16, boundTracks: [track], rows: rows).map(\.attempt), [3])
+        XCTAssertEqual(monitor.observe(at: 31.9, boundTracks: [track], rows: rows), [])
+        XCTAssertEqual(monitor.observe(at: 32, boundTracks: [track], rows: rows).map(\.attempt), [4])
+        XCTAssertEqual(monitor.observe(at: 61.9, boundTracks: [track], rows: rows), [])
+        XCTAssertEqual(monitor.observe(at: 62, boundTracks: [track], rows: rows).map(\.attempt), [5])
+        XCTAssertEqual(monitor.observe(at: 92, boundTracks: [track], rows: rows).map(\.attempt), [6])
+    }
+
+    func testVideoStallRecoveryMonitorDetectsScreenShareDecodeFreezeOnlyWithAdvancingPackets() {
+        var monitor = GuestVideoStallRecoveryMonitor()
+        let screen = GuestVideoStallRecoveryMonitor.BoundTrack(
+            trackID: "track-screen-freeze",
+            publicationSID: "TR_screen_freeze",
+            source: "SCREEN_SHARE"
+        )
+        let camera = GuestVideoStallRecoveryMonitor.BoundTrack(
+            trackID: "track-camera-freeze",
+            publicationSID: "TR_camera_freeze",
+            source: "CAMERA"
+        )
+
+        func row(trackID: String, packets: Int, frames: Int) -> [String: Any] {
+            [
+                "type": "inbound-rtp",
+                "kind": "video",
+                "trackIdentifier": trackID,
+                "packetsReceived": packets,
+                "framesDecoded": frames
+            ]
+        }
+
+        // Initial decoded progress at t=1.
+        XCTAssertEqual(
+            monitor.observe(
+                at: 1,
+                boundTracks: [screen, camera],
+                rows: [row(trackID: screen.trackID, packets: 100, frames: 10),
+                       row(trackID: camera.trackID, packets: 100, frames: 10)]
+            ),
+            []
+        )
+
+        // Static screen share: fewer than +10 packets over 14s must not trigger decode freeze.
+        XCTAssertEqual(
+            monitor.observe(
+                at: 15,
+                boundTracks: [screen, camera],
+                rows: [row(trackID: screen.trackID, packets: 105, frames: 10),
+                       row(trackID: camera.trackID, packets: 150, frames: 10)]
+            ),
+            []
+        )
+
+        // Active RTP packets (>= +10) starts freeze detection at t=16, requiring a full freezeThreshold (10s) before firing.
+        XCTAssertEqual(
+            monitor.observe(
+                at: 16,
+                boundTracks: [screen, camera],
+                rows: [row(trackID: screen.trackID, packets: 120, frames: 10),
+                       row(trackID: camera.trackID, packets: 180, frames: 10)]
+            ),
+            []
+        )
+        XCTAssertEqual(
+            monitor.observe(
+                at: 25.9,
+                boundTracks: [screen, camera],
+                rows: [row(trackID: screen.trackID, packets: 130, frames: 10),
+                       row(trackID: camera.trackID, packets: 190, frames: 10)]
+            ),
+            []
+        )
+        let freeze1 = monitor.observe(
+            at: 26.0,
+            boundTracks: [screen, camera],
+            rows: [row(trackID: screen.trackID, packets: 130, frames: 10),
+                   row(trackID: camera.trackID, packets: 190, frames: 10)]
+        )
+        XCTAssertEqual(freeze1, [
+            .init(
+                trackID: screen.trackID,
+                publicationSID: screen.publicationSID,
+                source: "SCREEN_SHARE",
+                attempt: 1,
+                packetsReceived: 130,
+                framesDecoded: 10,
+                reason: .decodeFreeze
+            )
+        ])
+
+        // Next freeze nudge uses maxBackoffInterval (30s).
+        XCTAssertEqual(
+            monitor.observe(
+                at: 55.9,
+                boundTracks: [screen],
+                rows: [row(trackID: screen.trackID, packets: 160, frames: 10)]
+            ),
+            []
+        )
+        let freeze2 = monitor.observe(
+            at: 56.0,
+            boundTracks: [screen],
+            rows: [row(trackID: screen.trackID, packets: 160, frames: 10)]
+        )
+        XCTAssertEqual(freeze2.map(\.attempt), [2])
+        XCTAssertEqual(freeze2.map(\.reason), [.decodeFreeze])
+
+        // Resumed decode progress clears freeze counter.
+        XCTAssertEqual(
+            monitor.observe(
+                at: 57.0,
+                boundTracks: [screen],
+                rows: [row(trackID: screen.trackID, packets: 170, frames: 11)]
+            ),
+            []
+        )
+        XCTAssertEqual(
+            monitor.observe(
+                at: 58.0,
+                boundTracks: [screen],
+                rows: [row(trackID: screen.trackID, packets: 185, frames: 11)]
+            ),
+            []
+        )
+        let freshFreeze = monitor.observe(
+            at: 68.0,
+            boundTracks: [screen],
+            rows: [row(trackID: screen.trackID, packets: 195, frames: 11)]
+        )
+        XCTAssertEqual(freshFreeze.map(\.attempt), [1])
+    }
 }

@@ -112,9 +112,39 @@ public final class NativeGuestEngine {
         .init(canShareMicrophone: permissions["canShareMicrophone"] == true,
               canShareCamera: permissions["canShareCamera"] == true)
     }
+    private func videoPublicationKey(_ video: GuestRemoteVideo) -> String? {
+        let references = Set(video.streamIDs.compactMap(GuestRemotePublication.init(streamID:)))
+        return references.count == 1 ? references.first?.track : video.track.trackId
+    }
+
     public var incomingVideo: [GuestRemoteVideo] {
         guard !closing, !outputSuppressed, visibleParticipantIDs?.isEmpty != true else { return [] }
-        return (subscriber?.receivedVideo ?? []).compactMap { video in
+        var rawVideos = subscriber?.receivedVideo ?? []
+        if let retiringVideos = retiringSubscriber?.receivedVideo, !retiringVideos.isEmpty {
+            var retiringByKey: [String: GuestRemoteVideo] = [:]
+            for item in retiringVideos {
+                if let key = videoPublicationKey(item), retiringByKey[key] == nil {
+                    retiringByKey[key] = item
+                }
+            }
+            var seenKeys = Set<String>()
+            rawVideos = rawVideos.map { item in
+                guard let key = videoPublicationKey(item) else { return item }
+                seenKeys.insert(key)
+                if NativeVideoTrackSinkQueue.latestFrame(for: item.track) == nil,
+                   let fallback = retiringByKey[key] {
+                    return fallback
+                }
+                return item
+            }
+            for item in retiringVideos {
+                if let key = videoPublicationKey(item), !seenKeys.contains(key) {
+                    seenKeys.insert(key)
+                    rawVideos.append(item)
+                }
+            }
+        }
+        return rawVideos.compactMap { video in
             var video = video
             let references = Set(video.streamIDs.compactMap(GuestRemotePublication.init(streamID:)))
             let trackID = references.count == 1 ? references.first?.track : video.track.trackId
@@ -200,6 +230,8 @@ public final class NativeGuestEngine {
     private var lastScreenShareProfile: GuestVideoProfile?
     private var softRecoveryTask: Task<Void, Never>?
     private var softRecoveryWaiters: [UUID: CheckedContinuation<Void, Error>] = [:]
+    private var softRecoveryTransportError: Error?
+    private var needsSubscriptionReconcileAfterSoftRecovery = false
     private var retiringSubscriber: GuestPeer?
     private var retiringPublisher: GuestPeer?
     private var retiringDrainTask: Task<Void, Never>?
@@ -272,6 +304,7 @@ public final class NativeGuestEngine {
     var softRecoveryEnabledForTesting = true
     var prepareRoomForTesting: ((GuestInvitation, String?, Bool) async throws -> GuestPreparedRoom)?
     var makeTransportForTesting: ((URL, String, URL, [String: String]) -> GuestTransport)?
+    var videoStallRecoveryDelayForTesting: UInt64?
 #endif
 
     init(label: String, systemAudio: (any GuestMeetingAudio)? = nil, icePolicy: GuestICEPolicy = .automatic, verifyReceivedPixels: Bool = true) {
@@ -482,13 +515,13 @@ public final class NativeGuestEngine {
                 do { try await receive(event) }
                 catch {
                     if self.transport === transport {
-                        handleSignalingFailure(error)
+                        handleSignalingFailure(error, from: transport)
                     }
                     break
                 }
             }
             if let self, !closing, !Task.isCancelled, self.transport === transport {
-                handleSignalingFailure(await transport.terminalError ?? GuestTransportError.closed)
+                handleSignalingFailure(await transport.terminalError ?? GuestTransportError.closed, from: transport)
             }
         }
     }
@@ -588,6 +621,11 @@ public final class NativeGuestEngine {
             peer.onIncomingVideoChange = { [weak self, weak peer] _ in
                 guard let self, let peer, self.subscriber === peer, !self.closing, !self.outputSuppressed else { return }
                 self.refreshSubscriberDemand()
+                self.onIncomingVideoChange?(self.incomingVideo)
+            }
+            peer.onFirstVideoFrame = { [weak self, weak peer] in
+                guard let self, let peer, self.subscriber === peer, !self.closing, !self.outputSuppressed,
+                      self.retiringSubscriber != nil else { return }
                 self.onIncomingVideoChange?(self.incomingVideo)
             }
         }
@@ -867,6 +905,7 @@ public final class NativeGuestEngine {
 
     private func reconcileSubscriptions() async throws {
         guard rtcJoined else { return }
+        needsSubscriptionReconcileAfterSoftRecovery = false
         // Audio stays subscribed through remote mute, so a later unmute is
         // audible without reopening the window. Limit video to what the gallery
         // can display; a new screen share takes priority over an unseen camera.
@@ -1223,6 +1262,8 @@ public final class NativeGuestEngine {
             var reception = GuestAudioReceptionDiagnostics()
             var videoStallMonitor = GuestVideoStallRecoveryMonitor()
             var videoReception = GuestVideoReceptionDiagnostics()
+            var unboundSince: [String: TimeInterval] = [:]
+            var lastUnboundRecoveryAt: TimeInterval?
             while !Task.isCancelled {
                 let fastVerify = self.map { engine in
                     peer.map { p in
@@ -1251,6 +1292,8 @@ public final class NativeGuestEngine {
                     tcpRelayEvidence[peer.target] = nil
                     videoStallMonitor.reset()
                     videoReception.reset()
+                    unboundSince.removeAll()
+                    lastUnboundRecoveryAt = nil
                     continue
                 }
                 if checkRelay {
@@ -1317,17 +1360,45 @@ public final class NativeGuestEngine {
                               track.participant == reference.participant else { return nil }
                         return .init(trackID: item.track.trackId, publicationSID: reference.track, source: track.source)
                     }
-                    for recovery in videoStallMonitor.observe(at: sampleTime, boundTracks: boundVideos, rows: rows) {
-                        probeLog("guest-video-stall-recovery", [
-                            "client": probeClient,
-                            "source": recovery.source ?? "unknown",
-                            "attempt": recovery.attempt,
-                            "packetsReceived": recovery.packetsReceived,
-                            "framesDecoded": recovery.framesDecoded,
-                            "route": peer.selectedRoute?.rawValue ?? "unknown"
-                        ])
-                        await recoverStalledRemoteVideoTrack(publicationSID: recovery.publicationSID, attempt: recovery.attempt)
-                        guard !Task.isCancelled, owns(peer), failure == nil else { return }
+                    let boundSIDs = Set(boundVideos.map(\.publicationSID))
+                    let missingSIDs = expectedVideoSubscriptions.subtracting(boundSIDs).filter { sid in
+                        guard let track = self.remoteTracks[sid] else { return false }
+                        return track.type == "VIDEO" && !track.muted
+                    }
+                    unboundSince = unboundSince.filter { missingSIDs.contains($0.key) }
+                    for sid in missingSIDs where unboundSince[sid] == nil {
+                        unboundSince[sid] = sampleTime
+                    }
+                    if softRecoveryTask == nil {
+                        for recovery in videoStallMonitor.observe(at: sampleTime, boundTracks: boundVideos, rows: rows) {
+                            probeLog("guest-video-stall-recovery", [
+                                "client": probeClient,
+                                "source": recovery.source ?? "unknown",
+                                "attempt": recovery.attempt,
+                                "reason": recovery.reason.rawValue,
+                                "packetsReceived": recovery.packetsReceived,
+                                "framesDecoded": recovery.framesDecoded,
+                                "route": peer.selectedRoute?.rawValue ?? "unknown"
+                            ])
+                            await recoverStalledRemoteVideoTrack(
+                                publicationSID: recovery.publicationSID,
+                                attempt: recovery.attempt,
+                                reason: recovery.reason
+                            )
+                            guard !Task.isCancelled, owns(peer), failure == nil else { return }
+                        }
+                        if !missingSIDs.isEmpty,
+                           missingSIDs.contains(where: { sampleTime - (unboundSince[$0] ?? sampleTime) >= 6.0 }),
+                           lastUnboundRecoveryAt.map({ sampleTime - $0 >= 10.0 }) ?? true {
+                            lastUnboundRecoveryAt = sampleTime
+                            probeLog("guest-video-unbound-recovery", [
+                                "client": probeClient,
+                                "count": missingSIDs.count,
+                                "route": peer.selectedRoute?.rawValue ?? "unknown"
+                            ])
+                            await recoverUnboundRemoteVideoTracks(Array(missingSIDs.sorted()))
+                            guard !Task.isCancelled, owns(peer), failure == nil else { return }
+                        }
                     }
                     if var videoFields = videoReception.observe(
                         at: sampleTime,
@@ -1342,37 +1413,75 @@ public final class NativeGuestEngine {
                 } else if peer.target == .subscriber {
                     videoStallMonitor.reset()
                     videoReception.reset()
+                    unboundSince.removeAll()
+                    lastUnboundRecoveryAt = nil
                 }
             }
         }
     }
 
-    private func recoverStalledRemoteVideoTrack(publicationSID: String, attempt: Int) async {
-        guard !closing, rtcJoined, failure == nil,
-              expectedVideoSubscriptions.contains(publicationSID),
-              subscriptions.contains(publicationSID),
-              let track = remoteTracks[publicationSID],
-              track.type == "VIDEO", !track.muted else { return }
+    private func recoverUnboundRemoteVideoTracks(_ publicationSIDs: [String]) async {
+        guard !closing, rtcJoined, failure == nil, softRecoveryTask == nil else { return }
+        let alreadySubscribed = publicationSIDs.filter { subscriptions.contains($0) }
+        let needsReconcile = alreadySubscribed.count < publicationSIDs.count
+        if needsReconcile {
+            try? await reconcileSubscriptions()
+        }
+        guard !closing, rtcJoined, failure == nil, softRecoveryTask == nil else { return }
+        let subscribedExpected = alreadySubscribed.filter {
+            expectedVideoSubscriptions.contains($0) &&
+            subscriptions.contains($0) &&
+            remoteTracks[$0]?.type == "VIDEO" &&
+            remoteTracks[$0]?.muted == false
+        }
+        guard !subscribedExpected.isEmpty else { return }
+        try? await media(["method": "rtc:track:subscription:change",
+                          "subscription": ["trackSids": subscribedExpected, "subscribe": true]])
+        guard !closing, rtcJoined, failure == nil, softRecoveryTask == nil else { return }
+        for sid in subscribedExpected {
+            guard expectedVideoSubscriptions.contains(sid),
+                  subscriptions.contains(sid),
+                  let track = remoteTracks[sid],
+                  track.type == "VIDEO", !track.muted else { continue }
+            let profile = effectiveVideoSubscriptionProfile(for: track)
+            try? await media(["method": "rtc:track:settings:update", "trackSetting": [
+                "trackSids": [sid], "disabled": false, "width": profile.width, "height": profile.height, "quality": "HIGH"]])
+        }
+    }
+
+    private func effectiveVideoSubscriptionProfile(for track: GuestRemoteTrackState) -> (width: Int, height: Int) {
         var width = 1280, height = 720
 #if DEBUG
         if track.source == "SCREEN_SHARE", let profile = diagnosticScreenShareProfileForTesting {
             width = Int(profile.width); height = Int(profile.height)
         }
 #endif
-        if attempt == 1 {
-            try? await media(["method": "rtc:track:settings:update", "trackSetting": [
-                "trackSids": [publicationSID], "disabled": true]])
-            guard !closing, rtcJoined, failure == nil,
-                  expectedVideoSubscriptions.contains(publicationSID),
-                  subscriptions.contains(publicationSID) else { return }
-            try? await media(["method": "rtc:track:settings:update", "trackSetting": [
-                "trackSids": [publicationSID], "disabled": false, "width": width, "height": height, "quality": "HIGH"]])
-        } else {
+        return (width, height)
+    }
+
+    private func recoverStalledRemoteVideoTrack(
+        publicationSID: String,
+        attempt: Int,
+        reason: GuestVideoStallRecoveryMonitor.RecoveryReason
+    ) async {
+        guard !closing, rtcJoined, failure == nil, softRecoveryTask == nil,
+              expectedVideoSubscriptions.contains(publicationSID),
+              subscriptions.contains(publicationSID),
+              let track = remoteTracks[publicationSID],
+              track.type == "VIDEO", !track.muted else { return }
+        let profile = effectiveVideoSubscriptionProfile(for: track)
+#if DEBUG
+        let delayNs = videoStallRecoveryDelayForTesting ?? 200_000_000
+#else
+        let delayNs: UInt64 = 200_000_000
+#endif
+        if reason == .initialZeroFrames && attempt == 2 {
             if (try? await media(["method": "rtc:track:subscription:change",
                                   "subscription": ["trackSids": [publicationSID], "subscribe": false]])) != nil {
                 subscriptions.remove(publicationSID)
             }
-            guard !closing, rtcJoined, failure == nil,
+            if delayNs > 0 { try? await Task.sleep(nanoseconds: delayNs) }
+            guard !closing, rtcJoined, failure == nil, softRecoveryTask == nil,
                   expectedVideoSubscriptions.contains(publicationSID),
                   let current = remoteTracks[publicationSID],
                   current.type == "VIDEO", !current.muted else { return }
@@ -1380,13 +1489,24 @@ public final class NativeGuestEngine {
                 if (try? await media(["method": "rtc:track:subscription:change",
                                       "subscription": ["trackSids": [publicationSID], "subscribe": true]])) != nil {
                     subscriptions.insert(publicationSID)
+                } else {
+                    try? await reconcileSubscriptions()
                 }
             }
-            guard !closing, rtcJoined, failure == nil,
+            guard !closing, rtcJoined, failure == nil, softRecoveryTask == nil,
                   expectedVideoSubscriptions.contains(publicationSID),
                   subscriptions.contains(publicationSID) else { return }
             try? await media(["method": "rtc:track:settings:update", "trackSetting": [
-                "trackSids": [publicationSID], "disabled": false, "width": width, "height": height, "quality": "HIGH"]])
+                "trackSids": [publicationSID], "disabled": false, "width": profile.width, "height": profile.height, "quality": "HIGH"]])
+        } else {
+            try? await media(["method": "rtc:track:settings:update", "trackSetting": [
+                "trackSids": [publicationSID], "disabled": true]])
+            if delayNs > 0 { try? await Task.sleep(nanoseconds: delayNs) }
+            guard !closing, rtcJoined, failure == nil, softRecoveryTask == nil,
+                  expectedVideoSubscriptions.contains(publicationSID),
+                  subscriptions.contains(publicationSID) else { return }
+            try? await media(["method": "rtc:track:settings:update", "trackSetting": [
+                "trackSids": [publicationSID], "disabled": false, "width": profile.width, "height": profile.height, "quality": "HIGH"]])
         }
     }
 
@@ -2135,10 +2255,12 @@ public final class NativeGuestEngine {
         ping = Task { [weak self] in
             var awaitingGracePong = false
             while !Task.isCancelled {
+                var pingTransport: GuestTransport?
                 do {
                     let sleepStart = ProcessInfo.processInfo.systemUptime
                     try await Task.sleep(nanoseconds: UInt64(sleepSeconds * 1_000_000_000))
                     guard let self, !closing else { return }
+                    pingTransport = self.transport
                     let now = ProcessInfo.processInfo.systemUptime
                     let overshoot = max(0, (now - sleepStart) - sleepSeconds)
                     if timeout > 0 && now - lastMediaEvent > timeout + 2 {
@@ -2172,7 +2294,7 @@ public final class NativeGuestEngine {
                     }
                     awaitingGracePong = false
                     if interval > 0 { try await media(["method": "rtc:ping", "ping_req": ["timestamp": Int64(Date().timeIntervalSince1970 * 1000), "rtt": 0]]) }
-                } catch { if !Task.isCancelled { self?.handleSignalingFailure(error) }; return }
+                } catch { if !Task.isCancelled { self?.handleSignalingFailure(error, from: pingTransport ?? self?.transport) }; return }
             }
         }
     }
@@ -2217,11 +2339,51 @@ public final class NativeGuestEngine {
         return true
     }
 
-    private func handleSignalingFailure(_ error: Error) {
+    private func hasHealthySubscriberOrRetiringTransport() -> Bool {
+        if let subscriber, subscriber.transportConnected, !subscriber.isICEFailedOrDisconnected {
+            return true
+        }
+        if let retiringSubscriber, retiringSubscriber.transportConnected, !retiringSubscriber.isICEFailedOrDisconnected {
+            return true
+        }
+        return false
+    }
+
+    private func canRetryInterruptedSoftRecovery(for error: Error) -> Bool {
+        if let completed = lastSoftRecoveryCompletedUptime,
+           ProcessInfo.processInfo.systemUptime - completed >= 15 {
+            consecutiveSoftRecoveries = 0
+        }
+#if DEBUG
+        guard softRecoveryEnabledForTesting else { return false }
+#endif
+        guard !closing, failure == nil, !outputSuppressed,
+              lastInvitation != nil,
+              Self.isSoftRecoverableSignalingError(error),
+              consecutiveSoftRecoveries < 3,
+              hasHealthySubscriberOrRetiringTransport() else {
+            return false
+        }
+        if let publisher, !published.isEmpty, publisher.isICEFailedOrDisconnected {
+            return false
+        }
+        return true
+    }
+
+    private func handleSignalingFailure(_ error: Error, from failingTransport: GuestTransport? = nil) {
         guard !closing, failure == nil else { return }
+        if let failingTransport, self.transport !== failingTransport { return }
         if softRecoveryTask != nil {
             if !Self.isSoftRecoverableSignalingError(error) {
                 recordFailure(error)
+                return
+            }
+            if let failingTransport, self.transport === failingTransport {
+                softRecoveryTransportError = softRecoveryTransportError ?? error
+                reader?.cancel(); reader = nil
+                self.transport = nil
+                Task { await failingTransport.close(graceTimeout: 0.05) }
+                softRecoveryTask?.cancel()
             }
             return
         }
@@ -2263,6 +2425,8 @@ public final class NativeGuestEngine {
     private func cancelSoftRecovery(with error: Error) {
         softRecoveryTask?.cancel()
         softRecoveryTask = nil
+        softRecoveryTransportError = nil
+        needsSubscriptionReconcileAfterSoftRecovery = false
         retiringDrainTask?.cancel()
         retiringDrainTask = nil
         finishSoftRecoveryWaiters(with: .failure(error))
@@ -2273,6 +2437,7 @@ public final class NativeGuestEngine {
             recordFailure(trigger)
             return
         }
+        softRecoveryTransportError = nil
         consecutiveSoftRecoveries += 1
         let attempt = consecutiveSoftRecoveries
         probeLog("guest-soft-recovery", [
@@ -2381,6 +2546,11 @@ public final class NativeGuestEngine {
                 standbyPublisher = nextPublisher
                 try self.checkActive()
 
+                let existingCameraSource = (self.camera != nil && self.cameraStop == nil && self.localMuteIntent[true] == false)
+                    ? (self.publisher?.source ?? self.retiringPublisher?.source) : nil
+                let existingScreenSource = (self.screenIntent && self.screenCapture != nil && self.screenStop == nil)
+                    ? (self.publisher?.screenSource ?? self.retiringPublisher?.screenSource) : nil
+
                 if let lingeringDrain = self.retiringDrainTask {
                     lingeringDrain.cancel()
                     self.retiringDrainTask = nil
@@ -2404,12 +2574,8 @@ public final class NativeGuestEngine {
                     oldPeer.onInitialStall = nil
                     oldPeer.onIncomingAudioChange = nil
                     oldPeer.onIncomingVideoChange = nil
+                    oldPeer.onFirstVideoFrame = nil
                 }
-
-                let existingCameraSource = (self.camera != nil && self.cameraStop == nil && self.localMuteIntent[true] == false)
-                    ? oldPublisher?.source : nil
-                let existingScreenSource = (self.screenIntent && self.screenCapture != nil && self.screenStop == nil)
-                    ? oldPublisher?.screenSource : nil
 
                 self.retiringSubscriber = oldSubscriber
                 self.retiringPublisher = oldPublisher
@@ -2463,15 +2629,40 @@ public final class NativeGuestEngine {
                 if let retiringSub = self.retiringSubscriber {
                     self.retiringDrainTask = Task { @MainActor [weak self, weak retiringSub, weak nextSubscriber] in
                         let cutoverDeadline = ProcessInfo.processInfo.systemUptime + 3.0
+                        var audioSilenced = false
                         while !Task.isCancelled {
                             guard let self, !self.closing else { return }
-                            if nextSubscriber?.transportConnected == true || ProcessInfo.processInfo.systemUptime >= cutoverDeadline {
+                            let now = ProcessInfo.processInfo.systemUptime
+                            if nextSubscriber?.transportConnected == true {
+                                if !audioSilenced {
+                                    retiringSub?.silenceIncomingAudio()
+                                    audioSilenced = true
+                                }
+                                let videoReady: Bool
+                                if self.expectedVideoSubscriptions.isEmpty {
+                                    videoReady = true
+                                } else if let nextSubscriber {
+                                    let boundExpectedTracks = nextSubscriber.receivedVideo.compactMap { item -> LKRTCVideoTrack? in
+                                        guard let key = self.videoPublicationKey(item),
+                                              self.expectedVideoSubscriptions.contains(key) else { return nil }
+                                        return item.track
+                                    }
+                                    videoReady = !boundExpectedTracks.isEmpty && boundExpectedTracks.allSatisfy {
+                                        NativeVideoTrackSinkQueue.latestFrame(for: $0) != nil
+                                    }
+                                } else {
+                                    videoReady = true
+                                }
+                                if videoReady || now >= cutoverDeadline {
+                                    break
+                                }
+                            } else if now >= cutoverDeadline {
                                 break
                             }
                             do { try await Task.sleep(nanoseconds: 25_000_000) } catch { return }
                         }
                         guard let self, !self.closing else { return }
-                        retiringSub?.silenceIncomingAudio()
+                        if !audioSilenced { retiringSub?.silenceIncomingAudio() }
                         await retiringSub?.closeAndDrain(timeout: 0.5)
                         if self.retiringSubscriber === retiringSub {
                             self.retiringSubscriber = nil
@@ -2506,7 +2697,19 @@ public final class NativeGuestEngine {
                     )
                 }
 
+                var reconcilePasses = 0
+                while self.needsSubscriptionReconcileAfterSoftRecovery && reconcilePasses < 3 {
+                    reconcilePasses += 1
+                    try self.checkActive()
+                    if let transportError = self.softRecoveryTransportError { throw transportError }
+                    guard self.transport != nil else { throw GuestEngineError.disconnected }
+                    try await self.reconcileSubscriptions()
+                    self.onIncomingVideoChange?(self.incomingVideo)
+                }
+
                 try self.checkActive()
+                if let transportError = self.softRecoveryTransportError { throw transportError }
+                guard self.transport != nil else { throw GuestEngineError.disconnected }
                 self.lastSoftRecoveryCompletedUptime = ProcessInfo.processInfo.systemUptime
                 self.softRecoveryTask = nil
                 self.finishSoftRecoveryWaiters(with: .success(()))
@@ -2516,18 +2719,33 @@ public final class NativeGuestEngine {
                 await standbyTransport?.close(graceTimeout: 0.05)
                 await standbySubscriber?.closeAndDrain(timeout: 0.5)
                 await standbyPublisher?.closeAndDrain(timeout: 0.5)
+                let transportError = self.softRecoveryTransportError
+                self.softRecoveryTransportError = nil
+                let effectiveError = transportError ?? error
                 if self.softRecoveryTask != nil {
                     self.softRecoveryTask = nil
-                    self.finishSoftRecoveryWaiters(with: .failure(error))
                 }
-                if !self.closing && !(error is CancellationError) && self.failure == nil {
-                    probeLog("guest-soft-recovery", [
-                        "stage": "failed",
-                        "attempt": attempt,
-                        "client": self.probeClient,
-                        "causeType": String(describing: type(of: error))
-                    ])
-                    self.recordFailure(error)
+                if !self.closing && !(effectiveError is CancellationError) && self.failure == nil {
+                    if self.canRetryInterruptedSoftRecovery(for: effectiveError) {
+                        probeLog("guest-soft-recovery", [
+                            "stage": "retry",
+                            "attempt": attempt,
+                            "client": self.probeClient,
+                            "causeType": String(describing: type(of: effectiveError))
+                        ])
+                        self.startSoftSignalingRecovery(trigger: effectiveError)
+                    } else {
+                        self.finishSoftRecoveryWaiters(with: .failure(effectiveError))
+                        probeLog("guest-soft-recovery", [
+                            "stage": "failed",
+                            "attempt": attempt,
+                            "client": self.probeClient,
+                            "causeType": String(describing: type(of: effectiveError))
+                        ])
+                        self.recordFailure(effectiveError)
+                    }
+                } else {
+                    self.finishSoftRecoveryWaiters(with: .failure(effectiveError))
                 }
             }
         }
@@ -2775,7 +2993,10 @@ extension NativeGuestEngine {
         configureVideoDemand(ids, preferredScreenParticipantID: preferredScreenParticipantID, cameras: cameras,
                              prioritizesPresenterCamera: prioritizesPresenterCamera)
         onIncomingVideoChange?(incomingVideo)
-        if softRecoveryTask != nil { return }
+        if softRecoveryTask != nil {
+            needsSubscriptionReconcileAfterSoftRecovery = true
+            return
+        }
         try await reconcileSubscriptions()
         onIncomingVideoChange?(incomingVideo)
     }
