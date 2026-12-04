@@ -2,6 +2,19 @@
   "schemaVersion": 1,
   "mac": [
     {
+      "build": 190,
+      "version": "0.3.0",
+      "channel": "beta",
+      "date": "2026-12-04",
+      "commit": "e5cc7660",
+      "items": [
+        "Unify join-time muted microphone capture and remove idle warmup",
+        "Fix Sparkle interactive updater status getting stuck after update check",
+        "Fix ASR Preparing stall, add CPU fallback during cold ANE compile, and improve iOS v4 parity",
+        "Publish Mac beta 0.3.0 (189)"
+      ]
+    },
+    {
       "build": 189,
       "version": "0.3.0",
       "channel": "beta",
