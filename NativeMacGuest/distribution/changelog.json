@@ -2,6 +2,20 @@
   "schemaVersion": 1,
   "mac": [
     {
+      "build": 191,
+      "version": "0.3.0",
+      "channel": "beta",
+      "date": "2026-12-04",
+      "commit": "4b5b14eb",
+      "items": [
+        "Isolate CoreML ANE ASR in RockSpeechWorker with persisted receipt and CPU fallback",
+        "Reduce CPU in large meetings while preserving sub-100ms unmute latency",
+        "Show cached last frame during foreground stream recovery across platforms",
+        "Publish Mac beta 0.3.0 (190)",
+        "Compress reaction bursts in macOS conversation panel"
+      ]
+    },
+    {
       "build": 190,
       "version": "0.3.0",
       "channel": "beta",
