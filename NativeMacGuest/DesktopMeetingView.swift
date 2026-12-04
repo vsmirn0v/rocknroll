@@ -1239,10 +1239,118 @@ struct NativeDesktopZoomVideo: View {
     }
 }
 
+enum NativeDesktopReactionGroupPresentation {
+    static func participantName(for event: MeetingReactionEvent) -> String {
+        event.isOwn ? L("You") : (event.displayName ?? L("Participant"))
+    }
+
+    static func isSingleIdentity(_ group: ReactionHistoryGroup) -> Bool {
+        guard let first = group.events.first else { return false }
+        return group.events.allSatisfy { $0.participantID == first.participantID && $0.kind == first.kind }
+    }
+
+    static func emojiSummary(for counts: [MeetingReaction: Int]) -> String {
+        MeetingReaction.allCases.compactMap { kind in
+            counts[kind].map { kind.emoji + ($0 > 1 ? " ×\($0)" : "") }
+        }.joined(separator: "  ")
+    }
+
+    static func title(for group: ReactionHistoryGroup) -> String {
+        guard let first = group.events.first else { return "" }
+        if isSingleIdentity(group) {
+            return first.kind.emoji + "  " + participantName(for: first) + (group.events.count > 1 ? " ×\(group.events.count)" : "")
+        }
+        return emojiSummary(for: group.reactionCounts)
+    }
+
+    static func caption(for group: ReactionHistoryGroup) -> String? {
+        var parts: [String] = []
+        if group.events.count > 1 && !isSingleIdentity(group) {
+            parts.append(L("%ld reactions", group.events.count))
+            parts.append(L("%ld participants", group.participantCount))
+        }
+        if group.events.contains(where: { $0.delivery == .failed }) {
+            parts.append(L("Not sent"))
+        }
+        return parts.isEmpty ? nil : parts.joined(separator: " · ")
+    }
+}
+
+private struct NativeDesktopReactionGroupRow: View {
+    let group: ReactionHistoryGroup
+    let compact: Bool
+    @Binding var isExpanded: Bool
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(alignment: .firstTextBaseline, spacing: 6) {
+                if group.events.count == 1, let first = group.events.first {
+                    Text(first.kind.emoji)
+                        .font(compact ? .body : .title2)
+                    Text(NativeDesktopReactionGroupPresentation.participantName(for: first))
+                        .font(compact ? .caption : .body)
+                        .foregroundStyle(compact ? .secondary : .primary)
+                    Spacer()
+                    Text(group.start, style: .time)
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                } else {
+                    let singleIdentity = NativeDesktopReactionGroupPresentation.isSingleIdentity(group)
+                    Text(NativeDesktopReactionGroupPresentation.title(for: group))
+                        .font(compact ? .callout : .body)
+                        .foregroundStyle((compact && singleIdentity) ? .secondary : .primary)
+                    Spacer()
+                    Text(group.start, style: .time)
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                    if group.events.count > 1 {
+                        let toggleLabel = L(isExpanded ? "Hide reaction details" : "Show reaction details")
+                        Button {
+                            isExpanded.toggle()
+                        } label: {
+                            Image(systemName: isExpanded ? "chevron.up" : "chevron.down")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        .buttonStyle(.borderless)
+                        .accessibilityLabel(toggleLabel)
+                        .help(toggleLabel)
+                    }
+                }
+            }
+            if let caption = NativeDesktopReactionGroupPresentation.caption(for: group) {
+                Text(caption)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            if isExpanded && group.events.count > 1 {
+                VStack(alignment: .leading, spacing: 4) {
+                    ForEach(group.events) { event in
+                        HStack(alignment: .firstTextBaseline, spacing: 6) {
+                            Text(event.kind.emoji)
+                            Text(NativeDesktopReactionGroupPresentation.participantName(for: event)
+                                 + (event.delivery == .failed ? " · " + L("Not sent") : ""))
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                            Spacer()
+                            Text(event.receivedAt, format: .dateTime.hour().minute().second())
+                                .font(.caption2.monospacedDigit())
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                }
+                .padding(.leading, 12)
+                .padding(.top, 2)
+            }
+        }
+    }
+}
+
 struct NativeDesktopConversationView: View {
     @ObservedObject var model: NativeDesktopMeetingModel
     @ObservedObject var chat: ChatStore
     @ObservedObject private var participation: ParticipationCoordinator
+    @State private var expandedReactionGroups: Set<String> = []
 
     init(model: NativeDesktopMeetingModel, chat: ChatStore) {
         self.model = model
@@ -1250,19 +1358,29 @@ struct NativeDesktopConversationView: View {
         _participation = ObservedObject(wrappedValue: model.participation)
     }
 
+    private func expandedBinding(for id: String) -> Binding<Bool> {
+        Binding(
+            get: { expandedReactionGroups.contains(id) },
+            set: { expanded in
+                if expanded { expandedReactionGroups.insert(id) }
+                else { expandedReactionGroups.remove(id) }
+            }
+        )
+    }
+
     private enum TimelineRow: Identifiable {
-        case message(ChatEntry), reaction(MeetingReactionEvent), voice(ParticipationVoiceReply)
+        case message(ChatEntry), reaction(ReactionHistoryGroup), voice(ParticipationVoiceReply)
         var id: String {
             switch self {
             case .message(let item): "chat-" + item.id
-            case .reaction(let item): "reaction-" + item.id
+            case .reaction(let group): "reaction-" + group.id
             case .voice(let item): "assistant-voice-" + item.id
             }
         }
         var date: Date {
             switch self {
             case .message(let item): item.sentAt
-            case .reaction(let item): item.timestamp
+            case .reaction(let group): group.start
             case .voice(let item): item.createdAt
             }
         }
@@ -1278,10 +1396,11 @@ struct NativeDesktopConversationView: View {
     }
     private var liveTimeline: [LiveTimelineRow] {
         var last = Date.distantPast
-        var rows: [(Date, Int, LiveTimelineRow)] = model.liveTextRows().enumerated().map { index, row in
+        let voiceDates = participation.voiceReplies.map(\.createdAt)
+        var rows: [(Date, Int, LiveTimelineRow)] = model.liveTextRows(extraBoundaries: voiceDates).enumerated().map { index, row in
             switch row {
             case .line(_, let time): last = time ?? last
-            case .reaction(let reaction): last = reaction.timestamp
+            case .reaction(let group): last = group.start
             }
             return (last, index, .meeting(row))
         }
@@ -1290,7 +1409,9 @@ struct NativeDesktopConversationView: View {
         return rows.sorted { $0.0 == $1.0 ? $0.1 < $1.1 : $0.0 < $1.0 }.map(\.2)
     }
     private var timeline: [TimelineRow] {
-        (chat.items.map(TimelineRow.message) + chat.reactionHistory.events.map(TimelineRow.reaction)
+        let boundaries = chat.items.map(\.sentAt) + participation.voiceReplies.map(\.createdAt)
+        let reactionGroups = chat.reactionHistory.projection(chatBoundaries: boundaries)
+        return (chat.items.map(TimelineRow.message) + reactionGroups.map(TimelineRow.reaction)
             + participation.voiceReplies.map(TimelineRow.voice)).sorted {
             $0.date == $1.date ? $0.id < $1.id : $0.date < $1.date
         }
@@ -1322,8 +1443,8 @@ struct NativeDesktopConversationView: View {
                                         Text(item.text).textSelection(.enabled)
                                         if item.delivery == .failed { Button(L("Retry")) { chat.retry(item.id) }.font(.caption) }
                                     }
-                                case .reaction(let event):
-                                    HStack { Text(event.kind.emoji).font(.title2); Text(event.displayName ?? L("Participant")); Spacer(); Text(event.timestamp, style: .time).font(.caption2).foregroundStyle(.secondary) }
+                                case .reaction(let group):
+                                    NativeDesktopReactionGroupRow(group: group, compact: false, isExpanded: expandedBinding(for: group.id))
                                 case .voice(let reply):
                                     ParticipationVoiceTranscriptRow(reply: reply)
                                 }
@@ -1353,9 +1474,19 @@ struct NativeDesktopConversationView: View {
                                         }
                                     }
                                     if !reactions.isEmpty {
-                                        HStack(spacing: 6) {
-                                            ForEach(reactions.suffix(12)) { event in Text(event.kind.emoji).help(event.displayName ?? L("Participant")) }
-                                        }.font(.title3).accessibilityLabel(L("%ld reactions", reactions.count))
+                                        let counts = reactions.reduce(into: [MeetingReaction: Int]()) { $0[$1.kind, default: 0] += 1 }
+                                        let summary = NativeDesktopReactionGroupPresentation.emojiSummary(for: counts)
+                                        VStack(alignment: .leading, spacing: 2) {
+                                            Text(summary)
+                                                .font(.callout)
+                                            if reactions.count > 1 {
+                                                let participants = Set(reactions.map(\.participantID)).count
+                                                Text(L("%ld reactions", reactions.count) + " · " + L("%ld participants", participants))
+                                                    .font(.caption)
+                                                    .foregroundStyle(.secondary)
+                                            }
+                                        }
+                                        .accessibilityLabel(L("%ld reactions", reactions.count))
                                     }
                                     if !interval.isOngoing && !model.catchUp.timeline.isReviewed(interval) {
                                         Button(L("Mark reviewed")) { model.catchUp.markReviewed(interval.id) }.font(.caption)
@@ -1415,13 +1546,8 @@ struct NativeDesktopConversationView: View {
                                         }
                                         Text(line.text).textSelection(.enabled)
                                     }
-                                case .meeting(.reaction(let event)):
-                                    HStack(spacing: 6) {
-                                        Text(event.kind.emoji)
-                                        Text(event.displayName ?? L("Participant")).font(.caption).foregroundStyle(.secondary)
-                                        Spacer()
-                                        Text(event.timestamp, style: .time).font(.caption2).foregroundStyle(.secondary)
-                                    }
+                                case .meeting(.reaction(let group)):
+                                    NativeDesktopReactionGroupRow(group: group, compact: true, isExpanded: expandedBinding(for: group.id))
                                 }
                             }
                             if model.guestFeatures.permissions.canManageTranscript {

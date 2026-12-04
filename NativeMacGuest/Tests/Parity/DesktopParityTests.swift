@@ -2473,4 +2473,84 @@ private final class DesktopActivitySpy: NSUserActivity {
         await store.waitForSystemIdentitiesLoad()
         XCTAssertNotNil(store.systemCertificates)
     }
+
+    func testReactionCompressionGroupsBurstsAndSplitsAtTranscriptBoundaries() async throws {
+        let engine = DesktopTestEngine()
+        let model = try model(engine)
+        try await model.connect()
+        let origin = Date(timeIntervalSince1970: 1_800_000_000)
+        var features = GuestMeetingSnapshot()
+        features.transcriptionStatus = .active
+        features.permissions.canViewTranscript = true
+        features.permissions.canSendReaction = true
+        features.transcript = [
+            GuestMeetingMessage(id: "t0", participantID: "p1", participantName: "Anna",
+                                text: "Opening line", sentAt: origin, isOwn: false, receivedAt: origin),
+            GuestMeetingMessage(id: "t1", participantID: "p1", participantName: "Anna",
+                                text: "Middle line", sentAt: origin.addingTimeInterval(3), isOwn: false,
+                                receivedAt: origin.addingTimeInterval(3))
+        ]
+        model.receiveFeaturesForTesting(features)
+
+        // Two reactions before t1, and two reactions (mixed participants/kinds) after t1.
+        model.chat.reactionHistory.receive(kind: .heart, participantID: "ruslan", displayName: "Ruslan",
+                                           receivedAt: origin.addingTimeInterval(1))
+        model.chat.reactionHistory.receive(kind: .heart, participantID: "ruslan", displayName: "Ruslan",
+                                           receivedAt: origin.addingTimeInterval(2))
+        model.chat.reactionHistory.receive(kind: .heart, participantID: "ruslan", displayName: "Ruslan",
+                                           receivedAt: origin.addingTimeInterval(4))
+        model.chat.reactionHistory.receive(kind: .fire, participantID: "marfa", displayName: "Marfa",
+                                           receivedAt: origin.addingTimeInterval(5))
+
+        let rows = model.liveTextRows()
+        XCTAssertEqual(rows.count, 4, "Two transcript lines and two compressed reaction groups")
+        guard case .line(let firstLine, _) = rows[0],
+              case .reaction(let firstGroup) = rows[1],
+              case .line(let secondLine, _) = rows[2],
+              case .reaction(let secondGroup) = rows[3] else {
+            return XCTFail("Expected alternating line, group, line, group order")
+        }
+        XCTAssertEqual(firstLine.id, "t0")
+        XCTAssertEqual(firstGroup.events.count, 2)
+        XCTAssertEqual(secondLine.id, "t1")
+        XCTAssertEqual(secondGroup.events.count, 2)
+        XCTAssertEqual(secondGroup.participantCount, 2)
+        _ = await model.leave()
+    }
+
+    func testReactionGroupPresentationFormatting() throws {
+        let store = ReactionHistoryStore()
+        store.beginMeeting()
+        let origin = Date(timeIntervalSince1970: 1_800_000_000)
+
+        for offset in 0..<4 {
+            store.receive(kind: .heart, participantID: "ruslan", displayName: "Ruslan",
+                          receivedAt: origin.addingTimeInterval(Double(offset)))
+        }
+        let singleIdentityGroup = try XCTUnwrap(store.projection().first)
+        XCTAssertEqual(NativeDesktopReactionGroupPresentation.title(for: singleIdentityGroup), "❤️  Ruslan ×4")
+        XCTAssertNil(NativeDesktopReactionGroupPresentation.caption(for: singleIdentityGroup))
+
+        store.beginMeeting(id: UUID())
+        for offset in 0..<3 {
+            store.receive(kind: .heart, participantID: "ruslan", displayName: "Ruslan",
+                          receivedAt: origin.addingTimeInterval(Double(offset)))
+        }
+        store.receive(kind: .fire, participantID: "marfa", displayName: "Marfa",
+                      receivedAt: origin.addingTimeInterval(4))
+        let mixedGroup = try XCTUnwrap(store.projection().first)
+        XCTAssertEqual(NativeDesktopReactionGroupPresentation.title(for: mixedGroup), "❤️ ×3  🔥")
+        XCTAssertEqual(
+            NativeDesktopReactionGroupPresentation.caption(for: mixedGroup),
+            L("%ld reactions", 4) + " · " + L("%ld participants", 2)
+        )
+
+        store.beginMeeting(id: UUID())
+        let local = try XCTUnwrap(store.recordLocalSubmission(kind: .like, participantID: "me",
+                                                              displayName: "Me", submissionID: "sub-1", at: origin))
+        store.setLocalDelivery(.failed, submissionID: "sub-1")
+        let failedGroup = try XCTUnwrap(store.projection().first)
+        XCTAssertEqual(NativeDesktopReactionGroupPresentation.participantName(for: local), L("You"))
+        XCTAssertEqual(NativeDesktopReactionGroupPresentation.caption(for: failedGroup), L("Not sent"))
+    }
 }

@@ -757,23 +757,25 @@ import UniformTypeIdentifiers
     }
     enum LiveTextRow: Identifiable {
         case line(GuestMeetingMessage, Date?)
-        case reaction(MeetingReactionEvent)
-        var id: String { switch self { case .line(let item, _): "line-" + item.id; case .reaction(let item): "reaction-" + item.id } }
+        case reaction(ReactionHistoryGroup)
+        var id: String { switch self { case .line(let item, _): "line-" + item.id; case .reaction(let group): "reaction-" + group.id } }
     }
     /// Live text in spoken order with reactions placed among the lines. A line
     /// without any time keeps its place after the line before it.
-    func liveTextRows(limit: Int = 1000) -> [LiveTextRow] {
-        var rows: [(Date, Int, LiveTextRow)] = [], last = Date.distantPast, order = 0
+    func liveTextRows(limit: Int = 1000, extraBoundaries: [Date] = []) -> [LiveTextRow] {
+        var rows: [(Date, Int, LiveTextRow)] = [], boundaries: [Date] = [], last = Date.distantPast, order = 0
         for line in transcript.suffix(limit) {
             let time = Self.spokenAt(line); last = time ?? last
+            if let time { boundaries.append(time) }
             rows.append((last, order, .line(line, time))); order += 1
         }
+        let groups = chat.reactionHistory.projection(chatBoundaries: boundaries + extraBoundaries)
         if let first = rows.first?.0 {
-            for event in chat.reactionHistory.events where event.timestamp >= first {
-                rows.append((event.timestamp, order, .reaction(event))); order += 1
+            for group in groups where group.start >= first {
+                rows.append((group.start, order, .reaction(group))); order += 1
             }
         } else {
-            for event in chat.reactionHistory.events { rows.append((event.timestamp, order, .reaction(event))); order += 1 }
+            for group in groups { rows.append((group.start, order, .reaction(group))); order += 1 }
         }
         return rows.sorted { $0.0 == $1.0 ? $0.1 < $1.1 : $0.0 < $1.0 }.map(\.2)
     }
