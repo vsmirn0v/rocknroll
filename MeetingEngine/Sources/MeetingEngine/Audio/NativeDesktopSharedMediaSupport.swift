@@ -295,15 +295,16 @@ extension GuestSystemAudio: NativeDesktopSharedAudioOwner {
         return result && !cleanupFailed
     }
     /// Holds exclusion while another backend/private check owns physical media.
-    public func suspendIfDrained() -> Suspension? {
-        guard !stopped, !cleanupFailed, owner == nil, !preparing, reservation == nil, alongside.isEmpty else { return nil }
+    public func suspendIfDrained(allowQuarantined: Bool = false) -> Suspension? {
+        guard !stopped, (allowQuarantined || !cleanupFailed), owner == nil, !preparing, reservation == nil, alongside.isEmpty else { return nil }
         let token = Suspension(); reservation = .suspended(token); revision = UUID(); idleDeadline?.cancel()
         return token
     }
-    public func suspend() async throws -> Suspension {
-        guard !stopped, !cleanupFailed, reservation == nil, alongside.isEmpty else { throw GuestSystemAudioError.physicalOwnerBusy }
+    public func suspend(allowQuarantined: Bool = false) async throws -> Suspension {
+        guard !stopped, (allowQuarantined || !cleanupFailed), reservation == nil, alongside.isEmpty else { throw GuestSystemAudioError.physicalOwnerBusy }
         let token = Suspension(); reservation = .suspended(token); revision = UUID(); idleDeadline?.cancel()
-        guard await enqueue({ await self.retireOwner() }).value else { throw NativeDesktopRTCError.cleanupFailed }
+        let retired = await enqueue({ await self.retireOwner() }).value
+        guard retired || allowQuarantined else { throw NativeDesktopRTCError.cleanupFailed }
         if Task.isCancelled { resume(token, clean: true); throw CancellationError() }
         return token
     }

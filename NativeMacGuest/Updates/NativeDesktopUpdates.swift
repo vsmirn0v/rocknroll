@@ -1,6 +1,7 @@
 #if NATIVE_DIRECT_UPDATES
 import AppKit
 import Combine
+import ConferenceCore
 import Sparkle
 import SwiftUI
 
@@ -26,6 +27,7 @@ import SwiftUI
     @Published private(set) var status = L("Updates install only when no meeting is active.")
     @Published private(set) var beta = UserDefaults.standard.bool(forKey: "native.updates.beta")
     @Published private(set) var stagedUpdate: StagedUpdate?
+    @Published private(set) var stagedInstallNotice: String?
     @Published private(set) var recoveryChangelog: UpdateChangelogDiff?
     @Published private(set) var changelogHistory: [UpdateChangelogSection] = []
     @Published var showingChangelogSheet = false
@@ -154,6 +156,8 @@ import SwiftUI
     func installStagedUpdate() {
         guard let stagedInstallAction else { return }
         showingChangelogSheet = false
+        stagedInstallNotice = nil
+        probeLog("update-install-requested", ["build": stagedUpdate?.build ?? 0])
         stagedInstallAction()
     }
     func dismissBannerForCurrentUpdate() {
@@ -279,6 +283,8 @@ import SwiftUI
                 self.installChoice(choice, reply: reply)
             }
             status = L("The update will install after the meeting ends.")
+            stagedInstallNotice = status
+            probeLog("update-install-deferred", ["reason": "busy"])
             return
         }
         let epoch = cycleEpoch
@@ -292,8 +298,11 @@ import SwiftUI
             mediaPreparation = nil; mediaPreparedForInstall = clean
             guard clean, reserve() else {
                 status = L("Media could not stop safely for the update. Leave any private check and try again.")
+                stagedInstallNotice = status
+                probeLog("update-install-blocked", ["mediaClean": clean, "busy": busy()])
                 reply(.dismiss); return
             }
+            stagedInstallNotice = nil
             reply(choice)
         }
     }
@@ -315,13 +324,24 @@ import SwiftUI
     }
     func updater(_ updater: SPUUpdater, willExtractUpdate item: SUAppcastItem) { safety.markInstallerMayRun() }
     func updater(_ updater: SPUUpdater, willInstallUpdate item: SUAppcastItem) { stage2Requested = true }
-    func updaterShouldRelaunchApplication(_ updater: SPUUpdater) -> Bool { reserve() }
+    func updaterShouldRelaunchApplication(_ updater: SPUUpdater) -> Bool {
+        let alreadyReserved = safety.installationReserved
+        let allowed = (cycleActive && alreadyReserved) || reserve()
+        probeLog("update-relaunch-decision", [
+            "allowed": allowed,
+            "alreadyReserved": alreadyReserved,
+            "busy": busy(),
+            "cycleActive": cycleActive,
+        ])
+        return allowed
+    }
     func updater(_ updater: SPUUpdater, willInstallUpdateOnQuit item: SUAppcastItem, immediateInstallationBlock action: @escaping () -> Void) -> Bool {
         guard cycleActive, prepareChoice(item), let target = Int(item.versionString) else { return true }
         let epoch = cycleEpoch
         let diff = makeDiff(for: item, targetBuild: target)
         stagedAppcastItem = item
         stagedUpdate = StagedUpdate(version: item.displayVersionString, build: target, diff: diff)
+        stagedInstallNotice = nil
         bannerDismissedBuild = nil
         refreshChangelogHistory()
         stagedInstallAction = { [weak self] in
@@ -345,7 +365,7 @@ import SwiftUI
     private func invalidateCycle() {
         let epoch = cycleEpoch
         cycleActive = false; cycleEpoch = UUID(); installWhenIdle = nil; stagedInstallAction = nil
-        stagedUpdate = nil; stagedAppcastItem = nil; showingChangelogSheet = false; newerThanDownloaded = nil
+        stagedUpdate = nil; stagedInstallNotice = nil; stagedAppcastItem = nil; showingChangelogSheet = false; newerThanDownloaded = nil
         deferred.removeAll(); driver.invalidate()
         refreshChangelogHistory()
         if !safety.installationReserved {
@@ -454,11 +474,11 @@ struct NativeDesktopUpdateBanner: View {
                     VStack(alignment: .leading, spacing: 2) {
                         Text(L("Update %@ (%ld) is ready", staged.version, staged.build))
                             .font(.subheadline.weight(.medium))
-                        if let summary = staged.diff.bannerSummary() {
-                            Text(summary)
+                        if let notice = updates.stagedInstallNotice ?? staged.diff.bannerSummary() {
+                            Text(notice)
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
-                                .lineLimit(1)
+                                .lineLimit(2)
                         }
                     }
                     Spacer()

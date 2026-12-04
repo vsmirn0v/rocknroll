@@ -133,9 +133,9 @@ import MeetingEngine
         if let value = updateSuspension { return value.id == id }
         if SharedAudioEngine.enabledAtLaunch && UniversalMeetingEngine.shared.busy { return false }
         do {
-            let token = try await NativeDesktopMediaService.shared.suspend()
+            let token = try await NativeDesktopMediaService.shared.suspend(allowQuarantined: true)
             if SharedAudioEngine.enabledAtLaunch {
-                let idleSuspended = UniversalMeetingEngine.shared.busy ? false : await SharedAudioEngine.shared.suspendIdle()
+                let idleSuspended = UniversalMeetingEngine.shared.busy ? false : await SharedAudioEngine.shared.suspendIdle(allowQuarantined: true)
                 if !idleSuspended {
                     NativeDesktopMediaService.shared.resume(token, clean: true)
                     return false
@@ -147,8 +147,8 @@ import MeetingEngine
     func prepareForUpdateIfDrained(_ id: UUID) -> Bool {
         if let value = updateSuspension { return value.id == id }
         if SharedAudioEngine.enabledAtLaunch && UniversalMeetingEngine.shared.busy { return false }
-        guard let token = NativeDesktopMediaService.shared.suspendIfDrained() else { return false }
-        if SharedAudioEngine.enabledAtLaunch && (UniversalMeetingEngine.shared.busy || !SharedAudioEngine.shared.suspendIdleIfDrained()) {
+        guard let token = NativeDesktopMediaService.shared.suspendIfDrained(allowQuarantined: true) else { return false }
+        if SharedAudioEngine.enabledAtLaunch && (UniversalMeetingEngine.shared.busy || !SharedAudioEngine.shared.suspendIdleIfDrained(allowQuarantined: true)) {
             NativeDesktopMediaService.shared.resume(token, clean: true)
             return false
         }

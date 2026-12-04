@@ -474,5 +474,43 @@ private actor DirectUpdaterCalendar: CalendarReading {
         XCTAssertEqual(updates.changelogHistory.map(\.build), [102, 101, 100, 99])
         XCTAssertEqual(updates.changelogHistory.first { $0.build == 100 }?.channel, "beta")
     }
+
+    func testRelaunchDelegateAllowsAlreadyReservedInstallDuringTermination() throws {
+        let fixture = try fixture(), updates = fixture.updates
+        var busy = false; updates.busy = { busy }
+        _ = try prepare(fixture)
+        var replies: [SPUUserUpdateChoice] = []
+        updates.installChoice(.install) { replies.append($0) }
+        XCTAssertEqual(replies, [.install])
+        XCTAssertTrue(fixture.safety.installationReserved)
+
+        // Simulate AppDelegate.applicationShouldTerminate setting terminating = true (busy = true).
+        busy = true
+        XCTAssertTrue(updates.updaterShouldRelaunchApplication(updates.updater))
+    }
+
+    func testBlockedStagedInstallSetsBannerNotice() async throws {
+        let fixture = try fixture(
+            mediaGate: .init(claimIfDrained: { _ in false }, drain: { _ in false }, release: { _ in })
+        )
+        let updates = fixture.updates
+        updates.busy = { false }
+        try begin(fixture, check: .updatesInBackground)
+        let item = try self.item("102", shortVersion: "0.3.0", description: "### 0.3.0 (102) — 2026-11-27\n- Fix")
+        var installCalls = 0
+        _ = updates.updater(updates.updater, willInstallUpdateOnQuit: item, immediateInstallationBlock: {
+            installCalls += 1
+        })
+        XCTAssertNil(updates.stagedInstallNotice)
+
+        updates.installStagedUpdate()
+        for _ in 0..<20 {
+            if updates.stagedInstallNotice != nil { break }
+            await Task.yield()
+        }
+        XCTAssertEqual(installCalls, 0)
+        XCTAssertNotNil(updates.stagedInstallNotice)
+        XCTAssertEqual(updates.stagedInstallNotice, updates.status)
+    }
 }
 #endif

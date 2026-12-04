@@ -511,17 +511,18 @@ public enum SharedAudioEngineError: LocalizedError, Equatable {
     }
 
     /// Suspends idle foreground preparation and releases an unattached, unpinned owner.
-    public func suspendIdle() async -> Bool {
-        guard !cleanupFailed, attachments.isEmpty, !privateCheckActive else { return false }
+    public func suspendIdle(allowQuarantined: Bool = false) async -> Bool {
+        guard (allowQuarantined || !cleanupFailed), attachments.isEmpty, !privateCheckActive else { return false }
         idleSuspended = true; cancelIdleTimers()
         return await work.run { [self] in
             guard attachments.isEmpty, !privateCheckActive else { return false }
-            return await retireIdleLocked()
+            let retired = await retireIdleLocked()
+            return retired || allowQuarantined
         }
     }
 
-    public func suspendIdleIfDrained() -> Bool {
-        guard !cleanupFailed, attachments.isEmpty, !privateCheckActive, module == nil, !idleSuspended else { return false }
+    public func suspendIdleIfDrained(allowQuarantined: Bool = false) -> Bool {
+        guard (allowQuarantined || !cleanupFailed), attachments.isEmpty, !privateCheckActive, module == nil, !idleSuspended else { return false }
         idleSuspended = true; cancelIdleTimers()
         return true
     }

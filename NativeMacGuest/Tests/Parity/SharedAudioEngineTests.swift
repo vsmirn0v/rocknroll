@@ -928,6 +928,21 @@ import XCTest
         ok(await engine.shutdownIdle())
     }
 
+    func testSuspendIdleForUpdateAllowsQuarantinedIdleEngine() async throws {
+        let (engine, module) = make()
+        let daily = try await engine.attach(meetingID: UUID())
+        module.failShutdown = true
+        no(await daily.detach())
+        XCTAssertTrue(engine.cleanupFailed)
+
+        no(await engine.suspendIdle())
+        no(engine.suspendIdleIfDrained())
+
+        ok(engine.suspendIdleIfDrained(allowQuarantined: true))
+        engine.resumeIdle(clean: true)
+        ok(await engine.suspendIdle(allowQuarantined: true))
+    }
+
     private func ok(_ value: Bool, _ message: String = "", file: StaticString = #filePath, line: UInt = #line) {
         XCTAssertTrue(value, message, file: file, line: line)
     }
