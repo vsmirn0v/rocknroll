@@ -213,6 +213,9 @@ import LiveKitWebRTC
     private var syntheticVoicePublication: LocalTrackPublication?
     private var audioProfile = GuestAudioProfile.speech
     private var audioLease: GuestAudioOwnerLease?
+    private var quietJoin = false
+    private var microphoneReadinessAllowed = true
+    private var postConnectPreparationTask: Task<Void, Never>?
     private var concurrentAudio = false
     private var inputPermitted = true
     private let sharedAudio: SharedAudioEngine?
@@ -358,6 +361,8 @@ import LiveKitWebRTC
         let target = try JamTarget.parseCompatibleInvitation(invitation.absoluteString)
         let token = UUID(); revision = token
         leaving = false
+        quietJoin = quiet
+        postConnectPreparationTask?.cancel(); postConnectPreparationTask = nil
         microphoneIntent = false
         cameraIntent = false
         authorizedTalkEpoch = nil
@@ -411,8 +416,10 @@ import LiveKitWebRTC
             reconcileLocalAudioPublication(in: room, reason: "connect")
             try await subscribe(room)
             refresh(room)
+            schedulePostConnectMicrophonePreparation(for: room, token: token)
         } catch {
             if revision == token {
+                postConnectPreparationTask?.cancel(); postConnectPreparationTask = nil
                 reconnectStartedAt = nil
                 resetSubscriptions()
                 audioPreparation?.cancel(); _ = try? await audioPreparation?.value; audioPreparation = nil
@@ -430,6 +437,7 @@ import LiveKitWebRTC
 
     func abortPendingStartup() {
         revision = UUID()
+        postConnectPreparationTask?.cancel(); postConnectPreparationTask = nil
         microphoneIntent = false
         cameraIntent = false
         authorizedTalkEpoch = nil
@@ -455,6 +463,7 @@ import LiveKitWebRTC
             voicePlayback?.cancel()
         }
         if enabled {
+            postConnectPreparationTask?.cancel(); postConnectPreparationTask = nil
             guard inputPermitted else { throw NativeDesktopRockError.notConnected }
             guard !waitingForSharedAudioInput else { throw NativeDesktopRockError.sharedAudioInputUnavailable }
             guard try await GuestCaptureAuthorization.request(.audio) else { throw GuestSystemAudioError.microphonePermissionRequired }
@@ -711,12 +720,28 @@ import LiveKitWebRTC
         refresh(room)
     }
 
+    private var microphonePreparationEligible: Bool {
+        !leaving && !quietJoin && inputPermitted && (microphoneReadinessPolicy?() ?? microphoneReadinessAllowed) && GuestSystemAudio.microphoneAuthorized
+    }
+
+    private func schedulePostConnectMicrophonePreparation(for room: Room, token: UUID) {
+        guard !microphoneIntent, !snapshot.microphoneOn, !ownsPreparedCapture,
+              microphonePreparationEligible else { return }
+        postConnectPreparationTask?.cancel()
+        postConnectPreparationTask = Task { @MainActor [weak self, weak room] in
+            guard let self, let room, self.room === room, self.revision == token,
+                  !Task.isCancelled, self.snapshot.phase == .connected,
+                  !self.microphoneIntent, !self.snapshot.microphoneOn,
+                  self.microphonePreparationEligible else { return }
+            try? await self.prepareMutedCaptureForAccessories()
+        }
+    }
+
     func prepareMutedCaptureForAccessories() async throws {
         let room = try connectedRoom(), token = revision
-        guard inputPermitted, !snapshot.microphoneOn, !ownsPreparedCapture else { return }
-        guard AVCaptureDevice.authorizationStatus(for: .audio) == .authorized else {
-            throw NativeDesktopRockError.microphoneAccessRequired
-        }
+        guard inputPermitted, !microphoneIntent, !snapshot.microphoneOn, !ownsPreparedCapture else { return }
+        guard GuestSystemAudio.microphoneAuthorized else { return }
+        if let attachment { guard attachment.isTalk else { return } }
         if let audioPreparation { try await audioPreparation.value; return }
         if let attachment, let sharedAudio {
             guard !waitingForSharedAudioInput, await sharedAudio.activateInput(for: attachment),
@@ -746,7 +771,7 @@ import LiveKitWebRTC
         #endif
     }
 
-    func setMicrophoneReadinessForRecovery(_ enabled: Bool) { _ = enabled }
+    func setMicrophoneReadinessForRecovery(_ enabled: Bool) { microphoneReadinessAllowed = enabled }
 
     func setPlayout(_ enabled: Bool) async throws {
         let room = try connectedRoom(), token = revision, previous = playoutIntent
@@ -1073,9 +1098,9 @@ import LiveKitWebRTC
     }
 
     func setPhysicalInputPermitted(_ permitted: Bool, keepDeviceWarm: Bool) async -> Bool {
-        _ = keepDeviceWarm
         inputPermitted = permitted
         if !permitted {
+            postConnectPreparationTask?.cancel(); await postConnectPreparationTask?.value; postConnectPreparationTask = nil
             microphoneIntent = false
             authorizedTalkEpoch = nil
             voicePlayback?.cancel()
@@ -1105,6 +1130,7 @@ import LiveKitWebRTC
         if let attachment {
             attachment.removeAllSenders()
             registeredSenderTrackIDs = []
+            sharedAudio?.keepInputWarm = keepDeviceWarm
             clean = await attachment.relinquishTalk() && clean
         }
         refresh(room)
@@ -1135,6 +1161,7 @@ import LiveKitWebRTC
         revision = UUID(); snapshot.phase = .leaving; emit()
         reconnectStartedAt = nil
         resetSubscriptions()
+        postConnectPreparationTask?.cancel(); await postConnectPreparationTask?.value; postConnectPreparationTask = nil
         audioPreparation?.cancel(); _ = try? await audioPreparation?.value; audioPreparation = nil
         let room = room; self.room = nil
         if transcriptionSourceIDs?.isEmpty == false { transcriptionSourceIDs = []; transcriptionHandler?([]) }
@@ -1494,6 +1521,7 @@ import LiveKitWebRTC
             snapshot.phase = .connected; snapshot.lastError = nil; chat.canSend = true
             reconcileLocalAudioPublication(in: room, reason: wasReconnecting ? "reconnect" : "connected")
             if wasReconnecting {
+                schedulePostConnectMicrophonePreparation(for: room, token: revision)
                 Task { @MainActor [weak self, weak room] in
                     guard let self, let room, self.room === room,
                           Self.appliesSubscriptions(when: room.connectionState) else { return }

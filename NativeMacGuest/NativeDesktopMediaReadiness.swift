@@ -16,25 +16,12 @@ enum NativeDesktopMediaReadinessMode: String, CaseIterable {
 }
 
 struct NativeDesktopJoinReadinessPolicy: Equatable {
-    static let microphoneKey = "nativeDesktop.microphoneReadinessPolicy"
     static let cameraKey = "nativeDesktop.cameraReadinessPolicy"
-    var microphone: NativeDesktopMediaReadinessMode = .whenPluggedIn
     /// Off unless chosen: preparing the camera can light its indicator.
     var camera: NativeDesktopMediaReadinessMode = .off
-    var microphoneExplicit = false
 
-    /// Read-only compatibility: a previous explicit headset opt-in keeps its
-    /// battery behavior until a new microphone policy is selected.
     static func current(defaults: UserDefaults = .standard) -> Self {
-        let microphone: NativeDesktopMediaReadinessMode
-        if let saved = defaults.string(forKey: microphoneKey) {
-            microphone = NativeDesktopMediaReadinessMode(rawValue: saved) ?? .whenPluggedIn
-        } else {
-            microphone = defaults.bool(forKey: "nativeDesktop.headsetMuteControls") ? .alsoOnBattery : .whenPluggedIn
-        }
-        return .init(microphone: microphone,
-            camera: defaults.string(forKey: cameraKey).flatMap(NativeDesktopMediaReadinessMode.init(rawValue:)) ?? .off,
-            microphoneExplicit: defaults.object(forKey: microphoneKey) != nil || defaults.bool(forKey: "nativeDesktop.headsetMuteControls"))
+        .init(camera: defaults.string(forKey: cameraKey).flatMap(NativeDesktopMediaReadinessMode.init(rawValue:)) ?? .off)
     }
 }
 
@@ -60,6 +47,7 @@ private final class NativeDesktopPowerCallback {
 @MainActor final class NativeDesktopPowerMonitor {
     typealias Observe = @MainActor (@escaping @MainActor () -> Void) -> (() -> Void)
     private static let queue = DispatchQueue(label: "native-desktop.power", qos: .utility)
+    private static var lastSystemSnapshot: NativeDesktopPowerSnapshot?
     private let injectedRead: (() -> NativeDesktopPowerSnapshot)?
     private let observe: Observe
     private var cancel: (() -> Void)?
@@ -74,7 +62,7 @@ private final class NativeDesktopPowerCallback {
             cachedSnapshot = value
             return value
         }
-        return NativeDesktopPowerSnapshot(pluggedIn: false, lowPowerMode: ProcessInfo.processInfo.isLowPowerModeEnabled)
+        return Self.lastSystemSnapshot ?? NativeDesktopPowerSnapshot(pluggedIn: false, lowPowerMode: ProcessInfo.processInfo.isLowPowerModeEnabled)
     }
 
     init(read: (() -> NativeDesktopPowerSnapshot)? = nil,
@@ -114,6 +102,7 @@ private final class NativeDesktopPowerCallback {
             let next = NativeDesktopPowerSnapshot.current()
             Task { @MainActor [weak self] in
                 guard let self, self.readGeneration == generation else { return }
+                Self.lastSystemSnapshot = next
                 let changed = self.cachedSnapshot != next
                 self.cachedSnapshot = next
                 if alwaysNotify || changed {

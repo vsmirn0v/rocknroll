@@ -169,44 +169,43 @@ private final class DesktopActivitySpy: NSUserActivity {
     private let url = URL(string: "https://example.test/calls/native-parity")!
     private func model(_ engine: DesktopTestEngine) throws -> NativeDesktopMeetingModel {
         NativeDesktopMeetingModel(destination: try .verified(url, engine: .guest), name: "Parity Test", title: "Fixture",
-            engine: engine, joinReadiness: .init(microphone: .off, camera: .off), power: joinTestPower())
+            engine: engine, joinReadiness: .init(camera: .off), power: joinTestPower())
     }
     private func spin(file: StaticString = #filePath, line: UInt = #line, _ predicate: () -> Bool) async throws {
         for _ in 0..<100 { if predicate() { return }; try await Task.sleep(for: .milliseconds(10)) }
         XCTFail("The asynchronous operation did not complete", file: file, line: line)
     }
-    func testJoinMicReadinessUsesMutedAccessoryPathOnlyWhenAllowed() async throws {
-        for enabled in [false, true] {
+    func testJoinMicReadinessUsesMutedPathEvenOnBatteryAndSkipsInLowPowerMode() async throws {
+        for lowPower in [false, true] {
             let engine = DesktopTestEngine()
             let model = NativeDesktopMeetingModel(destination: try .verified(url, engine: .guest), name: "Fixture", title: nil,
-                engine: engine, joinReadiness: .init(microphone: enabled ? .alsoOnBattery : .off, camera: .off), power: joinTestPower())
+                engine: engine, joinReadiness: .init(camera: .off), power: joinTestPower(pluggedIn: false, lowPowerMode: lowPower))
             try await model.connect(); await model.waitForJoinReadinessForTesting()
-            XCTAssertEqual(engine.mutedPreparationCalls, enabled ? 1 : 0)
-            XCTAssertEqual(engine.preparationBeforeConnection, enabled, "Readiness must finish before transport/playout begins")
+            XCTAssertEqual(engine.mutedPreparationCalls, lowPower ? 0 : 1)
+            XCTAssertEqual(engine.preparationBeforeConnection, !lowPower, "Readiness must finish before transport/playout begins")
             XCTAssertTrue(engine.microphoneCommands.isEmpty); XCTAssertFalse(model.snapshot.microphoneOn)
             XCTAssertTrue(engine.cameraCommands.isEmpty); XCTAssertFalse(model.snapshot.cameraOn)
             model.reconnect(); await model.waitForMediaActionsForTesting()
-            XCTAssertEqual(engine.mutedPreparationCalls, enabled ? 1 : 0, "Reconnect must not prime again")
+            XCTAssertEqual(engine.mutedPreparationCalls, lowPower ? 0 : 1, "Reconnect must not prime again")
             let left = await model.leave(); XCTAssertTrue(left)
         }
     }
-    func testOtherProvidersKeepExplicitHeadsetPreparationWithoutAdoptingGuestDefaults() async throws {
+    func testAllProvidersShareUnifiedMutedMicrophoneReadinessPolicy() async throws {
         let invitations: [(MeetingEngineKind, URL)] = [
             (.telemost, URL(string: "https://telemost.yandex.ru/j/readiness-fixture")!),
             (.trueconf, URL(string: "https://example.test/c/readiness-fixture")!),
-            (.community, URL(string: "https://rock.glowsoft.ru/jams/test")!)]
+            (.community, URL(string: "https://rock.glowsoft.ru/jams/test")!),
+            (.jitsi, URL(string: "https://meet.jit.si/readiness-fixture")!)]
         for (kind, url) in invitations {
-            for explicit in [false, true] {
-                for mode in NativeDesktopMediaReadinessMode.allCases {
-                    let engine = DesktopTestEngine()
-                    let model = NativeDesktopMeetingModel(destination: try .verified(url, engine: kind), name: "Provider fixture", title: nil,
-                        engine: engine, joinReadiness: .init(microphone: mode, camera: .alsoOnBattery, microphoneExplicit: explicit),
-                        power: joinTestPower())
-                    try await model.connect(); await model.waitForJoinReadinessForTesting()
-                    XCTAssertEqual(engine.mutedPreparationCalls, explicit && mode != .off ? 1 : 0)
-                    XCTAssertTrue(engine.cameraCommands.isEmpty)
-                    let left = await model.leave(); XCTAssertTrue(left)
-                }
+            for lowPower in [false, true] {
+                let engine = DesktopTestEngine()
+                let model = NativeDesktopMeetingModel(destination: try .verified(url, engine: kind), name: "Provider fixture", title: nil,
+                    engine: engine, joinReadiness: .init(camera: .alsoOnBattery),
+                    power: joinTestPower(pluggedIn: false, lowPowerMode: lowPower))
+                try await model.connect(); await model.waitForJoinReadinessForTesting()
+                XCTAssertEqual(engine.mutedPreparationCalls, lowPower ? 0 : 1)
+                XCTAssertTrue(engine.cameraCommands.isEmpty)
+                let left = await model.leave(); XCTAssertTrue(left)
             }
         }
     }
@@ -219,7 +218,7 @@ private final class DesktopActivitySpy: NSUserActivity {
         }
         engine.onLeaveCleanup = { await withCheckedContinuation { cleanupReply = $0 } }
         let model = NativeDesktopMeetingModel(destination: try .verified(url, engine: .guest), name: "Deadline fixture", title: "Original title",
-            engine: engine, joinReadiness: .init(microphone: .off, camera: .off), joinTimeout: 0.05, power: joinTestPower())
+            engine: engine, joinReadiness: .init(camera: .off), joinTimeout: 0.05, power: joinTestPower())
         let state = engine.onState, video = engine.onVideo, camera = engine.onLocalCamera, title = engine.onTitle
         var returned = false, failure: Error?
         let joining = Task {
@@ -276,7 +275,7 @@ private final class DesktopActivitySpy: NSUserActivity {
                 makeMeeting: { destination, name, title, quiet in
                     created += 1
                     return NativeDesktopMeetingModel(destination: destination, name: name, title: title, quiet: quiet,
-                        engine: created == 1 ? engine : DesktopTestEngine(), joinReadiness: .init(microphone: .off, camera: .off),
+                        engine: created == 1 ? engine : DesktopTestEngine(), joinReadiness: .init(camera: .off),
                         joinTimeout: created == 1 ? 0.5 : 45, power: joinTestPower())
                 }, attention: desktopTestAttention())
             workspace.join(url, engine: .guest)
@@ -309,7 +308,7 @@ private final class DesktopActivitySpy: NSUserActivity {
         })
         engine.onConnect = { XCTAssertTrue(completed); connects += 1 }
         let model = NativeDesktopMeetingModel(destination: try .verified(url, engine: .guest), name: "Metadata fixture", title: nil,
-            engine: engine, joinReadiness: .init(microphone: .off, camera: .whenPluggedIn),
+            engine: engine, joinReadiness: .init(camera: .whenPluggedIn),
             joinCameraPrime: .init(authorized: { false }), cameraMetadata: metadata, power: joinTestPower())
         // Warm the same cache key used by the join; a saved camera selection must not
         // turn this barrier test into an unrelated second, unreleased metadata read.
@@ -338,7 +337,7 @@ private final class DesktopActivitySpy: NSUserActivity {
             let invitation = scenario == 7 ? URL(string: "https://telemost.yandex.ru/j/12345678901234")! : url
             let destination = try JoinDestination.verified(invitation, engine: scenario == 7 ? .telemost : .guest)
             let model = NativeDesktopMeetingModel(destination: destination, name: "Metadata skip fixture", title: nil,
-                quiet: scenario == 5, engine: engine, joinReadiness: .init(microphone: .off, camera: mode),
+                quiet: scenario == 5, engine: engine, joinReadiness: .init(camera: mode),
                 joinCameraPrime: .init(authorized: { false }), cameraMetadata: metadata,
                 power: joinTestPower(pluggedIn: scenario != 2, lowPowerMode: scenario == 3))
             if scenario == 6 { model.display = .audioOnly }
@@ -360,7 +359,7 @@ private final class DesktopActivitySpy: NSUserActivity {
             }
             engine.onConnect = { XCTAssertTrue(metadata.isPrepared(deviceID: selection)) }
             let model = NativeDesktopMeetingModel(destination: try .verified(url, engine: .guest), name: "Foreground metadata fixture", title: nil,
-                engine: engine, joinReadiness: .init(microphone: .off, camera: .whenPluggedIn),
+                engine: engine, joinReadiness: .init(camera: .whenPluggedIn),
                 joinCameraPrime: .init(authorized: { true }, makeCapture: { _ in capture }), cameraMetadata: metadata,
                 power: joinTestPower())
             try await model.connect(); await model.waitForJoinReadinessForTesting()
@@ -379,7 +378,7 @@ private final class DesktopActivitySpy: NSUserActivity {
                 power: joinTestPower(), readinessPolicy: {
                     policyReads += 1
                     let enabled = policyReads == 1 ? frozenEnabled : !frozenEnabled
-                    return .init(microphone: .off, camera: enabled ? .whenPluggedIn : .off)
+                    return .init(camera: enabled ? .whenPluggedIn : .off)
                 })
             try await model.connect(); XCTAssertEqual(reads, 0)
             let left = await model.leave(); XCTAssertTrue(left)
@@ -430,7 +429,7 @@ private final class DesktopActivitySpy: NSUserActivity {
         let left = await first.leave(); XCTAssertTrue(left)
         do { try await connecting.value; XCTFail("Canceled join connected") } catch {}
         let second = NativeDesktopMeetingModel(destination: try .verified(url, engine: .guest), name: "Off metadata fixture", title: nil,
-            engine: secondEngine, joinReadiness: .init(microphone: .off, camera: .off), cameraMetadata: metadata, power: joinTestPower())
+            engine: secondEngine, joinReadiness: .init(camera: .off), cameraMetadata: metadata, power: joinTestPower())
         let later = Task { try await second.connect() }; await Task.yield(); await Task.yield()
         XCTAssertEqual(firstConnects, 0); XCTAssertEqual(secondConnects, 0)
         release?.resume(); release = nil
@@ -446,13 +445,14 @@ private final class DesktopActivitySpy: NSUserActivity {
                     engine.testFactory = LKRTCPeerConnectionFactory()
                     let prime = NativeDesktopJoinCameraPrime(authorized: { true }, makeCapture: { _ in capture })
                     let model = NativeDesktopMeetingModel(destination: try .verified(url, engine: .guest), name: "Power fixture", title: nil,
-                        engine: engine, joinReadiness: .init(microphone: mode, camera: mode), joinCameraPrime: prime, cameraMetadata: await joinTestCameraMetadata(),
+                        engine: engine, joinReadiness: .init(camera: mode), joinCameraPrime: prime, cameraMetadata: await joinTestCameraMetadata(),
                         power: joinTestPower(pluggedIn: pluggedIn, lowPowerMode: lowPowerMode))
                     try await model.connect(); await model.waitForJoinReadinessForTesting()
-                    let expected = mode.allows(.init(pluggedIn: pluggedIn, lowPowerMode: lowPowerMode)) ? 1 : 0
-                    XCTAssertEqual(engine.mutedPreparationCalls, expected)
-                    XCTAssertEqual(engine.preparationBeforeConnection, expected == 1)
-                    XCTAssertEqual(capture.starts, expected); XCTAssertEqual(capture.stops, expected)
+                    let expectedMic = lowPowerMode ? 0 : 1
+                    let expectedCamera = mode.allows(.init(pluggedIn: pluggedIn, lowPowerMode: lowPowerMode)) ? 1 : 0
+                    XCTAssertEqual(engine.mutedPreparationCalls, expectedMic)
+                    XCTAssertEqual(engine.preparationBeforeConnection, expectedMic == 1)
+                    XCTAssertEqual(capture.starts, expectedCamera); XCTAssertEqual(capture.stops, expectedCamera)
                     XCTAssertTrue(engine.microphoneCommands.isEmpty); XCTAssertTrue(engine.cameraCommands.isEmpty)
                     let left = await model.leave(); XCTAssertTrue(left)
                 }
@@ -460,26 +460,24 @@ private final class DesktopActivitySpy: NSUserActivity {
         }
     }
     func testPowerLossDuringInitialOwnerCreationPreventsPendingPreparation() async throws {
-        for mode in [NativeDesktopMediaReadinessMode.whenPluggedIn, .alsoOnBattery] {
-            let engine = DesktopTestEngine()
-            var state = NativeDesktopPowerSnapshot(pluggedIn: true, lowPowerMode: false)
-            var notify: (@MainActor () -> Void)?, ownerReady: CheckedContinuation<Void, Never>?
-            let power = NativeDesktopPowerMonitor(read: { state }, observe: { notify = $0; return { notify = nil } })
-            engine.onConnect = { await withCheckedContinuation { ownerReady = $0 } }
-            let model = NativeDesktopMeetingModel(destination: try .verified(url, engine: .guest), name: "Initial power fixture", title: nil,
-                engine: engine, joinReadiness: .init(microphone: mode, camera: .off), power: power)
-            let connecting = Task { try await model.connect() }
-            try await spin { ownerReady != nil }
-            XCTAssertTrue(engine.initialMicrophoneReadiness)
-            if mode == .whenPluggedIn { state.pluggedIn = false } else { state.lowPowerMode = true }
-            notify?()
-            XCTAssertFalse(engine.initialMicrophoneReadiness, "A connecting power event withdraws future preparation")
-            ownerReady?.resume(); ownerReady = nil
-            try await connecting.value; await model.waitForJoinReadinessForTesting()
-            XCTAssertEqual(engine.mutedPreparationCalls, 0); XCTAssertFalse(engine.preparationBeforeConnection)
-            XCTAssertTrue(engine.microphoneCommands.isEmpty); XCTAssertTrue(model.snapshot.playoutOn)
-            let left = await model.leave(); XCTAssertTrue(left)
-        }
+        let engine = DesktopTestEngine()
+        var state = NativeDesktopPowerSnapshot(pluggedIn: true, lowPowerMode: false)
+        var notify: (@MainActor () -> Void)?, ownerReady: CheckedContinuation<Void, Never>?
+        let power = NativeDesktopPowerMonitor(read: { state }, observe: { notify = $0; return { notify = nil } })
+        engine.onConnect = { await withCheckedContinuation { ownerReady = $0 } }
+        let model = NativeDesktopMeetingModel(destination: try .verified(url, engine: .guest), name: "Initial power fixture", title: nil,
+            engine: engine, joinReadiness: .init(camera: .off), power: power)
+        let connecting = Task { try await model.connect() }
+        try await spin { ownerReady != nil }
+        XCTAssertTrue(engine.initialMicrophoneReadiness)
+        state.lowPowerMode = true
+        notify?()
+        XCTAssertFalse(engine.initialMicrophoneReadiness, "A connecting low-power event withdraws future preparation")
+        ownerReady?.resume(); ownerReady = nil
+        try await connecting.value; await model.waitForJoinReadinessForTesting()
+        XCTAssertEqual(engine.mutedPreparationCalls, 0); XCTAssertFalse(engine.preparationBeforeConnection)
+        XCTAssertTrue(engine.microphoneCommands.isEmpty); XCTAssertTrue(model.snapshot.playoutOn)
+        let left = await model.leave(); XCTAssertTrue(left)
     }
     func testPowerLossCancelsPrivateCameraButKeepsLiveAudioUntilRecoveryPolicyIsRead() async throws {
         let engine = DesktopTestEngine(), capture = JoinPrimeCapture()
@@ -501,8 +499,9 @@ private final class DesktopActivitySpy: NSUserActivity {
         await model.waitForJoinReadinessForTesting()
         XCTAssertTrue(model.snapshot.microphoneOn); XCTAssertEqual(engine.microphoneCommands, [true])
         XCTAssertTrue(engine.recoveryReadiness.isEmpty, "Power loss must not change the live microphone graph")
+        state.lowPowerMode = true; notify?()
         engine.snapshot.phase = .reconnecting; engine.onState?(engine.snapshot)
-        XCTAssertEqual(engine.recoveryReadiness, [false], "Recovery reads current power before restoring readiness-only input")
+        XCTAssertEqual(engine.recoveryReadiness, [false], "Recovery reads current low-power state before restoring readiness-only input")
         XCTAssertEqual(engine.microphoneCommands, [true], "Updating recovery intent must not mute user media")
         let left = await model.leave(); XCTAssertTrue(left); XCTAssertNil(notify)
     }
@@ -512,19 +511,18 @@ private final class DesktopActivitySpy: NSUserActivity {
         var notify: (@MainActor () -> Void)?
         let power = NativeDesktopPowerMonitor(read: { state }, observe: { notify = $0; return { notify = nil } })
         let model = NativeDesktopMeetingModel(destination: try .verified(url, engine: .guest), name: "Recovery power fixture", title: nil,
-            engine: engine, joinReadiness: .init(microphone: .whenPluggedIn, camera: .off), power: power)
+            engine: engine, joinReadiness: .init(camera: .off), power: power)
         try await model.connect(); await model.waitForJoinReadinessForTesting()
         model.toggleMicrophone(); await model.waitForMediaActionsForTesting()
         engine.snapshot.phase = .reconnecting; engine.onState?(engine.snapshot)
         XCTAssertEqual(engine.recoveryReadiness, [true])
 
         state.pluggedIn = false; notify?()
-        XCTAssertEqual(engine.recoveryReadiness, [true, false], "Unplugging during backoff withdraws readiness-only restoration")
-        state.pluggedIn = true; notify?()
+        XCTAssertEqual(engine.recoveryReadiness, [true, true], "Battery power preserves muted microphone readiness")
         state.lowPowerMode = true; notify?()
-        XCTAssertEqual(engine.recoveryReadiness, [true, false, true, false], "Low Power also blocks replacement preparation")
+        XCTAssertEqual(engine.recoveryReadiness, [true, true, false], "Low Power blocks replacement preparation")
         state.lowPowerMode = false; notify?()
-        XCTAssertEqual(engine.recoveryReadiness, [true, false, true, false, true])
+        XCTAssertEqual(engine.recoveryReadiness, [true, true, false, true])
         XCTAssertEqual(engine.mutedPreparationCalls, 1, "Power events never perform new activation on the current graph")
         XCTAssertEqual(engine.microphoneCommands, [true], "Power events preserve explicit microphone intent")
         XCTAssertTrue(engine.cameraCommands.isEmpty); XCTAssertTrue(model.snapshot.playoutOn)
@@ -532,7 +530,7 @@ private final class DesktopActivitySpy: NSUserActivity {
 
         engine.snapshot.phase = .connected; engine.onState?(engine.snapshot)
         state.lowPowerMode = true; notify?()
-        XCTAssertEqual(engine.recoveryReadiness.count, 5, "Connected audio is unaffected by later power changes")
+        XCTAssertEqual(engine.recoveryReadiness.count, 4, "Connected audio is unaffected by later power changes")
         XCTAssertTrue(model.snapshot.microphoneOn); XCTAssertTrue(model.snapshot.playoutOn)
         let left = await model.leave(); XCTAssertTrue(left); XCTAssertNil(notify)
     }
@@ -548,7 +546,7 @@ private final class DesktopActivitySpy: NSUserActivity {
         }
         let prime = NativeDesktopJoinCameraPrime(authorized: { true }, makeCapture: { _ in capture })
         let model = NativeDesktopMeetingModel(destination: try .verified(url, engine: .guest), name: "Power fixture", title: nil,
-            engine: engine, joinReadiness: .init(microphone: .alsoOnBattery, camera: .alsoOnBattery), joinCameraPrime: prime, cameraMetadata: await joinTestCameraMetadata(), power: power)
+            engine: engine, joinReadiness: .init(camera: .alsoOnBattery), joinCameraPrime: prime, cameraMetadata: await joinTestCameraMetadata(), power: power)
         try await model.connect(); try await spin { capture.starts == 1 }
         state.lowPowerMode = true; notify?()
         XCTAssertGreaterThan(capture.cancellations, 0)
@@ -560,15 +558,17 @@ private final class DesktopActivitySpy: NSUserActivity {
     }
     func testMicrophonePolicyChangesApplyAtRecoveryAndTogglesDoNotReprepare() async throws {
         let engine = DesktopTestEngine()
-        var policy = NativeDesktopJoinReadinessPolicy(microphone: .alsoOnBattery, camera: .off)
+        var state = NativeDesktopPowerSnapshot(pluggedIn: false, lowPowerMode: false)
+        var notify: (@MainActor () -> Void)?
+        let power = NativeDesktopPowerMonitor(read: { state }, observe: { notify = $0; return { notify = nil } })
         let model = NativeDesktopMeetingModel(destination: try .verified(url, engine: .guest), name: "Policy fixture", title: nil,
-            engine: engine, power: joinTestPower(pluggedIn: false), readinessPolicy: { policy })
+            engine: engine, power: power)
         try await model.connect(); await model.waitForJoinReadinessForTesting()
         for _ in 0..<3 { model.toggleMicrophone(); await model.waitForMediaActionsForTesting() }
         XCTAssertEqual(engine.mutedPreparationCalls, 1)
         XCTAssertEqual(engine.microphoneCommands, [true, false, true])
         XCTAssertEqual(engine.leaves, 0, "Quick toggles retain the same meeting/audio owner")
-        policy.microphone = .off
+        state.lowPowerMode = true; notify?()
         XCTAssertTrue(model.snapshot.microphoneOn); XCTAssertTrue(engine.recoveryReadiness.isEmpty)
         engine.snapshot.phase = .reconnecting; engine.onState?(engine.snapshot)
         XCTAssertEqual(engine.recoveryReadiness, [false])
@@ -578,7 +578,7 @@ private final class DesktopActivitySpy: NSUserActivity {
     func testAudioOnlyQuietJoinSkipsBothReadinessExperiments() async throws {
         let engine = DesktopTestEngine()
         let model = NativeDesktopMeetingModel(destination: try .verified(url, engine: .guest), name: "Fixture", title: nil,
-            quiet: true, engine: engine, joinReadiness: .init(microphone: .alsoOnBattery, camera: .alsoOnBattery), power: joinTestPower())
+            quiet: true, engine: engine, joinReadiness: .init(camera: .alsoOnBattery), power: joinTestPower())
         try await model.connect(); await model.waitForJoinReadinessForTesting()
         XCTAssertEqual(engine.mutedPreparationCalls, 0)
         XCTAssertEqual(model.joinReadinessReport["reason"] as? String, "meetingPolicy")
@@ -589,7 +589,7 @@ private final class DesktopActivitySpy: NSUserActivity {
         engine.testFactory = LKRTCPeerConnectionFactory()
         let prime = NativeDesktopJoinCameraPrime(authorized: { true }, makeCapture: { _ in capture })
         let model = NativeDesktopMeetingModel(destination: try .verified(url, engine: .guest), name: "Fixture", title: nil,
-            engine: engine, joinReadiness: .init(microphone: .alsoOnBattery, camera: .alsoOnBattery), joinCameraPrime: prime, cameraMetadata: await joinTestCameraMetadata(), power: joinTestPower())
+            engine: engine, joinReadiness: .init(camera: .alsoOnBattery), joinCameraPrime: prime, cameraMetadata: await joinTestCameraMetadata(), power: joinTestPower())
         model.display = .audioOnly
         try await model.connect(); await model.waitForJoinReadinessForTesting()
         XCTAssertEqual(capture.starts, 0); XCTAssertEqual(capture.stops, 0)
@@ -608,7 +608,7 @@ private final class DesktopActivitySpy: NSUserActivity {
         }
         let prime = NativeDesktopJoinCameraPrime(authorized: { true }, makeCapture: { _ in capture })
         let model = NativeDesktopMeetingModel(destination: try .verified(url, engine: .guest), name: "Fixture", title: nil,
-            engine: engine, joinReadiness: .init(microphone: .alsoOnBattery, camera: .alsoOnBattery), joinCameraPrime: prime, cameraMetadata: await joinTestCameraMetadata(), power: joinTestPower())
+            engine: engine, joinReadiness: .init(camera: .alsoOnBattery), joinCameraPrime: prime, cameraMetadata: await joinTestCameraMetadata(), power: joinTestPower())
         try await model.connect(); try await spin { capture.starts == 1 }
         model.display = .audioOnly
         await model.waitForJoinReadinessForTesting()
@@ -637,7 +637,7 @@ private final class DesktopActivitySpy: NSUserActivity {
         }
         engine.onLeaveCleanup = { await withCheckedContinuation { cleanupReply = $0 } }
         let model = NativeDesktopMeetingModel(destination: try .verified(url, engine: .guest), name: "Fixture", title: nil,
-            engine: engine, joinReadiness: .init(microphone: .alsoOnBattery, camera: .off), power: joinTestPower())
+            engine: engine, joinReadiness: .init(camera: .off), power: joinTestPower())
         let connecting = Task { try await model.connect() }
         try await spin { preparationReply != nil }
         let leaving = Task { let result = await model.leave(); leaveCompleted = true; return result }
@@ -676,7 +676,7 @@ private final class DesktopActivitySpy: NSUserActivity {
         }
         let prime = NativeDesktopJoinCameraPrime(authorized: { true }, makeCapture: { _ in capture })
         let model = NativeDesktopMeetingModel(destination: try .verified(url, engine: .guest), name: "Fixture", title: nil,
-            engine: engine, joinReadiness: .init(microphone: .off, camera: .alsoOnBattery), joinCameraPrime: prime, cameraMetadata: await joinTestCameraMetadata(), power: joinTestPower())
+            engine: engine, joinReadiness: .init(camera: .alsoOnBattery), joinCameraPrime: prime, cameraMetadata: await joinTestCameraMetadata(), power: joinTestPower())
         try await model.connect()
         try await spin { capture.starts == 1 }
         model.toggleMicrophone(); await model.waitForMediaActionsForTesting()
@@ -1195,7 +1195,7 @@ private final class DesktopActivitySpy: NSUserActivity {
             makeMeeting: { destination, name, title, quiet in
                 let engine = engines[created]; created += 1
                 return NativeDesktopMeetingModel(destination: destination, name: name, title: title, quiet: quiet, engine: engine,
-                    joinReadiness: .init(microphone: .off, camera: .off), power: joinTestPower(), sharedMedia: media)
+                    joinReadiness: .init(camera: .off), power: joinTestPower(), sharedMedia: media)
             }, attention: attention ?? desktopTestAttention())
     }
     private func room(_ index: Int) -> URL { URL(string: "https://example.test/calls/multi-\(index)")! }
@@ -1243,7 +1243,7 @@ private final class DesktopActivitySpy: NSUserActivity {
         }, makeMeeting: { destination, name, title, quiet in
             let engine = engines[created]; created += 1
             return NativeDesktopMeetingModel(destination: destination, name: name, title: title, quiet: quiet, engine: engine,
-                joinReadiness: .init(microphone: .off, camera: .off), power: joinTestPower(), sharedMedia: media)
+                joinReadiness: .init(camera: .off), power: joinTestPower(), sharedMedia: media)
         }, attention: desktopTestAttention())
         workspace.join(room(1))
         try await spin { detecting != nil }
@@ -2226,7 +2226,7 @@ private final class DesktopActivitySpy: NSUserActivity {
         let workspace = NativeDesktopWorkspace(library: library, detect: { _ in .verified(.guest(endpoint: self.url)) },
             makeMeeting: { destination, name, title, quiet in
                 NativeDesktopMeetingModel(destination: destination, name: name, title: title, quiet: quiet,
-                    engine: engine, joinReadiness: .init(microphone: .off, camera: .off), power: joinTestPower())
+                    engine: engine, joinReadiness: .init(camera: .off), power: joinTestPower())
             }, attention: desktopTestAttention())
         workspace.join(url)
         try await spin { workspace.meeting?.connected == true }
@@ -2290,7 +2290,7 @@ private final class DesktopActivitySpy: NSUserActivity {
         let workspace = NativeDesktopWorkspace(library: library, detect: { _ in .verified(.guest(endpoint: self.url)) },
             makeMeeting: { destination, name, title, quiet in
                 NativeDesktopMeetingModel(destination: destination, name: name, title: title, quiet: quiet,
-                    engine: engine, joinReadiness: .init(microphone: .off, camera: .off), power: joinTestPower())
+                    engine: engine, joinReadiness: .init(camera: .off), power: joinTestPower())
             }, attention: desktopTestAttention())
         workspace.join(url, title: meetingTitle)
         try await spin { workspace.meeting?.connected == true }
@@ -2347,7 +2347,7 @@ private final class DesktopActivitySpy: NSUserActivity {
     func testReconnectingPreservesParticipantsAndHidesInvitePrompt() async throws {
         let engine = DesktopTestEngine()
         let model = NativeDesktopMeetingModel(destination: try .verified(url, engine: .guest), name: "Host", title: "Daily",
-            engine: engine, joinReadiness: .init(microphone: .off, camera: .off), power: joinTestPower())
+            engine: engine, joinReadiness: .init(camera: .off), power: joinTestPower())
         try await model.connect()
         engine.snapshot.participants = [
             NativeDesktopParticipant(id: "local", name: "Host", isLocal: true, microphoneOn: false, cameraOn: false, sharing: false, speaking: false),
@@ -2401,7 +2401,7 @@ private final class DesktopActivitySpy: NSUserActivity {
                     title: title,
                     quiet: quiet,
                     engine: engine,
-                    joinReadiness: .init(microphone: .off, camera: .off),
+                    joinReadiness: .init(camera: .off),
                     power: joinTestPower()
                 )
             },

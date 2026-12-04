@@ -12,7 +12,6 @@ enum NativeSettingsResultPresentation {
         for id in ["settings.mtls-certificates"] { result[id] = "Import or remove PKCS#12 client certificates used for mutual TLS authentication." }
         for id in ["settings.setup"] { result[id] = "Review your meeting setup choices." }
         for id in ["settings.relay"] { result[id] = "Choose the connection route for guest meetings." }
-        for id in ["settings.mic-warm", "settings.mic-readiness"] { result[id] = "Prepare the microphone for use in meetings." }
         for id in ["settings.headset"] { result[id] = "Use headset controls to mute and unmute." }
         for id in ["settings.sync", "settings.handoff", "settings.sync-recent", "settings.sync-workspace", "settings.sync-calendar", "settings.sync-transcripts", "settings.transcript-archive", "settings.sync-now"] { result[id] = "Sync saved meetings, notes, tasks, calendar schedule or active jams across your devices." }
         for id in ["settings.calendar-enabled", "settings.calendar-selection", "settings.calendar-privacy", "settings.calendar-refresh"] { result[id] = "Choose which calendars provide meetings." }
@@ -81,7 +80,6 @@ enum NativeSettingsResultPresentation {
         case "settings.names", "settings.aliases", "settings.role", "settings.reply-style":
             return store == nil ? nil : L("Open to view")
         case "settings.relay": return toggle(defaults.bool(forKey: UniversalMeetingEngine.forceTCPRelayKey))
-        case "settings.mic-warm": return toggle(defaults.bool(forKey: NativeDesktopMeetingModel.keepMicrophoneWarmKey))
         case "settings.headset": return toggle(defaults.bool(forKey: NativeDesktopHeadsetMute.Platform.enabledKey))
         case "settings.sync": return toggle(library.sync.enabled)
         case "settings.handoff": return toggle(library.continuation.enabled)
@@ -111,7 +109,6 @@ enum NativeSettingsResultPresentation {
         case "settings.reminder-sensitive": return toggle(library.calendar.reminders.profile.timeSensitive)
         case "settings.reminder-other-devices": return toggle(library.calendar.reminders.suppressOtherDevices)
         case "settings.audio-profile": return L(GuestAudioProfile.saved == .speech ? "Speech" : "Music")
-        case "settings.mic-readiness": return NativeDesktopJoinReadinessPolicy.current().microphone.title
         case "settings.camera-readiness": return NativeDesktopJoinReadinessPolicy.current().camera.title
         case "settings.camera-reactions": return toggle(defaults.object(forKey: "nativeDesktop.shareCameraReactions") as? Bool ?? true)
         case "settings.transcribe": return toggle(defaults.bool(forKey: ListenModelStore.enabledKey))

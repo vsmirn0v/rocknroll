@@ -28,8 +28,9 @@ import XCTest
         XCTAssertTrue(engine.pinnedForProcess)
         XCTAssertFalse(engine.privateCheckActive)
 
-        // P1: foreground prewarm before Rock adopts the already-pinned shared owner without restart.
-        engine.setForeground(true, microphone: true)
+        // P1: foreground wake-listening prewarm before Rock adopts the already-pinned shared owner without restart.
+        engine.setForeground(true, microphone: false)
+        engine.setAssistantWakeListening(true)
         await engine.waitForWork()
         let firstGuest = try await engine.attach(meetingID: UUID())
         ok(await firstGuest.assumeTalk())

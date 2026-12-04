@@ -305,10 +305,8 @@ struct NativeDesktopDeviceSettings: View {
     @State private var audioAdvancedExpanded = false
     @State private var cameraAdvancedExpanded = false
     @AppStorage("nativeDesktop.shareCameraReactions") private var shareCameraReactions = true
-    @AppStorage(NativeDesktopJoinReadinessPolicy.microphoneKey) private var microphoneReadiness = ""
     @AppStorage(NativeDesktopJoinReadinessPolicy.cameraKey) private var cameraReadiness = ""
     @AppStorage(GuestAudioProfile.preferenceKey) private var profile = GuestAudioProfile.speech.rawValue
-    @AppStorage(NativeDesktopMeetingModel.keepMicrophoneWarmKey) private var keepMicrophoneWarm = false
     @AppStorage(NativeDesktopHeadsetMute.Platform.enabledKey) private var headsetMute = false
     @AppStorage(NativeDesktopHeadsetMute.Platform.disabledReasonKey) private var headsetMuteDisabledReason = ""
     private var cameraIsLive: Bool { liveTrack != nil || model.borrowedLiveTrack != nil }
@@ -334,13 +332,6 @@ struct NativeDesktopDeviceSettings: View {
                                titleForChoice: { $0 == GuestAudioProfile.speech.rawValue ? L("Speech") : L("Music") },
                                id: "settings.audio-profile")
                 Text(L("Speech uses echo cancellation, noise suppression and automatic gain. Music keeps software echo cancellation and removes noise suppression and automatic gain; room noise and level changes are more audible. Applies to the next meeting.")).font(.caption).foregroundStyle(.secondary)
-                settingsPicker(L("Microphone readiness"), selection: Binding(
-                    get: { NativeDesktopJoinReadinessPolicy.current().microphone },
-                    set: { microphoneReadiness = $0.rawValue }),
-                               choices: NativeDesktopMediaReadinessMode.allCases, titleForChoice: { $0.title },
-                               id: "settings.mic-readiness", accessibilityID: "settings.microphoneReadiness.control")
-                Text(L("Prepares the muted microphone while the app is active with a visible window, so native Guest meetings can reuse it for faster unmuting and headset controls. Muted audio is never sent. Uses extra energy. Bluetooth headsets may switch to call audio quality. Preparation stops shortly after the app becomes inactive. Power changes do not interrupt an active meeting.")).font(.caption).foregroundStyle(.secondary)
-                Text(L("Low Power Mode prevents automatic microphone and camera preparation. Preparation uses existing permission. Defaults apply to native Guest meetings; explicit microphone choices also apply to supported headset controls in other meetings.")).font(.caption).foregroundStyle(.secondary)
                 }
             }
             Section(L("Camera")) {
@@ -388,10 +379,6 @@ struct NativeDesktopDeviceSettings: View {
             }
             if settingsPage {
                 Section(L("Meetings")) {
-                    NativeSettingsSwitch(title: L("Keep the microphone ready in every meeting (experimental)"),
-                                         isOn: $keepMicrophoneWarm, id: "settings.mic-warm")
-                    Text(L("Moving your microphone between meetings skips restarting the device. Meetings you leave the microphone in stay muted, but macOS keeps showing the microphone indicator while you are in any meeting."))
-                        .font(.caption).foregroundStyle(.secondary)
                     NativeSettingsSwitch(title: L("Mute with AirPods and headset buttons"), isOn: Binding(
                         get: { headsetMute }, set: { on in
                             headsetMute = on
@@ -425,7 +412,7 @@ struct NativeDesktopDeviceSettings: View {
             .onChange(of: revealID) { expandForReveal($0) }
     }
     private func expandForReveal(_ id: String?) {
-        if ["settings.audio-profile", "settings.mic-readiness"].contains(id ?? "") { audioAdvancedExpanded = true }
+        if id == "settings.audio-profile" { audioAdvancedExpanded = true }
         if ["settings.camera-reactions", "settings.camera-readiness"].contains(id ?? "") { cameraAdvancedExpanded = true }
     }
 

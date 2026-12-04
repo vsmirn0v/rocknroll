@@ -15,6 +15,11 @@ protocol WorkspaceAudioControllableSession: AnyObject {
     func setPlayout(_ enabled: Bool) async throws
     func setPhysicalInputPermitted(_ permitted: Bool, keepDeviceWarm: Bool) async -> Bool
     func prepareAudioMuteIntent()
+    func ensureMutedInputPrepared() async
+}
+
+extension WorkspaceAudioControllableSession {
+    func ensureMutedInputPrepared() async {}
 }
 
 extension MeetingSession: WorkspaceAudioControllableSession {
@@ -24,6 +29,10 @@ extension MeetingSession: WorkspaceAudioControllableSession {
 
     func prepareAudioMuteIntent() {
         prepareLocalMuteIntent(audioMuted: true, videoMuted: nil)
+    }
+
+    func ensureMutedInputPrepared() async {
+        try? await prepareMutedCaptureForAccessories()
     }
 }
 
@@ -284,6 +293,14 @@ final class IOSWorkspaceAudioCoordinator: ObservableObject {
 
         guard entries[sessionID] != nil, talkSwitchRevision == revision else { return }
         _ = await nextEntry.session.setPhysicalInputPermitted(true, keepDeviceWarm: true)
+        if nextEntry.connected && isMuted && !isHeld {
+            Task { @MainActor [weak self] in
+                guard let self, self.talkSessionID == sessionID,
+                      let current = self.entries[sessionID],
+                      current.connected, self.isMuted, !self.isHeld else { return }
+                await current.session.ensureMutedInputPrepared()
+            }
+        }
     }
 
     /// Immediately closes the hardware capture gate and marks outgoing audio muted before async teardown runs.

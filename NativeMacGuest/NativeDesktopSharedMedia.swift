@@ -9,15 +9,11 @@ import MeetingEngine
 /// cannot start sensors. Camera metadata has no capture and retains its barrier.
 @MainActor final class NativeDesktopForegroundMedia {
     private struct ReadinessDefaultsSnapshot: Equatable {
-        var microphone: String?
         var camera: String?
-        var headsetMute: Bool
         var wakeWord: Bool
         static func current(defaults: UserDefaults = .standard) -> Self {
             .init(
-                microphone: defaults.string(forKey: NativeDesktopJoinReadinessPolicy.microphoneKey),
                 camera: defaults.string(forKey: NativeDesktopJoinReadinessPolicy.cameraKey),
-                headsetMute: defaults.bool(forKey: "nativeDesktop.headsetMuteControls"),
                 wakeWord: AssistantVoicePreferences.loadWakeWordEnabled(from: defaults)
             )
         }
@@ -80,17 +76,16 @@ import MeetingEngine
         let foreground = foregroundWindowVisible
         let policy = NativeDesktopJoinReadinessPolicy.current(), state = power.snapshot
         let wakeWordEnabled = AssistantVoicePreferences.loadWakeWordEnabled()
-        let microphone = policy.microphone.allows(state)
-        // With one engine for all meetings, the shared engine itself prepares idle input.
+        // Home-screen foreground never prewarms the microphone unless assistant wake-word is active.
 #if DEBUG || NATIVE_LEGACY_AUDIO
         if SharedAudioEngine.enabledAtLaunch {
             // Refresh voice-reply & speech-input state without overriding AssistantSpeechInputCoordinator's wake-listening ownership.
             if !wakeWordEnabled {
                 SharedAudioEngine.shared.setAssistantWakeListening(false)
             }
-            SharedAudioEngine.shared.setForeground(foreground, microphone: microphone)
+            SharedAudioEngine.shared.setForeground(foreground, microphone: false)
         } else {
-            NativeDesktopMediaService.shared.setForeground(foreground, microphone: microphone, profile: .saved)
+            NativeDesktopMediaService.shared.setForeground(foreground, microphone: false, profile: .saved)
         }
         let mediaBusy = SharedAudioEngine.enabledAtLaunch
             ? (SharedAudioEngine.shared.busy || UniversalMeetingEngine.shared.busy)
@@ -100,7 +95,7 @@ import MeetingEngine
         if !wakeWordEnabled {
             SharedAudioEngine.shared.setAssistantWakeListening(false)
         }
-        SharedAudioEngine.shared.setForeground(foreground, microphone: microphone)
+        SharedAudioEngine.shared.setForeground(foreground, microphone: false)
         let mediaBusy = SharedAudioEngine.shared.busy || UniversalMeetingEngine.shared.busy
 #endif
         guard foreground, !mediaBusy, policy.camera.allows(state), metadata == nil else { return }

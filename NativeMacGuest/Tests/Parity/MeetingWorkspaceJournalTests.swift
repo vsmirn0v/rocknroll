@@ -80,7 +80,7 @@ final class MeetingWorkspaceJournalTests: XCTestCase {
         let attention = AttentionCoordinator(store: store)
         let model = NativeDesktopMeetingModel(destination: try .verified(Self.guestURL, engine: .guest),
             name: "Fixture", title: "Fixture", engine: WorkspaceArchiveTestEngine(),
-            joinReadiness: .init(microphone: .off, camera: .off))
+            joinReadiness: .init(camera: .off))
         attention.meetings = { [model] }
         try await model.connect()
         attention.setMode(.watch, for: model)
@@ -115,7 +115,7 @@ final class MeetingWorkspaceJournalTests: XCTestCase {
             detect: { _ in .verified(.guest(endpoint: Self.guestURL)) },
             makeMeeting: { destination, name, title, quiet in
                 NativeDesktopMeetingModel(destination: destination, name: name, title: title, quiet: quiet,
-                    engine: WorkspaceArchiveTestEngine(), joinReadiness: .init(microphone: .off, camera: .off))
+                    engine: WorkspaceArchiveTestEngine(), joinReadiness: .init(camera: .off))
             }, attention: AttentionCoordinator(store: store))
         await store.waitForMeetingLibrary()
         workspace.join(Self.guestURL, engine: .guest, title: "Workspace restart fixture")
@@ -293,7 +293,7 @@ final class MeetingWorkspaceJournalTests: XCTestCase {
         let engine = WorkspaceArchiveTestEngine()
         engine.supportsVoiceReply = true
         let model = NativeDesktopMeetingModel(destination: try .verified(Self.guestURL, engine: .guest),
-            name: "Me", title: "Gate", engine: engine, joinReadiness: .init(microphone: .off, camera: .off))
+            name: "Me", title: "Gate", engine: engine, joinReadiness: .init(camera: .off))
         try await model.connect()
         model.setMeetingVolume(1, persist: false)
         engine.onCloseGate = {
@@ -319,7 +319,7 @@ final class MeetingWorkspaceJournalTests: XCTestCase {
         let engine = WorkspaceArchiveTestEngine()
         engine.supportsVoiceReply = true
         let model = NativeDesktopMeetingModel(destination: try .verified(Self.guestURL, engine: .guest),
-            name: "Me", title: "Gate", engine: engine, joinReadiness: .init(microphone: .off, camera: .off))
+            name: "Me", title: "Gate", engine: engine, joinReadiness: .init(camera: .off))
         try await model.connect()
         model.setMeetingVolume(1, persist: false)
         let entered = expectation(description: "Closed microphone gate before speech")
@@ -362,7 +362,7 @@ final class MeetingWorkspaceJournalTests: XCTestCase {
         engine.supportsVoiceReply = true
         let model = NativeDesktopMeetingModel(destination: try .verified(Self.guestURL, engine: .guest),
             name: "Me", title: "Talk command fixture", engine: engine,
-            joinReadiness: .init(microphone: .off, camera: .off))
+            joinReadiness: .init(camera: .off))
         model.meetingLibrary = store.meetingLibrary
         try await model.connect()
         model.setMeetingVolume(1, persist: false)

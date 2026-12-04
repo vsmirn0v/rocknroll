@@ -87,6 +87,9 @@ extension TelemostTransport: TelemostSignalingTransport {}
     var cameraIntent = false
     private var screenTrack: LKRTCVideoTrack?
     private var outputIntent = true
+    private var quietJoin = false
+    private var microphoneReadinessAllowed = true
+    private var postConnectPreparationTask: Task<Void, Never>?
     private var accessoryCapturePrepared = false
     private var concurrentAudio = false
     private var inputPermitted = true
@@ -227,6 +230,8 @@ extension TelemostTransport: TelemostSignalingTransport {}
         self.name = name
         let attempt = supervisor.resetForNewConnect()
         microphoneIntent = false; cameraIntent = false; screenTrack = nil; outputIntent = !quiet
+        quietJoin = quiet
+        postConnectPreparationTask?.cancel(); postConnectPreparationTask = nil
         lastCameraFailure = nil
         accessoryCapturePrepared = false
         audioProfile = .saved
@@ -277,6 +282,7 @@ extension TelemostTransport: TelemostSignalingTransport {}
 
     func abortPendingStartup() {
         _ = supervisor.advanceGeneration()
+        postConnectPreparationTask?.cancel(); postConnectPreparationTask = nil
         microphoneIntent = false; cameraIntent = false; screenTrack = nil
         deadline?.cancel(); deadline = nil
         pendingAnswer?.finish(.failure(CancellationError())); pendingAnswer = nil
@@ -306,6 +312,7 @@ extension TelemostTransport: TelemostSignalingTransport {}
             audio?.suppressMicrophone()
             snapshot.microphoneOn = false; publish(); scheduleMedia(); return
         }
+        postConnectPreparationTask?.cancel(); postConnectPreparationTask = nil
         guard inputPermitted else { throw NativeDesktopRTCError.permissionDenied }
         guard let audio else { throw MeetingSessionError.notConnected }
         let began = ProcessInfo.processInfo.systemUptime
@@ -393,6 +400,7 @@ extension TelemostTransport: TelemostSignalingTransport {}
     func setPhysicalInputPermitted(_ permitted: Bool, keepDeviceWarm: Bool) async -> Bool {
         inputPermitted = permitted
         guard !permitted else { return await audio?.setInputPermitted(true) ?? true }
+        postConnectPreparationTask?.cancel(); postConnectPreparationTask = nil
         microphoneRevision &+= 1; microphoneIntent = false
         if !keepDeviceWarm { accessoryCapturePrepared = false }
         publisher?.setMicrophone(false); snapshot.microphoneOn = false; publish(); scheduleMedia()
@@ -406,9 +414,31 @@ extension TelemostTransport: TelemostSignalingTransport {}
         return warm
     }
 
+    private var microphonePreparationEligible: Bool {
+        ![.leaving, .left, .failed].contains(snapshot.phase)
+            && !quietJoin
+            && inputPermitted
+            && (microphoneReadinessPolicy?() ?? microphoneReadinessAllowed)
+            && GuestSystemAudio.microphoneAuthorized
+    }
+
+    private func schedulePostConnectMicrophonePreparation() {
+        guard !accessoryCapturePrepared, !microphoneIntent, !snapshot.microphoneOn,
+              microphonePreparationEligible else { return }
+        let attempt = supervisor.generation
+        postConnectPreparationTask?.cancel()
+        postConnectPreparationTask = Task { @MainActor [weak self] in
+            guard let self, self.supervisor.generation == attempt,
+                  !Task.isCancelled, self.snapshot.phase == .connected,
+                  !self.microphoneIntent, !self.snapshot.microphoneOn,
+                  self.microphonePreparationEligible else { return }
+            try? await self.prepareMutedCaptureForAccessories()
+        }
+    }
+
     func prepareMutedCaptureForAccessories() async throws {
         guard inputPermitted, snapshot.phase == .connected, !microphoneIntent, !snapshot.microphoneOn,
-              !accessoryCapturePrepared, AVCaptureDevice.authorizationStatus(for: .audio) == .authorized,
+              !accessoryCapturePrepared, GuestSystemAudio.microphoneAuthorized,
               let owner = audio else { return }
         accessoryCapturePrepared = true
         let attempt = supervisor.generation, revision = microphoneRevision
@@ -425,7 +455,7 @@ extension TelemostTransport: TelemostSignalingTransport {}
         }
     }
 
-    func setMicrophoneReadinessForRecovery(_ enabled: Bool) { _ = enabled }
+    func setMicrophoneReadinessForRecovery(_ enabled: Bool) { microphoneReadinessAllowed = enabled }
 
     func setScreenTrack(_ track: LKRTCVideoTrack?) async throws {
         guard [.connecting, .connected, .reconnecting].contains(snapshot.phase) else { throw NativeDesktopRTCError.closed }
@@ -605,6 +635,7 @@ extension TelemostTransport: TelemostSignalingTransport {}
         if let shutdownTask { return await shutdownTask.value }
         if snapshot.phase == .left { return supervisor.cleanupSucceeded }
         _ = supervisor.advanceGeneration()
+        postConnectPreparationTask?.cancel(); postConnectPreparationTask = nil
         microphoneRevision &+= 1; cameraRevision &+= 1
         privateAudioCheck = UUID(); audio?.setPrivateInputMeterEnabled(false)
         snapshot.phase = .leaving; microphoneIntent = false; cameraIntent = false; screenTrack = nil
@@ -940,6 +971,7 @@ extension TelemostTransport: TelemostSignalingTransport {}
         snapshot.phase = .connected; deadline?.cancel(); deadline = nil; publish()
         if previousPhase != .connected {
             probeLog("external-connected", ["provider": kind.rawValue, "fromPhase": previousPhase.rawValue, "participants": snapshot.participants.count])
+            schedulePostConnectMicrophonePreparation()
         }
     }
 
@@ -1046,6 +1078,8 @@ extension TelemostTransport: TelemostSignalingTransport {}
     func closeConnections() async -> Bool {
         await supervisor.retireConnections { [self] in
             ready = false; helloAccepted = false; mediaAccepted = false; publisherNegotiated = false
+            postConnectPreparationTask?.cancel(); postConnectPreparationTask = nil
+            accessoryCapturePrepared = false
             deadline?.cancel(); deadline = nil
             slotUpdateTask?.cancel(); let slotUpdate = slotUpdateTask; slotUpdateTask = nil; lastSlotConfiguration = nil
             mediaTask?.cancel(); let media = mediaTask; mediaTask = nil

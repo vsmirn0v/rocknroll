@@ -567,6 +567,10 @@ final class IOSMeetingSessionController: ObservableObject, CallEngine, Identifia
         workspaceAudio?.registerSession(session, title: title, backgroundJoin: backgroundJoin,
                                         soundEnabled: !quiet, hasAudibleVolume: meetingVolume > 0)
         isTalkRoom = workspaceAudio?.isTalkSession(id) ?? true
+        session.microphoneReadinessPolicy = { [weak self] in
+            self?.microphonePreparationEligible ?? false
+        }
+        updateMicrophonePreparationPolicy()
         updateBroadcastObservation()
         videoDemand.beginJoin(inBackground: backgroundJoin)
         AppDiagnostics.log("meeting-start", ["provider": kind.rawValue, "quiet": quiet, "background": backgroundJoin])
@@ -684,8 +688,17 @@ final class IOSMeetingSessionController: ObservableObject, CallEngine, Identifia
         callView?.isTalkRoom = isTalkRoom
     }
 
+    private var microphonePreparationEligible: Bool {
+        !quiet && !leaving && isTalkRoom && !isHeld
+    }
+
+    private func updateMicrophonePreparationPolicy() {
+        session.setMicrophoneReadinessForRecovery(microphonePreparationEligible)
+    }
+
     func setSystemHeld(_ held: Bool) {
         isHeld = held
+        updateMicrophonePreparationPolicy()
         refreshMeetingSoundControl()
         studio.held = held || quiet
         callView?.setHeld(held || quiet)
@@ -1025,6 +1038,7 @@ final class IOSMeetingSessionController: ObservableObject, CallEngine, Identifia
     func leave() {
         guard !leaving else { return }
         leaving = true
+        updateMicrophonePreparationPolicy()
         cancelVoiceReply(forBargeIn: false)
         let event: CallEvent = everConnected || joinStarted ? .left : .canceled
         Task { @MainActor [weak self] in
@@ -1105,6 +1119,7 @@ final class IOSMeetingSessionController: ObservableObject, CallEngine, Identifia
                 guard let self else { return }
                 let talk = talkID == self.id
                 self.isTalkRoom = talk
+                self.updateMicrophonePreparationPolicy()
                 self.callView?.isTalkRoom = talk
                 self.updateMicrophoneIndicator()
                 self.renderSnapshot()

@@ -52,6 +52,10 @@ final class IOSWorkspaceAudioCoordinatorTests: XCTestCase {
         func prepareAudioMuteIntent() {
             events.append("prepare-audio-mute")
         }
+
+        func ensureMutedInputPrepared() async {
+            events.append("prepare-muted-input")
+        }
     }
 
     @MainActor
@@ -80,6 +84,8 @@ final class IOSWorkspaceAudioCoordinatorTests: XCTestCase {
 
         var prepareLocalMuteCalls: [(Bool?, Bool?)] = []
         var suppressOutgoingMediaCalls = 0
+        var preparedMutedCaptureCalls = 0
+        var recoveryReadinessUpdates: [Bool] = []
         var micOn = false
         var beforeUnmute: (() async -> Void)?
 
@@ -98,8 +104,8 @@ final class IOSWorkspaceAudioCoordinatorTests: XCTestCase {
         func configureConcurrentAudio(_ concurrent: Bool) {}
         func setPhysicalInputPermitted(_ permitted: Bool, keepDeviceWarm: Bool) async -> Bool { true }
         func prewarmInput() async -> Bool { true }
-        func prepareMutedCaptureForAccessories() async throws {}
-        func setMicrophoneReadinessForRecovery(_ enabled: Bool) {}
+        func prepareMutedCaptureForAccessories() async throws { preparedMutedCaptureCalls += 1 }
+        func setMicrophoneReadinessForRecovery(_ enabled: Bool) { recoveryReadinessUpdates.append(enabled) }
         func setScreenTrack(_ track: LKRTCVideoTrack?) async throws {}
         func setVideoDemand(_ demand: MeetingEngine.MeetingVideoDemand) async throws {}
         func cameraCaptureDevice() async -> AVCaptureDevice? { nil }
@@ -470,5 +476,64 @@ final class IOSWorkspaceAudioCoordinatorTests: XCTestCase {
         XCTAssertTrue(spy.micOn, "Unmute after mute must succeed cleanly without terminal suppression")
         XCTAssertFalse(h.coordinator.isMuted)
         XCTAssertEqual(spy.suppressOutgoingMediaCalls, 0)
+    }
+
+    func testSwitchTalkPreparesMutedInputOnConnectedReplacementWithoutOpeningCaptureGate() async throws {
+        let h = makeHarness()
+        defer { h.provider.invalidate(); h.coordinator.systemCall.markEnded(reason: .remoteEnded) }
+
+        let s1 = MockSession(), s2 = MockSession()
+        h.coordinator.registerSession(s1, title: "Room A")
+        await h.coordinator.waitForAggregateLeaseForTesting()
+        let callID = try XCTUnwrap(h.coordinator.systemCall.callID)
+        h.coordinator.markSessionConnected(id: s1.id)
+        h.setObservedCalls([.init(id: callID, connected: true, held: false)])
+
+        h.coordinator.registerSession(s2, title: "Room B")
+        h.coordinator.markSessionConnected(id: s2.id)
+        await Task.yield()
+
+        await h.coordinator.switchTalk(to: s2.id)
+        for _ in 0..<20 where !s2.events.contains("prepare-muted-input") {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertTrue(s2.events.contains("prepare-muted-input"))
+        XCTAssertTrue(h.coordinator.isMuted)
+        XCTAssertNotEqual(LKRTCApplicationCaptureMuted(), 0, "Preparing muted input on talk switch must keep capture gate closed")
+    }
+
+    func testSessionControllerWiresMicrophoneReadinessPolicyAcrossTalkHoldAndQuiet() async throws {
+        let h = makeHarness()
+        defer { h.provider.invalidate(); h.coordinator.systemCall.markEnded(reason: .remoteEnded) }
+
+        let spy = SpyProviderAdapter()
+        let session = MeetingSession(kind: .guest, adapter: spy)
+        let invitation = URL(string: "https://salutejazz.ru/calls/ios-readiness")!
+        let destination = try JoinDestination.verified(invitation, engine: .guest)
+        let controller = IOSMeetingSessionController(
+            destination: destination,
+            session: session,
+            chat: ChatStore(),
+            catchUp: CatchUpStore(storageURL: FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)),
+            workspaceAudio: h.coordinator,
+            initialTitle: "Readiness",
+            preferences: UserDefaults(suiteName: UUID().uuidString)!
+        )
+        controller.start(displayName: "Tester", quiet: false)
+        await h.coordinator.waitForAggregateLeaseForTesting()
+
+        let policy = try XCTUnwrap(spy.microphoneReadinessPolicy)
+        XCTAssertTrue(policy(), "Connected/joining talk room with sound on permits muted duplex preparation")
+
+        controller.setSystemHeld(true)
+        XCTAssertFalse(policy(), "Held call must disallow muted duplex preparation")
+        XCTAssertEqual(spy.recoveryReadinessUpdates.last, false)
+
+        controller.setSystemHeld(false)
+        XCTAssertTrue(policy())
+        XCTAssertEqual(spy.recoveryReadinessUpdates.last, true)
+
+        controller.leave()
+        XCTAssertFalse(policy(), "Leaving must withdraw microphone readiness")
     }
 }

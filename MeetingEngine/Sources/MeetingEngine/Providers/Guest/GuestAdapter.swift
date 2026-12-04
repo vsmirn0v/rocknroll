@@ -75,7 +75,7 @@ public enum NativeDesktopGuestError: LocalizedError {
     private var outputIntent = true
     private var videoDemand = MeetingVideoDemand()
     private var quietJoin = false
-    private var microphoneReadinessAllowed = false
+    private var microphoneReadinessAllowed = true
     private var leaving = false
     private var cleanupSucceeded = true
     private var relayRecovery = GuestRelayRecovery()

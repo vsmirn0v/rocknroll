@@ -7,7 +7,8 @@ final class NativeSettingsSearchTests: XCTestCase {
         let all = Set(0...8)
         let results = NativeSettingsSearchCatalog.search(query: "  MICROPHONE  ", availableTabs: all)
         XCTAssertEqual(results.first?.id, "settings.microphone")
-        XCTAssertTrue(results.contains { $0.id == "settings.mic-readiness" })
+        XCTAssertFalse(results.contains { $0.id == "settings.mic-readiness" || $0.id == "settings.mic-warm" },
+                       "Removed Home-screen warmup settings must not appear in search")
         XCTAssertTrue(NativeSettingsSearchCatalog.search(query: "   ", availableTabs: all).isEmpty)
         XCTAssertTrue(NativeSettingsSearchCatalog.search(query: "updates", availableTabs: [0, 1, 2, 3]).isEmpty)
         XCTAssertTrue(NativeSettingsSearchCatalog.search(query: "Release notes", availableTabs: [0, 1, 2, 3, 5, 6, 7, 8]).isEmpty)

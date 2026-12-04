@@ -64,11 +64,10 @@ import XCTest
             XCTAssertEqual(outcome, .drained); XCTAssertEqual(reads, 1)
         }
     }
-    func testReadinessDefaultsToPluggedInWithoutWritingPreferences() {
+    func testReadinessDefaultsCameraToOffWithoutWritingPreferences() {
         let defaults = UserDefaults(suiteName: "join-readiness-\(UUID())")!
         let policy = NativeDesktopJoinReadinessPolicy.current(defaults: defaults)
-        XCTAssertEqual(policy.microphone, .whenPluggedIn); XCTAssertEqual(policy.camera, .off, "Camera readiness is off unless chosen")
-        XCTAssertNil(defaults.object(forKey: NativeDesktopJoinReadinessPolicy.microphoneKey))
+        XCTAssertEqual(policy.camera, .off, "Camera readiness is off unless chosen")
         XCTAssertNil(defaults.object(forKey: NativeDesktopJoinReadinessPolicy.cameraKey))
     }
     func testMetadataInvalidationDuringReadCannotAdvertisePreparedDevice() async throws {

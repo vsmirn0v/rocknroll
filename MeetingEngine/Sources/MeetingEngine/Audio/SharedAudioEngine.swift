@@ -352,11 +352,11 @@ public enum SharedAudioEngineError: LocalizedError, Equatable {
     public func waitForWork() async { await work.wait() }
 
     private var shouldPrepareForegroundInput: Bool {
-        foreground && (foregroundMicrophone || assistantWakeListening) && !idleSuspended && !cleanupFailed && authorized()
+        foreground && assistantWakeListening && !idleSuspended && !cleanupFailed && authorized()
     }
 
     private var keepsMutedInputWarm: Bool {
-        foregroundMicrophone || keepInputWarm || assistantWakeListening
+        keepInputWarm || assistantWakeListening
     }
 
     private func cancelMutedInputRelease() {
@@ -450,13 +450,14 @@ public enum SharedAudioEngineError: LocalizedError, Equatable {
 
     // MARK: Foreground readiness
 
-    /// Prepares the muted microphone while the app is active with a visible window,
-    /// and releases the idle owner after `grace` when the app leaves the foreground.
-    public func setForeground(_ active: Bool, microphone: Bool) {
-        guard foreground != active || foregroundMicrophone != microphone else { return }
-        foreground = active; foregroundMicrophone = microphone
-        if microphone { cancelMutedInputRelease() }
-        else { scheduleMutedInputReleaseIfNeeded() }
+    /// Tracks foreground window visibility so assistant wake-word listening prepares muted
+    /// input when enabled and retires idle owners after `grace` on backgrounding.
+    /// Unsolicited Home-screen microphone warmup is disabled (`microphone` is ignored).
+    public func setForeground(_ active: Bool, microphone: Bool = false) {
+        _ = microphone
+        guard foreground != active || foregroundMicrophone else { return }
+        foreground = active; foregroundMicrophone = false
+        scheduleMutedInputReleaseIfNeeded()
         cancelIdleTimers()
         guard attachments.isEmpty, !privateCheckActive, !idleSuspended, !cleanupFailed else { return }
         if active {

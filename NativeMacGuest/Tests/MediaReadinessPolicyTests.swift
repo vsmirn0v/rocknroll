@@ -18,23 +18,11 @@ import Foundation
         let defaults = UserDefaults(suiteName: name)!
         defer { defaults.removePersistentDomain(forName: name) }
         let initial = NativeDesktopJoinReadinessPolicy.current(defaults: defaults)
-        expect(initial.microphone == .whenPluggedIn && initial.camera == .off && !initial.microphoneExplicit,
-            "New users default to preparation while plugged in")
-        defaults.set(true, forKey: "nativeDesktop.joinMicrophoneReady")
-        defaults.set(true, forKey: "nativeDesktop.joinCameraPrime")
-        expect(NativeDesktopJoinReadinessPolicy.current(defaults: defaults).microphone == .whenPluggedIn,
-            "Prototype switches must not override the real selectors")
-        defaults.set(true, forKey: "nativeDesktop.headsetMuteControls")
-        let before = defaults.persistentDomain(forName: name)! as NSDictionary
-        let legacy = NativeDesktopJoinReadinessPolicy.current(defaults: defaults)
-        expect(legacy.microphone == .alsoOnBattery && legacy.microphoneExplicit, "Legacy opt-in keeps battery behavior")
-        expect(before == defaults.persistentDomain(forName: name)! as NSDictionary, "Reading migration may not write preferences")
+        expect(initial.camera == .off, "Camera readiness defaults to off")
         for mode in NativeDesktopMediaReadinessMode.allCases {
-            defaults.set(mode.rawValue, forKey: NativeDesktopJoinReadinessPolicy.microphoneKey)
             defaults.set(mode.rawValue, forKey: NativeDesktopJoinReadinessPolicy.cameraKey)
             let selected = NativeDesktopJoinReadinessPolicy.current(defaults: defaults)
-            expect(selected.microphone == mode && selected.camera == mode && selected.microphoneExplicit,
-                "New selections override legacy opt-in")
+            expect(selected.camera == mode, "Camera readiness selection persists")
         }
         var state = NativeDesktopPowerSnapshot(pluggedIn: true, lowPowerMode: false)
         var notify: (@MainActor () -> Void)?, events = 0, cancellations = 0, reads = 0

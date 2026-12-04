@@ -498,7 +498,7 @@ import XCTest
         let listenStore = ListenModelStore(catalog: .init(schemaVersion: 1, runtime: "test", models: []),
             root: temporaryFolder(), defaults: preferences)
         let meeting = NativeDesktopMeetingModel(destination: try .verified(URL(string: "https://example.test/calls/leave")!, engine: .guest),
-            name: "Guest", title: "Hang up", engine: engine, joinReadiness: .init(microphone: .off, camera: .off),
+            name: "Guest", title: "Hang up", engine: engine, joinReadiness: .init(camera: .off),
             listenStore: listenStore)
         let library = MeetingLibraryController(root: temporaryFolder())
         meeting.meetingLibrary = library

@@ -430,15 +430,22 @@ import XCTest
         XCTAssertFalse(sender.isEnabled, "After a failed restore the meeting must unmute itself again")
     }
 
-    func testForegroundReadinessPreparesIdleInputAdoptsIntoFirstMeetingAndRetiresOnBackground() async throws {
+    func testForegroundReadinessPreparesIdleInputOnlyForWakeWordAndRetiresOnBackground() async throws {
         var created = 0
         let module = FakeModule()
         let engine = SharedAudioEngine(grace: .milliseconds(15), authorized: { true }, reportFailedStop: {}) {
             created += 1; return module
         }
+        // Home-screen foreground alone (even with microphone: true) must never allocate or start idle input.
         engine.setForeground(true, microphone: true)
         await engine.waitForWork()
-        XCTAssertEqual(created, 1, "Foreground readiness creates the shared owner")
+        XCTAssertEqual(created, 0, "Idle foreground without wake-word must not create an audio owner")
+        XCTAssertTrue(module.log.isEmpty)
+
+        // Enabling assistant wake listening in the foreground prepares muted idle input.
+        engine.setAssistantWakeListening(true)
+        await engine.waitForWork()
+        XCTAssertEqual(created, 1, "Wake-word foreground readiness creates the shared owner")
         XCTAssertEqual(module.log, ["prepare-idle"])
         XCTAssertTrue(module.muted && module.active && module.permitted)
 
@@ -449,24 +456,25 @@ import XCTest
         ok(await daily.setMuted(false))
         XCTAssertFalse(module.muted)
 
-        // Leaving while still in the foreground keeps the module warm instead of shutting it down.
+        // Leaving while still in the foreground with wake-word keeps the module warm instead of shutting it down.
         ok(await daily.detach())
-        XCTAssertFalse(module.log.contains("shutdown"), "Foreground readiness keeps the shared module warm after the meeting leaves")
+        XCTAssertFalse(module.log.contains("shutdown"), "Wake-word foreground readiness keeps the shared module warm after the meeting leaves")
         XCTAssertEqual(module.log.last, "prepare-idle")
         XCTAssertTrue(module.muted && module.active)
 
         // Moving to the background retires the idle module after the grace period.
-        engine.setForeground(false, microphone: true)
+        engine.setForeground(false, microphone: false)
         try await spin { module.log.contains("shutdown") }
         await engine.waitForWork()
         XCTAssertFalse(engine.hasModule)
     }
 
-    func testLiveForegroundPreparationStartsEngineAndFirstMeetingAdoptsWithoutRestart() async throws {
+    func testLiveWakeWordPreparationStartsEngineAndFirstMeetingAdoptsWithoutRestart() async throws {
         GuestSystemAudio.microphoneAuthorizationOverrideForTesting = true
         defer { GuestSystemAudio.microphoneAuthorizationOverrideForTesting = nil }
         let engine = SharedAudioEngine.live(manualRenderingForTesting: true)
-        engine.setForeground(true, microphone: true)
+        engine.setForeground(true, microphone: false)
+        engine.setAssistantWakeListening(true)
         await engine.waitForWork()
 
         let owner = try XCTUnwrap(engine.guestOwner)
@@ -574,7 +582,8 @@ import XCTest
         XCTAssertFalse(engine.rebuilding, "Unforegrounded retireIdle must clear stuck rebuilding flag")
 
         let secondEngine = SharedAudioEngine(authorized: { true }, reportFailedStop: {}) { module }
-        secondEngine.setForeground(true, microphone: true)
+        secondEngine.setForeground(true, microphone: false)
+        secondEngine.setAssistantWakeListening(true)
         let second = try await secondEngine.attach(meetingID: UUID())
         second.addSender(FakeSender())
         module.onSpontaneousEngineChange?(.stopped)
@@ -674,12 +683,14 @@ import XCTest
 
         // Pinned foreground idle retirement uses releaseIdleInput instead of dangling recording availability.
         engine.pinForProcess()
-        engine.setForeground(true, microphone: true)
+        engine.setForeground(true, microphone: false)
+        engine.setAssistantWakeListening(true)
         await engine.waitForWork()
         XCTAssertEqual(module.log, ["prepare-idle"])
-        engine.setForeground(false, microphone: true)
+        engine.setForeground(false, microphone: false)
         try await spin { module.log.contains("release-idle") }
         await engine.waitForWork()
+        engine.setAssistantWakeListening(false)
 
         let talk = try await engine.attach(meetingID: UUID())
         let listener = try await engine.attach(meetingID: UUID())
@@ -753,7 +764,8 @@ import XCTest
                 makeFactory: { SharedAudioEngine.liveKitFactory(voiceProcessing: $0) })
         }
         engine.pinForProcess()
-        engine.setForeground(true, microphone: true)
+        engine.setForeground(true, microphone: false)
+        engine.setAssistantWakeListening(true)
         await engine.waitForWork()
 
         let owner = try XCTUnwrap(engine.guestOwner)
@@ -762,9 +774,10 @@ import XCTest
         XCTAssertEqual(snapshot["enginesCreated"] as? Int, 1)
 
         // Pinned retirement calls releaseIdleInput and stops recording cleanly instead of leaving recording=true.
-        engine.setForeground(false, microphone: true)
+        engine.setForeground(false, microphone: false)
         try await spin { owner.snapshot["recording"] as? Bool == false }
         await engine.waitForWork()
+        engine.setAssistantWakeListening(false)
         snapshot = owner.snapshot
         XCTAssertEqual(snapshot["recording"] as? Bool, false)
         XCTAssertEqual(snapshot["inputAvailable"] as? Bool, false)
@@ -844,16 +857,16 @@ import XCTest
         ok(await meeting.setMuted(false))
         XCTAssertTrue(module.active)
 
-        // When foreground microphone readiness is enabled, muting keeps VPIO warm past the hold window.
-        engine.setForeground(true, microphone: true)
+        // When keepInputWarm is enabled, muting keeps VPIO warm past the hold window.
+        engine.keepInputWarm = true
         ok(await meeting.setMuted(true))
         try await Task.sleep(for: .milliseconds(90))
         await engine.waitForWork()
-        XCTAssertTrue(module.active, "Warm microphone readiness keeps VPIO active while muted")
+        XCTAssertTrue(module.active, "Warm input keeps VPIO active while muted")
         XCTAssertFalse(module.log.contains("release-muted-talk"))
 
-        // Turning microphone readiness off while muted starts the cooldown and releases physical input.
-        engine.setForeground(true, microphone: false)
+        // Turning keepInputWarm off while muted starts the cooldown and releases physical input.
+        engine.keepInputWarm = false
         try await Task.sleep(for: .milliseconds(90))
         await engine.waitForWork()
         XCTAssertFalse(module.active, "Cooldown releases VPIO capture when warm readiness is disabled")
@@ -886,19 +899,20 @@ import XCTest
         ) {
             created += 1; return module
         }
-        engine.setForeground(true, microphone: true)
+        engine.setForeground(true, microphone: false)
+        engine.setAssistantWakeListening(true)
         try await Task.sleep(for: .milliseconds(15))
-        engine.setForeground(false, microphone: true)
+        engine.setForeground(false, microphone: false)
         try await Task.sleep(for: .milliseconds(90))
         await engine.waitForWork()
         XCTAssertEqual(created, 0, "Quick foreground/background bounce must not create or start VPIO")
-        XCTAssertTrue(module.log.isEmpty)
+        XCTAssertTrue(module.log.filter { $0 == "prepare-idle" }.isEmpty)
 
-        engine.setForeground(true, microphone: true)
+        engine.setForeground(true, microphone: false)
         try await spin { module.log.contains("prepare-idle") }
         await engine.waitForWork()
         XCTAssertEqual(created, 1)
-        XCTAssertEqual(module.log, ["prepare-idle"])
+        XCTAssertEqual(module.log.filter { $0 == "prepare-idle" }, ["prepare-idle"])
     }
 
     func testForegroundPrepareDelayDetachReturnsImmediatelyAndPreparesAsynchronously() async throws {
@@ -909,7 +923,8 @@ import XCTest
             authorized: { true },
             reportFailedStop: {}
         ) { module }
-        engine.setForeground(true, microphone: true)
+        engine.setForeground(true, microphone: false)
+        engine.setAssistantWakeListening(true)
         let attachment = try await engine.attach(meetingID: UUID())
 
         var prepareContinuation: CheckedContinuation<Bool, Never>?

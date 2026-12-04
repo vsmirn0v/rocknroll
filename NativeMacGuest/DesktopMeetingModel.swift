@@ -819,27 +819,11 @@ import UniformTypeIdentifiers
         let record = TalkHandoverRecord(from: handoverPhases?.from, to: kind.rawValue,
             releaseMilliseconds: handoverPhases?.release, assumeMilliseconds: handoverPhases?.assume,
             totalMilliseconds: (ProcessInfo.processInfo.systemUptime - started) * 1000, steps: steps,
-            keptWarm: keepMicrophoneWarm(), live: live)
+            keptWarm: SharedAudioEngine.enabledAtLaunch, live: live)
         lastHandover = record
         probeLog("talk-handover", record.fields)
     }
     private(set) var lastHandover: TalkHandoverRecord?
-    static let keepMicrophoneWarmKey = "nativeDesktop.keepMicrophoneWarm"
-    /// Experimental: a meeting losing the talk role keeps its device running, muted.
-    var keepMicrophoneWarm: () -> Bool = { UserDefaults.standard.bool(forKey: NativeDesktopMeetingModel.keepMicrophoneWarmKey) }
-    /// With the warm microphone chosen, a meeting joined without the talk role
-    /// starts its device muted once connected, so the first move here is as fast
-    /// as later ones. Nothing is sent: unmuting still needs the talk role.
-    private func prewarmMicrophoneIfChosen() {
-        guard keepMicrophoneWarm(), !ownsMicrophone, !closed, !transferHeld else { return }
-        let engine = engine, kind = kind.rawValue
-        Task { @MainActor in
-            let started = ProcessInfo.processInfo.systemUptime
-            let warm = await engine.prewarmInput()
-            probeLog("microphone-prewarm", ["meeting": kind, "warm": warm,
-                "ms": ((ProcessInfo.processInfo.systemUptime - started) * 10_000).rounded() / 10])
-        }
-    }
 
     // MARK: Voice replies
 
@@ -1284,11 +1268,10 @@ import UniformTypeIdentifiers
         engine = makeEngine ?? UniversalMeetingEngine.shared.makeSession(destination: destination, chat: chat)
         reactionObserver.onReaction = { [weak self] kind, _ in self?.sendReaction(kind) }
         let hasCustomReadinessPolicy = readinessPolicy != nil
-        func rawDefaultsFingerprint() -> (Bool?, String?, String?) {
+        func rawDefaultsFingerprint() -> (Bool?, String?) {
             let defaults = UserDefaults.standard
             return (
                 defaults.object(forKey: "nativeDesktop.shareCameraReactions") as? Bool,
-                defaults.string(forKey: NativeDesktopJoinReadinessPolicy.microphoneKey),
                 defaults.string(forKey: NativeDesktopJoinReadinessPolicy.cameraKey)
             )
         }
@@ -1301,9 +1284,8 @@ import UniformTypeIdentifiers
                     lastDefaults.0 = current.0
                     self.refreshSystemReactions()
                 }
-                if hasCustomReadinessPolicy || current.1 != lastDefaults.1 || current.2 != lastDefaults.2 {
+                if hasCustomReadinessPolicy || current.1 != lastDefaults.1 {
                     lastDefaults.1 = current.1
-                    lastDefaults.2 = current.2
                     self.refreshReadinessEligibility()
                 }
             }
@@ -1813,10 +1795,8 @@ import UniformTypeIdentifiers
             }
         }
         if !ownsMicrophone, !(await engine.setPhysicalInputPermitted(false)) { throw NativeDesktopRTCError.cleanupFailed }
-        if supportsPreJoinReadiness {
-            engine.microphoneReadinessPolicy = { [weak self] in self?.microphonePreparationEligible ?? false }
-            updateMicrophoneRecoveryReadiness()
-        }
+        engine.microphoneReadinessPolicy = { [weak self] in self?.microphonePreparationEligible ?? false }
+        updateMicrophoneRecoveryReadiness()
         try await withTaskCancellationHandler(operation: {
             try await prepareJoinCameraMetadata()
             try Task.checkCancellation()
@@ -1827,10 +1807,6 @@ import UniformTypeIdentifiers
         }, onCancel: { completion.finish(.failure(CancellationError())) })
         try Task.checkCancellation()
         if ownsMicrophone, !headsetReady { useEngineOnlyHeadsetFallback() }
-        if !supportsPreJoinReadiness, !quiet, ownsMicrophone, !concurrentAudio, joinReadinessPolicy.microphoneExplicit,
-           joinReadinessPolicy.microphone.allows(joinPower), joinReadinessPolicy.microphone.allows(power.snapshot) {
-            try await engine.prepareMutedCaptureForAccessories()
-        }
         beginJoinReadiness()
     }
     private var supportsPreJoinReadiness: Bool {
@@ -1852,8 +1828,8 @@ import UniformTypeIdentifiers
         }
         let token = generation, cameraCommand = cameraCommand
         joinReadinessReport = ["state": "scheduled", "joinedUptime": ProcessInfo.processInfo.systemUptime,
-            "microphonePolicy": joinReadinessPolicy.microphone.rawValue, "cameraPolicy": joinReadinessPolicy.camera.rawValue,
-            "microphoneRequested": joinReadinessPolicy.microphone.allows(joinPower),
+            "cameraPolicy": joinReadinessPolicy.camera.rawValue,
+            "microphoneRequested": microphonePreparationEligible,
             "cameraRequested": joinReadinessPolicy.camera.allows(joinPower)]
         joinReadinessReport["cameraMetadata"] = captureCoordinator.cameraMetadataReport
         if let session = engine as? MeetingSession {
@@ -1893,11 +1869,9 @@ import UniformTypeIdentifiers
         if snapshot.phase == .connecting || snapshot.phase == .reconnecting { updateMicrophoneRecoveryReadiness() }
     }
     private var microphonePreparationEligible: Bool {
-        !quiet && !closed && !transferHeld && ownsMicrophone && !concurrentAudio &&
-            readinessPolicy().microphone.allows(power.snapshot)
+        !quiet && !closed && !transferHeld && ownsMicrophone && !power.snapshot.lowPowerMode
     }
     private func updateMicrophoneRecoveryReadiness() {
-        guard supportsPreJoinReadiness else { return }
         engine.setMicrophoneReadinessForRecovery(microphonePreparationEligible)
     }
     private func update(_ value: NativeDesktopExternalSnapshot) {
@@ -1925,8 +1899,7 @@ import UniformTypeIdentifiers
         }
         if participationSomeoneSpeaking { participation.cancelPendingDispatch() }
         if previous.phase != value.phase { updateLocalTranscription() }
-        if previous.phase != .connected, value.phase == .connected { prewarmMicrophoneIfChosen() }
-        else if previous.microphoneOn != value.microphoneOn { updateLocalMicrophoneCapture() }
+        if previous.microphoneOn != value.microphoneOn { updateLocalMicrophoneCapture() }
         let now = Date()
         speakingTimeline.observe(speaking: Set(value.participants.filter { !$0.isLocal && $0.speaking == true }.map(\.id)), at: now)
         for person in value.participants where person.speaking == true {
@@ -2056,20 +2029,29 @@ import UniformTypeIdentifiers
         // A leaving meeting may still send until its engine stops: wait for that.
         guard !closed else { return await leave() }
         engine.setMicrophoneReadinessForRecovery(false)
-        guard await engine.setPhysicalInputPermitted(false, keepDeviceWarm: keepMicrophoneWarm()) else {
+        guard await engine.setPhysicalInputPermitted(false, keepDeviceWarm: SharedAudioEngine.enabledAtLaunch) else {
             // Stay the (muted) talk meeting and keep the ability to unmute here.
             _ = await engine.setPhysicalInputPermitted(true)
             ownsMicrophone = true; registerHeadset(); return false
         }
         return true
     }
-    /// Granting the permit starts no input; the next unmute activates it explicitly.
+    /// Granting the permit keeps any warm shared device active or prepares muted duplex input when connected.
     func assumeMicrophone() async {
         guard !closed, !ownsMicrophone else { return }
         ownsMicrophone = true
         _ = await engine.setPhysicalInputPermitted(true)
         guard !closed, ownsMicrophone else { return }
         registerHeadset(); updateMicrophoneRecoveryReadiness()
+        if microphonePreparationEligible, snapshot.phase == .connected {
+            let engine = engine
+            Task { @MainActor [weak self] in
+                guard let self, self.ownsMicrophone, !self.closed,
+                      self.snapshot.phase == .connected,
+                      self.microphonePreparationEligible else { return }
+                try? await engine.prepareMutedCaptureForAccessories()
+            }
+        }
     }
     private func registerHeadset() {
         if !headset.begin(onRequestedMute: { [weak self] muted in self?.setMicrophoneEnabled(!muted) }) {

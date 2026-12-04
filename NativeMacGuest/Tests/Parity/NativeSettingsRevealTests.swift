@@ -202,7 +202,7 @@ private struct SituationRevealFixtureView: View {
         XCTAssertTrue(window.firstResponder === native, "Enabling the prerequisite must preserve the focus the user is using")
     }
 
-    func testRealMicrophoneReadinessOpensAdvancedSectionAndFocusesPicker() async throws {
+    func testRealAudioProfileOpensAdvancedSectionAndFocusesPicker() async throws {
         let fixture = RevealFixture()
         let hosting = NSHostingView(rootView: DeviceRevealFixtureView(fixture: fixture))
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 640, height: 320),
@@ -216,15 +216,14 @@ private struct SituationRevealFixtureView: View {
         await settle(hosting)
         window.makeKey()
         XCTAssertTrue(window.isKeyWindow, "The fixture must receive native keyboard events")
-        fixture.target = "settings.mic-readiness"
+        fixture.target = "settings.audio-profile"
         await settle(hosting)
-        let picker = try XCTUnwrap(element(in: window, id: "settings.microphoneReadiness.control"), "Advanced audio must expand to show readiness")
-        let native = try XCTUnwrap(control(NSPopUpButton.self, in: hosting, id: "settings.microphoneReadiness.control"))
+        let picker = try XCTUnwrap(element(in: window, id: "settings.audio-profile"), "Advanced audio must expand to show audio profile")
+        let native = try XCTUnwrap(control(NSPopUpButton.self, in: hosting, id: "settings.audio-profile"))
         XCTAssertTrue(window.firstResponder === native)
-        XCTAssertEqual(native.accessibilityLabel(), L("Microphone readiness"))
-        XCTAssertEqual(native.itemTitles, NativeDesktopMediaReadinessMode.allCases.map(\.title))
-        XCTAssertEqual(native.titleOfSelectedItem, NativeDesktopJoinReadinessPolicy.current().microphone.title)
-        XCTAssertEqual(attribute(picker, kAXFocusedAttribute) as? Bool, true, "The real readiness picker must receive focus")
+        XCTAssertEqual(native.accessibilityLabel(), L("Audio profile"))
+        XCTAssertEqual(native.itemTitles, [L("Speech"), L("Music")])
+        XCTAssertEqual(attribute(picker, kAXFocusedAttribute) as? Bool, true, "The real audio profile picker must receive focus")
         let positionObject = try XCTUnwrap(attribute(picker, kAXPositionAttribute))
         XCTAssertEqual(CFGetTypeID(positionObject), AXValueGetTypeID())
         let position = positionObject as! AXValue

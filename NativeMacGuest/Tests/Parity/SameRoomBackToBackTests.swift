@@ -190,7 +190,7 @@ private final class SameRoomClockBox: @unchecked Sendable {
                 NativeDesktopMeetingModel(
                     destination: destination, name: name, title: title, quiet: quiet,
                     engine: SameRoomTestEngine(),
-                    joinReadiness: NativeDesktopJoinReadinessPolicy(microphone: .off, camera: .off),
+                    joinReadiness: NativeDesktopJoinReadinessPolicy(camera: .off),
                     power: joinTestPower())
             },
             attention: attention)
@@ -326,7 +326,7 @@ private final class SameRoomClockBox: @unchecked Sendable {
         let destination = try JoinDestination.verified(roomA, engine: .guest)
         let model = NativeDesktopMeetingModel(
             destination: destination, name: "Host", title: nil, quiet: false, engine: engine,
-            joinReadiness: .init(microphone: .off, camera: .off), power: joinTestPower())
+            joinReadiness: .init(camera: .off), power: joinTestPower())
 
         XCTAssertEqual(model.title, destination.roomIdentifier)
 

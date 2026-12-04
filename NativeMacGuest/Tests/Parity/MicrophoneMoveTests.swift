@@ -27,16 +27,13 @@ import XCTest
 
     // MARK: R1 — keeping the device warm
 
-    func testRelinquishKeepsTheDeviceWarmOnlyWhenChosen() async throws {
-        for warm in [false, true] {
-            let engine = VoiceTestEngine()
-            let model = try await meeting(engine)
-            model.keepMicrophoneWarm = { warm }
-            let released = await model.relinquishMicrophone(); XCTAssertTrue(released)
-            XCTAssertEqual(engine.events.last, "permit:false warm:\(warm)")
-            XCTAssertFalse(model.ownsMicrophone)
-            _ = await model.leave()
-        }
+    func testRelinquishKeepsTheDeviceWarmOnSharedEngine() async throws {
+        let engine = VoiceTestEngine()
+        let model = try await meeting(engine)
+        let released = await model.relinquishMicrophone(); XCTAssertTrue(released)
+        XCTAssertEqual(engine.events.last, "permit:false warm:\(SharedAudioEngine.enabledAtLaunch)")
+        XCTAssertFalse(model.ownsMicrophone)
+        _ = await model.leave()
     }
 
     /// A real audio owner (no microphone needed): a warm release mutes and
@@ -59,19 +56,17 @@ import XCTest
         XCTAssertTrue(owner.setMicrophoneGate(open: true))
     }
 
-    /// A listening meeting starts its device muted at join only when the warm
-    /// microphone is chosen; the talk meeting never takes this path.
-    func testListenerPrewarmsAtJoinOnlyWhenChosen() async throws {
-        for (warm, owns) in [(true, false), (false, false), (true, true)] {
+    /// A listening meeting does not prewarm on join (first-unmute warmth is kept via warm handover).
+    func testListenerDoesNotPrewarmAtJoin() async throws {
+        for owns in [false, true] {
             let engine = VoiceTestEngine()
             let model = NativeDesktopMeetingModel(destination: try .verified(URL(string: "https://example.test/calls/warm-\(UUID())")!, engine: .guest),
                                                   name: "Vitalii", title: "Warm", engine: engine)
-            model.keepMicrophoneWarm = { warm }
             model.configureForConcurrentJoin(ownsMicrophone: owns)
             try await model.connect()
-            for _ in 0..<50 where !engine.events.contains("prewarm") { try await Task.sleep(for: .milliseconds(10)) }
-            XCTAssertEqual(engine.events.contains("prewarm"), warm && !owns, "warm \(warm), owns \(owns)")
-            XCTAssertFalse(engine.events.contains("mic:true"), "Prewarming never unmutes")
+            try await Task.sleep(for: .milliseconds(50))
+            XCTAssertFalse(engine.events.contains("prewarm"))
+            XCTAssertFalse(engine.events.contains("mic:true"), "Join never unmutes")
             _ = await model.leave()
         }
     }
