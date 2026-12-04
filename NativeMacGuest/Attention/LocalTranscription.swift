@@ -54,6 +54,29 @@ enum ListenRecognizerModel: Equatable, Sendable {
     case sherpa(SherpaRecognizerModel)
     case coreMLGigaAM(CoreMLGigaAMModel)
     case coreMLGigaAMV4(CoreMLGigaAMV4Model)
+
+    var prefersNeuralEngine: Bool {
+        switch self {
+        case .sherpa: return false
+        case .coreMLGigaAM(let m): return m.computeUnits == .cpuAndNeuralEngine
+        case .coreMLGigaAMV4(let m): return m.computeUnits == .cpuAndNeuralEngine
+        }
+    }
+
+    func cpuFallbackModel() -> ListenRecognizerModel? {
+        switch self {
+        case .sherpa:
+            return nil
+        case .coreMLGigaAM(var m):
+            guard m.computeUnits == .cpuAndNeuralEngine else { return nil }
+            m.computeUnits = .cpuOnly
+            return .coreMLGigaAM(m)
+        case .coreMLGigaAMV4(var m):
+            guard m.computeUnits == .cpuAndNeuralEngine else { return nil }
+            m.computeUnits = .cpuOnly
+            return .coreMLGigaAMV4(m)
+        }
+    }
 }
 
 enum LocalSpeechRecognizerPhase: Equatable, Sendable {
@@ -66,6 +89,7 @@ struct LocalSpeechRecognizerRuntimeSnapshot: Equatable, Sendable {
     var model: ListenRecognizerModel?
     var phase: LocalSpeechRecognizerPhase = .unloaded
     var preparedModel: ListenRecognizerModel?
+    var usingFallback = false
     var users = 0
     var activeDecodes = 0
     var lastLoadSeconds: TimeInterval = 0
@@ -76,6 +100,7 @@ struct LocalSpeechRecognizerRuntimeSnapshot: Equatable, Sendable {
 /// queue; when more than `maxPendingSeconds` of speech waits, new speech is
 /// dropped and counted instead of falling ever further behind.
 final class LocalSpeechRecognizer: @unchecked Sendable {
+    typealias RecognizerLoader = @Sendable (ListenRecognizerModel) throws -> (([Float]) throws -> String)
     static let shared = LocalSpeechRecognizer(idleUnloadDelay: 30)
     static let maxPendingSeconds = 90.0
     enum DropReason: String, Sendable {
@@ -83,16 +108,23 @@ final class LocalSpeechRecognizer: @unchecked Sendable {
     }
     let runtime = CurrentValueSubject<LocalSpeechRecognizerRuntimeSnapshot, Never>(.init())
     private let idleUnloadDelay: TimeInterval
+    private let customLoader: RecognizerLoader?
     private let queue = DispatchQueue(label: "attention.listen.recognizer", qos: .utility, autoreleaseFrequency: .workItem)
+    private let prepareQueue = DispatchQueue(label: "attention.listen.prepare", qos: .utility, autoreleaseFrequency: .workItem)
     private let lock = NSLock()
     private var pending = 0.0
+    private var pendingJobs = 0
     private var recognizer: (([Float]) throws -> String)?
     private var loaded: ListenRecognizerModel?
+    private var loadedUsingFallback = false
     private var runtimeState = LocalSpeechRecognizerRuntimeSnapshot()
     private var pendingUnloadWork: DispatchWorkItem?
+    private var inFlightANEModel: ListenRecognizerModel?
+    private var inFlightANEGeneration: UUID?
 
-    init(idleUnloadDelay: TimeInterval = 0) {
+    init(idleUnloadDelay: TimeInterval = 0, loader: RecognizerLoader? = nil) {
         self.idleUnloadDelay = max(0, idleUnloadDelay)
+        self.customLoader = loader
     }
 
     /// Reports why audio could not be recognized, including bounded-queue overload.
@@ -100,12 +132,39 @@ final class LocalSpeechRecognizer: @unchecked Sendable {
         let seconds = Double(samples.count) / 16_000
         let admitted: Bool = { lock.lock(); defer { lock.unlock() }
             guard pending + seconds <= Self.maxPendingSeconds else { return false }
-            pending += seconds; return true }()
+            pending += seconds
+            pendingJobs += 1
+            return true }()
         guard admitted else { completion(nil, 0, .recognitionBacklog); return }
-        queue.async { [self] in
-            defer { lock.lock(); pending -= seconds; lock.unlock() }
-            let token = measurementTokenIfLoadNeeded(model)
-            guard load(model, measurementToken: token) else { completion(nil, 0, .modelUnavailable); return }
+        queue.async(qos: .userInitiated) { [self] in
+            defer {
+                var shouldScheduleUnload = false
+                lock.lock()
+                pending = max(0, pending - seconds)
+                pendingJobs = max(0, pendingJobs - 1)
+                if pendingJobs == 0 { pending = 0 }
+                shouldScheduleUnload = (users == 0 && pendingJobs == 0)
+                lock.unlock()
+                if shouldScheduleUnload && loaded != nil {
+                    scheduleIdleUnloadIfNoUsers()
+                }
+            }
+            if loaded != model || recognizer == nil {
+                if model.prefersNeuralEngine,
+                   let fallback = model.cpuFallbackModel(),
+                   startANESpecializationIfNeeded(model, qos: .userInitiated) {
+                    guard loadFallback(logicalModel: model, fallbackModel: fallback) else {
+                        completion(nil, 0, .modelUnavailable)
+                        return
+                    }
+                } else {
+                    let token = measurementTokenIfLoadNeeded(model)
+                    guard load(model, measurementToken: token) else {
+                        completion(nil, 0, .modelUnavailable)
+                        return
+                    }
+                }
+            }
             lock.lock()
             runtimeState.activeDecodes += 1
             let activeSnapshot = runtimeState
@@ -123,7 +182,9 @@ final class LocalSpeechRecognizer: @unchecked Sendable {
             do { text = try recognizer?(samples) } catch {
                 probeLog("local-transcription-decode-failed", ["error": String(describing: error)]); text = nil
             }
-            LocalModelMemoryTracker.shared.refine(.speech)
+            if !loadedUsingFallback {
+                LocalModelMemoryTracker.shared.refine(.speech)
+            }
             completion(text, ProcessInfo.processInfo.systemUptime - started, text == nil ? .decodeFailure : nil)
         }
     }
@@ -136,18 +197,24 @@ final class LocalSpeechRecognizer: @unchecked Sendable {
     /// Loads the model ahead of the first utterance (the Neural Engine model takes
     /// seconds to load; the first launch also compiles it).
     func prepare(_ model: ListenRecognizerModel) {
-        queue.async { [self] in _ = load(model, measurementToken: measurementTokenIfLoadNeeded(model)) }
+        queue.async(qos: .userInitiated) { [self] in _ = load(model, measurementToken: measurementTokenIfLoadNeeded(model)) }
     }
 
     /// Loads the model once, off every meeting's path, then frees it unless a meeting
     /// started transcribing meanwhile. The first Neural Engine load after launch takes
     /// about 12 s (beta 71 log); later loads in the same run take about 0.1 s, so the
     /// first meeting's transcript starts at once without the model holding memory idle.
-    func warmUp(_ model: ListenRecognizerModel) {
-        queue.async(qos: .background) { [self] in
+    /// Runs at `.utility` (not `.background`) so CoreML's E5 ANE AOT compiler is not
+    /// throttled to E-cores/PRIO_DARWIN_BG for several minutes, and so `.userInitiated`
+    /// meeting work can boost an in-flight warm-up or bypass it with a CPU fallback.
+    func warmUp(_ model: ListenRecognizerModel, qos: DispatchQoS = .utility) {
+        if model.prefersNeuralEngine, startANESpecializationIfNeeded(model, qos: qos) {
+            return
+        }
+        queue.async(qos: qos) { [self] in
             let started = ProcessInfo.processInfo.systemUptime
             guard load(model, measurementToken: measurementTokenIfLoadNeeded(model)) else { return }
-            lock.lock(); let idle = users == 0; lock.unlock()
+            lock.lock(); let idle = users == 0 && pendingJobs == 0; lock.unlock()
             probeLog("local-transcription-warmed", ["seconds": ProcessInfo.processInfo.systemUptime - started, "kept": !idle])
             if idle { unloadIfIdle() }
         }
@@ -162,7 +229,14 @@ final class LocalSpeechRecognizer: @unchecked Sendable {
         runtimeState.users = users
         lock.unlock()
         publishRuntime()
-        prepare(model)
+        if model.prefersNeuralEngine, startANESpecializationIfNeeded(model, qos: .userInitiated) {
+            return
+        }
+        queue.async(qos: .userInitiated) { [self] in
+            let stillActive = lock.withLock { users > 0 }
+            guard stillActive else { return }
+            _ = load(model, measurementToken: measurementTokenIfLoadNeeded(model))
+        }
     }
     /// A meeting stopped. When none transcribes, the model's memory is freed after the idle
     /// grace delay (so brief reconnects or short holds avoid CoreML reload churn).
@@ -170,16 +244,46 @@ final class LocalSpeechRecognizer: @unchecked Sendable {
         lock.lock()
         users = max(0, users - 1)
         runtimeState.users = users
-        let idle = users == 0
+        let idle = users == 0 && pendingJobs == 0
+        lock.unlock()
+        publishRuntime()
+        if idle {
+            scheduleIdleUnloadIfNoUsers()
+        }
+    }
+    var userCount: Int { lock.lock(); defer { lock.unlock() }; return users }
+
+    /// Frees the model's memory. Speech already queued finishes first; a later utterance reloads.
+    func unload() {
+        queue.async { [self] in
+            lock.lock(); let stillIdle = users == 0 && pendingJobs == 0; lock.unlock()
+            guard stillIdle else { return }
+            unloadIfIdle()
+        }
+    }
+    var isLoaded: Bool { queue.sync { loaded != nil } }
+    var runtimeSnapshot: LocalSpeechRecognizerRuntimeSnapshot { lock.lock(); defer { lock.unlock() }; return runtimeState }
+    func waitForIdleForTesting() {
+        prepareQueue.sync {}
+        queue.sync {}
+        queue.sync {}
+    }
+
+    private func scheduleIdleUnloadIfNoUsers() {
+        lock.lock()
+        guard users == 0 && pendingJobs == 0 else {
+            lock.unlock()
+            return
+        }
         pendingUnloadWork?.cancel()
         pendingUnloadWork = nil
         let delay = idleUnloadDelay
         var scheduledWork: DispatchWorkItem?
-        if idle, delay > 0 {
+        if delay > 0 {
             let work = DispatchWorkItem { [weak self] in
                 guard let self else { return }
                 self.lock.lock()
-                let stillIdle = self.users == 0
+                let stillIdle = self.users == 0 && self.pendingJobs == 0
                 if stillIdle {
                     self.pendingUnloadWork = nil
                 }
@@ -191,27 +295,12 @@ final class LocalSpeechRecognizer: @unchecked Sendable {
             scheduledWork = work
         }
         lock.unlock()
-        publishRuntime()
-        if idle {
-            if let scheduledWork {
-                queue.asyncAfter(deadline: .now() + delay, execute: scheduledWork)
-            } else {
-                unload()
-            }
+        if let scheduledWork {
+            queue.asyncAfter(deadline: .now() + delay, execute: scheduledWork)
+        } else {
+            unload()
         }
     }
-    var userCount: Int { lock.lock(); defer { lock.unlock() }; return users }
-
-    /// Frees the model's memory. Speech already queued finishes first; a later utterance reloads.
-    func unload() {
-        queue.async { [self] in
-            lock.lock(); let stillIdle = users == 0; lock.unlock()
-            guard stillIdle else { return }
-            unloadIfIdle()
-        }
-    }
-    var isLoaded: Bool { queue.sync { loaded != nil } }
-    var runtimeSnapshot: LocalSpeechRecognizerRuntimeSnapshot { lock.lock(); defer { lock.unlock() }; return runtimeState }
 
     private func measurementTokenIfLoadNeeded(_ model: ListenRecognizerModel) -> UUID? {
         lock.lock()
@@ -230,15 +319,24 @@ final class LocalSpeechRecognizer: @unchecked Sendable {
     }
 
     private func unloadIfIdle() {
+        lock.lock()
+        guard users == 0 && pendingJobs == 0 else {
+            lock.unlock()
+            return
+        }
+        pendingUnloadWork?.cancel()
+        pendingUnloadWork = nil
+        unloadCounter += 1
+        lock.unlock()
         let hadModel = loaded != nil
         if hadModel { probeLog("local-transcription-unloaded", [:]) }
-        lock.lock(); unloadCounter += 1; lock.unlock()
         updateRuntime { $0.phase = .unloading }
-        recognizer = nil; loaded = nil
+        recognizer = nil; loaded = nil; loadedUsingFallback = false
         LocalModelMemoryTracker.shared.clear(.speech)
         updateRuntime {
             $0.model = nil
             $0.phase = .unloaded
+            $0.usingFallback = false
             $0.lastLoadSeconds = 0
             $0.error = nil
         }
@@ -251,37 +349,206 @@ final class LocalSpeechRecognizer: @unchecked Sendable {
         runtime.send(snapshot)
     }
 
+    private func buildRecognizer(_ model: ListenRecognizerModel) throws -> (([Float]) throws -> String) {
+        if let customLoader {
+            return try customLoader(model)
+        }
+        switch model {
+        case .sherpa(let configuration):
+            let engine = try SherpaOfflineRecognizer(configuration)
+            return { engine.transcribe($0) }
+        case .coreMLGigaAM(let configuration):
+            let engine = try CoreMLGigaAMRecognizer(configuration)
+            return { try engine.transcribe($0) }
+        case .coreMLGigaAMV4(let configuration):
+            let engine = try CoreMLGigaAMV4Recognizer(configuration)
+            return { try engine.transcribe($0) }
+        }
+    }
+
+    private func startANESpecializationIfNeeded(_ model: ListenRecognizerModel, qos: DispatchQoS) -> Bool {
+        guard model.prefersNeuralEngine else { return false }
+        enum Decision {
+            case alreadyPrepared
+            case alreadyInFlight
+            case start(UUID, Bool, LocalSpeechRecognizerRuntimeSnapshot?)
+        }
+        let decision: Decision = lock.withLock {
+            if runtimeState.preparedModel == model {
+                return .alreadyPrepared
+            }
+            if inFlightANEModel == model {
+                return .alreadyInFlight
+            }
+            let gen = UUID()
+            inFlightANEModel = model
+            inFlightANEGeneration = gen
+            let alreadyLoaded = (runtimeState.phase == .loaded && runtimeState.model == model)
+            var snapshotToPublish: LocalSpeechRecognizerRuntimeSnapshot?
+            if !alreadyLoaded {
+                runtimeState.model = model
+                runtimeState.phase = .loading
+                runtimeState.usingFallback = false
+                runtimeState.lastLoadSeconds = 0
+                runtimeState.error = nil
+                snapshotToPublish = runtimeState
+            }
+            return .start(gen, alreadyLoaded, snapshotToPublish)
+        }
+        switch decision {
+        case .alreadyPrepared:
+            return false
+        case .alreadyInFlight:
+            if qos == .userInitiated {
+                prepareQueue.async(qos: .userInitiated) {}
+            }
+            return true
+        case .start(let gen, let skipMemoryBegin, let snapshot):
+            if let snapshot { runtime.send(snapshot) }
+            prepareQueue.async(qos: qos) { [self] in
+                let isCurrent = lock.withLock { inFlightANEGeneration == gen }
+                guard isCurrent else { return }
+                let measurementToken = skipMemoryBegin ? nil : LocalModelMemoryTracker.shared.begin(.speech)
+                probeLog("local-transcription-load-start", ["engine": model.engineName, "path": "ane"])
+                let started = ProcessInfo.processInfo.systemUptime
+                do {
+                    let engine = try buildRecognizer(model)
+                    let seconds = ProcessInfo.processInfo.systemUptime - started
+                    let stillCurrent = lock.withLock {
+                        guard inFlightANEGeneration == gen else { return false }
+                        inFlightANEModel = nil
+                        inFlightANEGeneration = nil
+                        runtimeState.preparedModel = model
+                        return true
+                    }
+                    guard stillCurrent else {
+                        if let measurementToken {
+                            LocalModelMemoryTracker.shared.complete(.speech, token: measurementToken, success: false)
+                        }
+                        return
+                    }
+                    queue.async(qos: .userInitiated) { [self] in
+                        let active = lock.withLock { users > 0 || pendingJobs > 0 }
+                        self.recognizer = engine
+                        self.loaded = model
+                        self.loadedUsingFallback = false
+                        updateRuntime {
+                            $0.model = model
+                            $0.phase = .loaded
+                            $0.preparedModel = model
+                            $0.usingFallback = false
+                            $0.lastLoadSeconds = seconds
+                            $0.error = nil
+                        }
+                        if let measurementToken {
+                            LocalModelMemoryTracker.shared.complete(.speech, token: measurementToken, success: true)
+                        }
+                        probeLog("local-transcription-loaded", ["engine": model.engineName, "seconds": seconds, "path": "ane"])
+                        if !active {
+                            probeLog("local-transcription-warmed", ["seconds": seconds, "kept": false])
+                            unloadIfIdle()
+                        }
+                    }
+                } catch {
+                    let message = String(describing: error)
+                    let stillCurrent = lock.withLock {
+                        guard inFlightANEGeneration == gen else { return false }
+                        inFlightANEModel = nil
+                        inFlightANEGeneration = nil
+                        return true
+                    }
+                    if let measurementToken {
+                        LocalModelMemoryTracker.shared.complete(.speech, token: measurementToken, success: false)
+                    }
+                    guard stillCurrent else { return }
+                    probeLog("local-transcription-load-failed", ["engine": model.engineName, "error": message, "path": "ane"])
+                    queue.async { [self] in
+                        if self.loaded == model && self.loadedUsingFallback && self.recognizer != nil {
+                            return
+                        }
+                        updateRuntime {
+                            $0.model = model
+                            $0.phase = .failed
+                            $0.usingFallback = false
+                            $0.lastLoadSeconds = 0
+                            $0.error = message
+                        }
+                    }
+                }
+            }
+            return true
+        }
+    }
+
+    /// On the queue. Loads a `.cpuOnly` fallback while ANE specialization is still compiling.
+    private func loadFallback(logicalModel: ListenRecognizerModel, fallbackModel: ListenRecognizerModel) -> Bool {
+        if loaded == logicalModel, recognizer != nil {
+            return true
+        }
+        recognizer = nil; loaded = nil; loadedUsingFallback = false
+        probeLog("local-transcription-load-start", ["engine": logicalModel.engineName, "path": "cpu-fallback"])
+        let started = ProcessInfo.processInfo.systemUptime
+        do {
+            let engine = try buildRecognizer(fallbackModel)
+            let seconds = ProcessInfo.processInfo.systemUptime - started
+            recognizer = engine
+            loaded = logicalModel
+            loadedUsingFallback = true
+            updateRuntime {
+                $0.model = logicalModel
+                $0.phase = .loaded
+                $0.usingFallback = true
+                $0.lastLoadSeconds = seconds
+                $0.error = nil
+            }
+            probeLog("local-transcription-loaded", ["engine": logicalModel.engineName, "seconds": seconds, "path": "cpu-fallback"])
+            return true
+        } catch {
+            let message = String(describing: error)
+            updateRuntime {
+                $0.model = logicalModel
+                $0.phase = .failed
+                $0.usingFallback = false
+                $0.lastLoadSeconds = 0
+                $0.error = message
+            }
+            probeLog("local-transcription-load-failed", ["engine": logicalModel.engineName, "error": message, "path": "cpu-fallback"])
+            return false
+        }
+    }
+
     /// On the queue. True when `model` is the loaded one.
     private func load(_ model: ListenRecognizerModel, measurementToken: UUID?) -> Bool {
         if loaded == model, recognizer != nil {
             updateRuntime {
                 $0.model = model
                 $0.phase = .loaded
+                $0.usingFallback = loadedUsingFallback
                 $0.lastLoadSeconds = 0
                 $0.error = nil
             }
             return true
         }
-        recognizer = nil; loaded = nil
+        recognizer = nil; loaded = nil; loadedUsingFallback = false
+        updateRuntime {
+            $0.model = model
+            $0.phase = .loading
+            $0.usingFallback = false
+            $0.lastLoadSeconds = 0
+            $0.error = nil
+        }
+        probeLog("local-transcription-load-start", ["engine": model.engineName])
         let started = ProcessInfo.processInfo.systemUptime
         do {
-            switch model {
-            case .sherpa(let configuration):
-                let engine = try SherpaOfflineRecognizer(configuration)
-                recognizer = { engine.transcribe($0) }
-            case .coreMLGigaAM(let configuration):
-                let engine = try CoreMLGigaAMRecognizer(configuration)
-                recognizer = { try engine.transcribe($0) }
-            case .coreMLGigaAMV4(let configuration):
-                let engine = try CoreMLGigaAMV4Recognizer(configuration)
-                recognizer = { try engine.transcribe($0) }
-            }
+            recognizer = try buildRecognizer(model)
             loaded = model
+            loadedUsingFallback = false
             let seconds = ProcessInfo.processInfo.systemUptime - started
             updateRuntime {
                 $0.model = model
                 $0.phase = .loaded
                 $0.preparedModel = model
+                $0.usingFallback = false
                 $0.lastLoadSeconds = seconds
                 $0.error = nil
             }
@@ -295,6 +562,7 @@ final class LocalSpeechRecognizer: @unchecked Sendable {
             updateRuntime {
                 $0.model = model
                 $0.phase = .failed
+                $0.usingFallback = false
                 $0.lastLoadSeconds = 0
                 $0.error = message
             }

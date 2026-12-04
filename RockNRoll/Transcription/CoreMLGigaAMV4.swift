@@ -152,7 +152,7 @@ final class CoreMLGigaAMV4Recognizer: @unchecked Sendable, IOSGigaAMTranscribing
             sharedIdleUnloadTasks.removeValue(forKey: key)
         }
         do {
-            return try await shared(directory: key)
+            return try await shared(directory: key, priority: .userInitiated)
         } catch {
             releaseShared(directory: key, idleUnloadDelay: .zero)
             throw error
@@ -178,7 +178,14 @@ final class CoreMLGigaAMV4Recognizer: @unchecked Sendable, IOSGigaAMTranscribing
         return sharedLock.withLock { sharedActiveLeaseCounts[key, default: 0] }
     }
 
-    static func shared(directory: URL) async throws -> CoreMLGigaAMV4Recognizer {
+    static func warmUp(directory: URL) {
+        let key = directory.standardizedFileURL
+        Task.detached(priority: .utility) {
+            _ = try? await CoreMLGigaAMV4Recognizer.shared(directory: key, priority: .utility)
+        }
+    }
+
+    static func shared(directory: URL, priority: TaskPriority = .userInitiated) async throws -> CoreMLGigaAMV4Recognizer {
         let key = directory.standardizedFileURL
         let token = UUID()
         let entry: (id: UUID, task: Task<CoreMLGigaAMV4Recognizer, Error>) = sharedLock.withLock {
@@ -194,7 +201,7 @@ final class CoreMLGigaAMV4Recognizer: @unchecked Sendable, IOSGigaAMTranscribing
             if let existingEntry = sharedInflight[key] {
                 return existingEntry
             }
-            let created = Task.detached(priority: .utility) {
+            let created = Task.detached(priority: priority) {
                 let recognizer = try CoreMLGigaAMV4Recognizer(directory: key)
                 sharedLock.withLock {
                     if sharedInflight[key]?.id == token {

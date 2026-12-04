@@ -551,15 +551,33 @@ import UIKit
         if let transcribeOverride {
             return await transcribeOverride(samples)
         }
-        if let gigaamDir = IOSListenModelStore.shared.installedGigaAMDirectoryIfReady(),
+        let store = IOSListenModelStore.shared
+        let backend = store.effectiveBackend()
+        if backend == .gigaamV4CoreMLInt8,
+           let dirV4 = store.installedGigaAMV4DirectoryIfReady(),
+           let recognizer = try? await CoreMLGigaAMV4Recognizer.acquireShared(directory: dirV4) {
+            defer { CoreMLGigaAMV4Recognizer.releaseShared(directory: dirV4) }
+            if let trimmed = await Self.transcribeWithGigaAM(recognizer, samples: samples) {
+                return trimmed
+            }
+        }
+        if backend != .appleSpeech,
+           let gigaamDir = store.installedGigaAMDirectoryIfReady(),
            let recognizer = try? await CoreMLGigaAMRecognizer.acquireShared(directory: gigaamDir) {
             defer { CoreMLGigaAMRecognizer.releaseShared(directory: gigaamDir) }
-            let trimmed = try? await Task.detached(priority: .userInitiated) {
-                try recognizer.transcribe(samples16k: samples)
-            }.value.trimmingCharacters(in: .whitespacesAndNewlines)
-            if let trimmed, !trimmed.isEmpty { return trimmed }
+            if let trimmed = await Self.transcribeWithGigaAM(recognizer, samples: samples) {
+                return trimmed
+            }
         }
         return await Self.transcribeWithAppleSpeech(samples)
+    }
+
+    private static func transcribeWithGigaAM(_ recognizer: any IOSGigaAMTranscribing, samples: [Float]) async -> String? {
+        let trimmed = try? await Task.detached(priority: .userInitiated) {
+            try recognizer.transcribe(samples16k: samples)
+        }.value.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let trimmed, !trimmed.isEmpty else { return nil }
+        return trimmed
     }
 
     private func installSharedObserverIfNeeded() {

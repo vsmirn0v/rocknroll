@@ -74,7 +74,7 @@ struct PinnedModelFile: Equatable {
 
 @MainActor
 final class IOSListenModelStore: ObservableObject {
-    static let shared = IOSListenModelStore()
+    static let shared = IOSListenModelStore(onGigaAMV4Installed: { CoreMLGigaAMV4Recognizer.warmUp(directory: $0) })
     static let defaultModel: IOSListenModel = .gigaamV4CoreMLInt8
 
     private enum Keys {
@@ -222,6 +222,7 @@ final class IOSListenModelStore: ObservableObject {
     private let modelsDirectory: URL
     private let preferences: UserDefaults
     private let downloader: FileDownloader
+    private let onGigaAMV4Installed: ((URL) -> Void)?
     private var downloadTask: Task<Void, Never>?
     private var downloadV4Task: Task<Void, Never>?
 
@@ -289,10 +290,12 @@ final class IOSListenModelStore: ObservableObject {
 
     init(modelsDirectory: URL? = nil,
          preferences: UserDefaults = .standard,
-         downloader: FileDownloader? = nil) {
+         downloader: FileDownloader? = nil,
+         onGigaAMV4Installed: ((URL) -> Void)? = nil) {
         self.modelsDirectory = modelsDirectory ?? Self.defaultModelsDirectory
         self.preferences = preferences
         self.downloader = downloader ?? Self.streamDownload
+        self.onGigaAMV4Installed = onGigaAMV4Installed
         self.isV4UpgradePromptDismissed = preferences.bool(forKey: Keys.v4PromptDismissed)
 
         let v4Installed = Self.hasAllFilesInstalled(Self.gigaamV4Files, in: self.modelsDirectory.appendingPathComponent("gigaam-v4-coreml-int8", isDirectory: true))
@@ -408,6 +411,7 @@ final class IOSListenModelStore: ObservableObject {
                 self.selectedModel = .gigaamV4CoreMLInt8
                 self.isV4UpgradePromptDismissed = true
                 self.preferences.set(true, forKey: Keys.v4PromptDismissed)
+                self.onGigaAMV4Installed?(self.gigaamV4Directory)
             } catch is CancellationError {
                 self.refreshInstallState()
             } catch {

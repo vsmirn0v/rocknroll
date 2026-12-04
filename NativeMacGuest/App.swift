@@ -385,11 +385,14 @@ private final class MainThreadHitchWatchdog: @unchecked Sendable {
                 await SharedAudioEngine.shared.waitForWork()
             }
             // An app or macOS update or cache eviction makes Core AI compile the cloned voice again; verify and heal in the background.
+            // Do not await voice maintenance before starting speech warm-up so multi-minute voice repair never starves ASR readiness.
             if UserDefaults.standard.string(forKey: AttentionStore.voiceEngineKey) == VoiceEngine.cloned.rawValue {
-                await VoiceCloneStore.shared.maintainAtLaunch()?.value
+                _ = VoiceCloneStore.shared.maintainAtLaunch()
             }
             let listen = ListenModelStore.shared
-            guard listen.ready, let model = listen.recognizerModel() else { return }
+            let pushToTalk = UserDefaults.standard.object(forKey: AttentionStore.pushToTalkKey) as? Bool ?? true
+            guard (listen.enabled || pushToTalk), listen.detectorConfigurationReady,
+                  let model = listen.recognizerModel() else { return }
             LocalSpeechRecognizer.shared.warmUp(model)
         }
         let mediaStartedAt = ProcessInfo.processInfo.systemUptime

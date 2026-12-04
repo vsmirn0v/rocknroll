@@ -1,5 +1,6 @@
 import AVFoundation
 import Combine
+import CoreML
 import CryptoKit
 import LiveKitWebRTC
 import XCTest
@@ -81,6 +82,21 @@ import XCTest
             try await Task.sleep(for: .milliseconds(25))
         }
         XCTAssertEqual(delayed.unloads, 1, "model unloads after grace window expires with zero users")
+    }
+
+    func testRecognizerPublishesLoadingPhaseDuringLoad() {
+        let recognizer = LocalSpeechRecognizer()
+        let missing = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("no-model-\(UUID().uuidString)")
+        let model = ListenRecognizerModel.coreMLGigaAM(.init(encoder: missing, decoder: missing, joint: missing, tokens: missing, cache: missing))
+        var phases: [LocalSpeechRecognizerPhase] = []
+        let cancellable = recognizer.runtime.sink { phases.append($0.phase) }
+        defer { cancellable.cancel() }
+
+        recognizer.prepare(model)
+        _ = recognizer.isLoaded   // drains the queue
+
+        XCTAssertTrue(phases.contains(.loading), "load must publish .loading while model preparation/compilation is in flight, saw: \(phases)")
+        XCTAssertEqual(phases.last, .failed)
     }
 
     func testSignedCatalogVerification() throws {
@@ -783,6 +799,218 @@ import XCTest
         XCTAssertFalse(freshStore.shouldPresentUpgradePromptOnBoot)
         freshStore.enabled = true
         XCTAssertTrue(freshStore.shouldPresentUpgradePromptOnBoot)
+    }
+
+    private func stubCoreMLV4Model(computeUnits: MLComputeUnits = .cpuAndNeuralEngine) -> ListenRecognizerModel {
+        let base = temporaryFolder()
+        return .coreMLGigaAMV4(.init(
+            encoder: base.appendingPathComponent("stage-00.mlpackage"),
+            runtime: base.appendingPathComponent("runtime.json"),
+            window: base.appendingPathComponent("window.f32"),
+            mel: base.appendingPathComponent("mel.f32"),
+            head: base.appendingPathComponent("e2e.f32"),
+            cache: base.appendingPathComponent("compiled"),
+            computeUnits: computeUnits
+        ))
+    }
+
+    func testTranscribeUsesCPUFallbackWhileANESpecializationRunsAndUpgradesWhenReady() async throws {
+        let aneStarted = expectation(description: "ANE warmUp started on prepareQueue")
+        let allowANEFinish = DispatchSemaphore(value: 0)
+        final class Counter: @unchecked Sendable {
+            private let lock = NSLock()
+            var aneLoads = 0
+            var cpuLoads = 0
+            func incANE() { lock.withLock { aneLoads += 1 } }
+            func incCPU() { lock.withLock { cpuLoads += 1 } }
+        }
+        let counts = Counter()
+        let model = stubCoreMLV4Model(computeUnits: .cpuAndNeuralEngine)
+        let recognizer = LocalSpeechRecognizer(idleUnloadDelay: 0) { requested in
+            switch requested {
+            case .coreMLGigaAMV4(let cfg) where cfg.computeUnits == .cpuOnly:
+                counts.incCPU()
+                return { _ in "cpu-fallback-text" }
+            case .coreMLGigaAMV4:
+                counts.incANE()
+                aneStarted.fulfill()
+                allowANEFinish.wait()
+                return { _ in "ane-text" }
+            default:
+                XCTFail("Unexpected model: \(requested)")
+                return { _ in "" }
+            }
+        }
+
+        recognizer.warmUp(model)
+        await fulfillment(of: [aneStarted], timeout: 2)
+        XCTAssertEqual(recognizer.runtimeSnapshot.phase, .loading)
+
+        recognizer.acquire(model)
+        let firstText: String? = await withCheckedContinuation { cont in
+            recognizer.transcribe([Float](repeating: 0.1, count: 1600), model: model) { text, _, _ in
+                cont.resume(returning: text)
+            }
+        }
+        XCTAssertEqual(firstText, "cpu-fallback-text", "Utterance during cold ANE compile must run immediately on CPU fallback")
+        XCTAssertTrue(recognizer.runtimeSnapshot.usingFallback)
+        XCTAssertEqual(counts.cpuLoads, 1)
+        XCTAssertEqual(counts.aneLoads, 1)
+
+        allowANEFinish.signal()
+        for _ in 0..<100 where recognizer.runtimeSnapshot.preparedModel != model {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertEqual(recognizer.runtimeSnapshot.preparedModel, model)
+        XCTAssertFalse(recognizer.runtimeSnapshot.usingFallback)
+
+        let secondText: String? = await withCheckedContinuation { cont in
+            recognizer.transcribe([Float](repeating: 0.1, count: 1600), model: model) { text, _, _ in
+                cont.resume(returning: text)
+            }
+        }
+        XCTAssertEqual(secondText, "ane-text", "Once ANE specialization finishes, subsequent utterances upgrade to ANE")
+        recognizer.release()
+        recognizer.waitForIdleForTesting()
+    }
+
+    func testWarmUpReleasesModelWhenIdle() {
+        final class Box: @unchecked Sendable {
+            private let lock = NSLock()
+            var loads = 0
+            func inc() { lock.withLock { loads += 1 } }
+        }
+        let box = Box()
+        let model = stubCoreMLV4Model(computeUnits: .cpuAndNeuralEngine)
+        let recognizer = LocalSpeechRecognizer(idleUnloadDelay: 0) { _ in
+            box.inc()
+            return { _ in "ok" }
+        }
+
+        recognizer.warmUp(model)
+        recognizer.waitForIdleForTesting()
+
+        XCTAssertEqual(box.loads, 1)
+        XCTAssertEqual(recognizer.runtimeSnapshot.preparedModel, model)
+        XCTAssertFalse(recognizer.isLoaded)
+        XCTAssertEqual(recognizer.runtimeSnapshot.phase, .unloaded)
+        XCTAssertEqual(recognizer.unloads, 1)
+    }
+
+    func testAcquireAndImmediateReleaseSkipsStaleReload() {
+        let queueBusy = DispatchSemaphore(value: 0)
+        let releaseQueue = DispatchSemaphore(value: 0)
+        final class Box: @unchecked Sendable {
+            private let lock = NSLock()
+            var targetLoads = 0
+            func incTarget() { lock.withLock { targetLoads += 1 } }
+        }
+        let box = Box()
+        let dir = temporaryFolder()
+        let blocker = ListenRecognizerModel.sherpa(.init(kind: .nemoCTC(model: dir.appendingPathComponent("b.onnx")),
+                                                         tokens: dir.appendingPathComponent("bt.txt"), featureDimension: 80, threads: 1))
+        let target = ListenRecognizerModel.sherpa(.init(kind: .nemoCTC(model: dir.appendingPathComponent("t.onnx")),
+                                                        tokens: dir.appendingPathComponent("tt.txt"), featureDimension: 80, threads: 1))
+        let recognizer = LocalSpeechRecognizer(idleUnloadDelay: 0) { model in
+            if model == blocker {
+                queueBusy.signal()
+                releaseQueue.wait()
+            } else if model == target {
+                box.incTarget()
+            }
+            return { _ in "ok" }
+        }
+
+        recognizer.prepare(blocker)
+        XCTAssertEqual(queueBusy.wait(timeout: .now() + 2), .success)
+        recognizer.acquire(target)
+        recognizer.release()
+        releaseQueue.signal()
+        recognizer.waitForIdleForTesting()
+
+        XCTAssertEqual(box.targetLoads, 0, "Immediate release before queued acquire load starts must skip loading target")
+        XCTAssertEqual(recognizer.userCount, 0)
+        XCTAssertFalse(recognizer.isLoaded)
+    }
+
+    func testTranscribeWithoutUsersUnloadsWhenIdle() async {
+        let model = stubCoreMLV4Model(computeUnits: .cpuOnly)
+        let recognizer = LocalSpeechRecognizer(idleUnloadDelay: 0) { _ in
+            { _ in "wake-cmd" }
+        }
+        let text: String? = await withCheckedContinuation { cont in
+            recognizer.transcribe([Float](repeating: 0.1, count: 1600), model: model) { text, _, _ in
+                cont.resume(returning: text)
+            }
+        }
+        recognizer.waitForIdleForTesting()
+        XCTAssertEqual(text, "wake-cmd")
+        XCTAssertFalse(recognizer.isLoaded, "Out-of-meeting transcribe must not permanently pin model memory when users == 0")
+        XCTAssertEqual(recognizer.unloads, 1)
+    }
+
+    func testListenModelStoreTriggersWarmUpOnEnableSelectAndInstall() async throws {
+        let source = temporaryFolder()
+        try FileManager.default.createDirectory(at: source, withIntermediateDirectories: true)
+        func file(_ name: String) throws -> ListenModelCatalog.File {
+            let url = source.appendingPathComponent(UUID().uuidString)
+            try Data(name.utf8).write(to: url)
+            return .init(name: name, size: Int64(name.utf8.count), url: url, sha256: try ListenModelStore.sha256(of: url))
+        }
+        let vad = ListenModelCatalog.Model(id: "silero-vad", role: "vad", title: "VAD", kind: "silero_vad",
+                                           featureDim: nil, languages: [], licence: "MIT", source: source,
+                                           files: [try file("vad.onnx")], config: ["model": "vad.onnx"])
+        let m1 = ListenModelCatalog.Model(id: "m1", role: "listen", title: "M1", kind: "nemo_ctc",
+                                          featureDim: 80, languages: ["ru"], licence: "MIT", source: source,
+                                          files: [try file("m1.onnx"), try file("t1.txt")], config: ["model": "m1.onnx", "tokens": "t1.txt"])
+        let m2 = ListenModelCatalog.Model(id: "m2", role: "listen", title: "M2", kind: "nemo_ctc",
+                                          featureDim: 80, languages: ["en"], licence: "MIT", source: source,
+                                          files: [try file("m2.onnx"), try file("t2.txt")], config: ["model": "m2.onnx", "tokens": "t2.txt"])
+
+        var warmed: [ListenRecognizerModel] = []
+        let root = temporaryFolder()
+        let defaults = UserDefaults(suiteName: "listen-warmup-\(UUID())")!
+        let store = ListenModelStore(catalog: .init(schemaVersion: 1, runtime: "r", models: [vad, m1, m2]),
+                                     root: root, defaults: defaults) { warmed.append($0) }
+        store.selectedID = m1.id
+        store.enabled = true
+        XCTAssertTrue(warmed.isEmpty, "Not installed yet")
+
+        // Install VAD + m1 -> install completion triggers warmUp.
+        store.download(m1)
+        for _ in 0..<200 where !store.state(m1).installed || !store.state(vad).installed {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        XCTAssertEqual(warmed.count, 1, "Install completion must trigger warmUp when store is enabled")
+
+        // Install m2 -> switching selectedID when enabled & installed triggers warmUp.
+        store.download(m2)
+        for _ in 0..<200 where !store.state(m2).installed {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        let afterM2Install = warmed.count
+        store.selectModel(m2)
+        XCTAssertEqual(warmed.count, afterM2Install + 1, "Selecting an installed model must trigger warmUp")
+
+        // Disabling then re-enabling triggers warmUp.
+        store.enabled = false
+        XCTAssertEqual(warmed.count, afterM2Install + 1)
+        store.enabled = true
+        XCTAssertEqual(warmed.count, afterM2Install + 2, "Enabling transcription with ready model must trigger warmUp")
+    }
+
+    func testFailedANESpecializationDoesNotMarkModelPrepared() {
+        enum TestError: Error { case boom }
+        let model = stubCoreMLV4Model(computeUnits: .cpuAndNeuralEngine)
+        let recognizer = LocalSpeechRecognizer(idleUnloadDelay: 0) { _ in
+            throw TestError.boom
+        }
+
+        recognizer.warmUp(model)
+        recognizer.waitForIdleForTesting()
+
+        XCTAssertNil(recognizer.runtimeSnapshot.preparedModel)
+        XCTAssertEqual(recognizer.runtimeSnapshot.phase, .failed)
     }
 }
 

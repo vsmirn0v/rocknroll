@@ -55,14 +55,33 @@ final class CoreMLGigaAMRecognizer {
         loadSeconds = ProcessInfo.processInfo.systemUptime - started
     }
 
+    private static let compileLock = NSLock()
+
     /// The compiled `.mlmodelc` for a package, compiled once and kept in `cache`.
     /// Rebuilt when the package's model file changes (size and date in the folder name).
     static func compiled(_ package: URL, cache: URL) throws -> URL {
+        try compileLock.withLock {
+            try compiledLocked(package, cache: cache, forceRebuild: false)
+        }
+    }
+
+    /// Removes any existing compiled `.mlmodelc` for `package` and compiles fresh under `compileLock`.
+    static func rebuildCompiled(_ package: URL, cache: URL) throws -> URL {
+        try compileLock.withLock {
+            try compiledLocked(package, cache: cache, forceRebuild: true)
+        }
+    }
+
+    private static func compiledLocked(_ package: URL, cache: URL, forceRebuild: Bool) throws -> URL {
         let spec = package.appendingPathComponent("Data/com.apple.CoreML/model.mlmodel")
         let attributes = try FileManager.default.attributesOfItem(atPath: spec.path)
         let stamp = "\((attributes[.size] as? Int64) ?? 0)-\(Int((attributes[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0))"
         let target = cache.appendingPathComponent("\(package.deletingPathExtension().lastPathComponent)-\(stamp).mlmodelc")
-        if FileManager.default.fileExists(atPath: target.path) { return target }
+        if forceRebuild {
+            try? FileManager.default.removeItem(at: target)
+        } else if FileManager.default.fileExists(atPath: target.path) {
+            return target
+        }
         try FileManager.default.createDirectory(at: cache, withIntermediateDirectories: true)
         let built = try MLModel.compileModel(at: package)
         let staging = cache.appendingPathComponent(UUID().uuidString)

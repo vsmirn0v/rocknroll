@@ -158,7 +158,7 @@ struct LocalModelStatusSnapshot: Equatable, Sendable {
     /// Explicit actions only; normal model lifecycle remains owned by consumers.
     func prepareSpeech() {
         guard let model = listenStore.recognizerModel() else { return }
-        speechRecognizer.prepare(model)
+        speechRecognizer.warmUp(model, qos: .userInitiated)
     }
 
     func retrySpeech() { prepareSpeech() }
@@ -397,17 +397,21 @@ struct LocalModelStatusSnapshot: Equatable, Sendable {
             readiness = .ready
         } else if prepared {
             readiness = .ready
-        } else if speechRuntime.phase == .loading {
+        } else if speechRuntime.phase == .loading, runtimeMatches || speechRuntime.model == nil {
             readiness = .loading
         } else {
             readiness = .preparationNeeded
         }
         let residency: LocalModelResidency
-        switch speechRuntime.phase {
-        case .loading: residency = .loading
-        case .loaded: residency = .loaded(active: speechRuntime.activeDecodes > 0)
-        case .unloading: residency = .unloading
-        case .unloaded, .failed: residency = .unloaded
+        if runtimeMatches || speechRuntime.model == nil {
+            switch speechRuntime.phase {
+            case .loading: residency = .loading
+            case .loaded: residency = .loaded(active: speechRuntime.activeDecodes > 0)
+            case .unloading: residency = .unloading
+            case .unloaded, .failed: residency = .unloaded
+            }
+        } else {
+            residency = .unloaded
         }
         let live: ModelMemoryEstimate?
         if case .loaded = residency {

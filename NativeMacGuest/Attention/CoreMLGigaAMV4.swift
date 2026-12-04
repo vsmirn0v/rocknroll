@@ -108,8 +108,7 @@ final class CoreMLGigaAMV4Recognizer {
         do {
             return try loadEncoder(at: compiledURL, preferredUnits: preferredUnits)
         } catch {
-            try? FileManager.default.removeItem(at: compiledURL)
-            let rebuilt = try CoreMLGigaAMRecognizer.compiled(package, cache: cache)
+            let rebuilt = try CoreMLGigaAMRecognizer.rebuildCompiled(package, cache: cache)
             return try loadEncoder(at: rebuilt, preferredUnits: preferredUnits)
         }
     }

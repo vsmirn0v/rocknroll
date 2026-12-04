@@ -125,7 +125,7 @@ struct ListenModelCatalog: Decodable, Equatable {
     static let previousDefaultModel = "gigaam-v3-e2e-rnnt-coreml"
     static let previousDefaultModels = ["gigaam-v3-e2e-rnnt-coreml", "gigaam-v3-rnnt-punct"]
     static let outdatedModelIDs: Set<String> = ["gigaam-v3-e2e-rnnt-coreml", "gigaam-v3-rnnt-punct", "gigaam-v3-e2e-ctc"]
-    static let shared = ListenModelStore()
+    static let shared = ListenModelStore(warmUpRecognizer: { LocalSpeechRecognizer.shared.warmUp($0) })
 
     let catalog: ListenModelCatalog
     let root: URL
@@ -139,14 +139,24 @@ struct ListenModelCatalog: Decodable, Equatable {
     private var configurationReadyCache: [String: [(path: String, directoryAllowed: Bool)]] = [:]
     /// Transient local-only measurements; never include these in diagnostics.
     @Published private(set) var storageFailures: [String: VoiceStorageSnapshot] = [:]
-    @Published var enabled: Bool { didSet { defaults.set(enabled, forKey: Self.enabledKey) } }
+    @Published var enabled: Bool {
+        didSet {
+            defaults.set(enabled, forKey: Self.enabledKey)
+            if enabled && !oldValue { warmUpSelectedIfReady() }
+        }
+    }
     /// Your own words join the transcript of the meeting that holds your microphone, while unmuted.
     @Published var includesMicrophone: Bool { didSet { defaults.set(includesMicrophone, forKey: Self.microphoneKey) } }
     /// Telemost and TrueConf meetings (one mixed stream; names come from the service's speaking signal).
     @Published var transcribesExternal: Bool { didSet { defaults.set(transcribesExternal, forKey: Self.externalKey) } }
     /// Rock jam sessions are mostly music, so they are transcribed only when chosen.
     @Published var transcribesRock: Bool { didSet { defaults.set(transcribesRock, forKey: Self.rockKey) } }
-    @Published var selectedID: String { didSet { defaults.set(selectedID, forKey: Self.modelKey) } }
+    @Published var selectedID: String {
+        didSet {
+            defaults.set(selectedID, forKey: Self.modelKey)
+            if selectedID != oldValue { warmUpSelectedIfReady() }
+        }
+    }
     /// An explicit model change is retained across relaunch, but never starts a
     /// download until the user asks again. The current choice stays active.
     @Published private(set) var pendingID: String? {
@@ -159,18 +169,22 @@ struct ListenModelCatalog: Decodable, Equatable {
     @Published private(set) var upgradePromptDismissed: Bool = false
     private let defaults: UserDefaults
     private let recognizerUserCount: () -> Int
+    private let warmUpRecognizer: ((ListenRecognizerModel) -> Void)?
+    private var finishedInit = false
     private var recognizerObservation: AnyCancellable?
     private var downloads: [String: Task<Void, Never>] = [:]
     private var downloadAttempts: [String: UUID] = [:]
 
     init(catalog: ListenModelCatalog = .current, root: URL? = nil, defaults: UserDefaults = .standard,
          recognizerUserCount: @escaping () -> Int = { LocalSpeechRecognizer.shared.userCount },
-         recognizerUserChanges: AnyPublisher<Int, Never>? = nil) {
+         recognizerUserChanges: AnyPublisher<Int, Never>? = nil,
+         warmUpRecognizer: ((ListenRecognizerModel) -> Void)? = nil) {
         self.catalog = catalog
         self.root = root ?? (FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first ??
             FileManager.default.temporaryDirectory).appendingPathComponent("Models", isDirectory: true)
         self.defaults = defaults
         self.recognizerUserCount = recognizerUserCount
+        self.warmUpRecognizer = warmUpRecognizer
         activeRecognizerUsers = recognizerUserCount()
         enabled = defaults.bool(forKey: Self.enabledKey)
         includesMicrophone = defaults.object(forKey: Self.microphoneKey) as? Bool ?? true
@@ -196,6 +210,12 @@ struct ListenModelCatalog: Decodable, Equatable {
             if self.activeRecognizerUsers != users { self.activeRecognizerUsers = users }
             if users == 0 { self.finishPendingSelectionIfReady() }
         }
+        finishedInit = true
+    }
+
+    private func warmUpSelectedIfReady() {
+        guard finishedInit, ready, let model = recognizerModel() else { return }
+        warmUpRecognizer?(model)
     }
 
     var selected: ListenModelCatalog.Model? { catalog.model(selectedID) }
@@ -407,6 +427,7 @@ struct ListenModelCatalog: Decodable, Equatable {
             states[model.id] = .installed
             storageFailures[model.id] = nil
             finishPendingSelectionIfReady()
+            warmUpSelectedIfReady()
             probeLog("listen-model-installed", ["model": model.id, "bytes": model.size])
         } catch is CancellationError {
             guard downloadAttempts[model.id] == attempt else { return }

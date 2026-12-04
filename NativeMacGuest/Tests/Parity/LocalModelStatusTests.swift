@@ -513,4 +513,49 @@ import XCTest
         }
         XCTAssertGreaterThan(changes, afterVoiceEngine, "pushToTalk change must update LocalModelStatusStore")
     }
+
+    func testLoadingPhaseMapsToLoadingBeforePreparedAndReadyAfterPrepared() throws {
+        let (listen, runtimeModel) = speechFixtures()
+        let (_, voice) = try voiceFixtures()
+        let store = statusStore(listen: listen, voice: voice, attention: attentionStore())
+
+        store.refreshForTesting(asr: .init(model: runtimeModel, phase: .loading, preparedModel: nil))
+        XCTAssertEqual(store.speechStatus.readiness, .loading)
+        XCTAssertEqual(store.speechStatus.residency, .loading)
+
+        store.refreshForTesting(asr: .init(model: runtimeModel, phase: .loading, preparedModel: runtimeModel))
+        XCTAssertEqual(store.speechStatus.readiness, .ready)
+        XCTAssertEqual(store.speechStatus.residency, .loading)
+    }
+
+    func testLoadingPhaseForDifferentModelDoesNotMarkSelectedModelLoading() throws {
+        let (listen, runtimeModel) = speechFixtures()
+        let (_, voice) = try voiceFixtures()
+        let store = statusStore(listen: listen, voice: voice, attention: attentionStore())
+        let otherModel = ListenRecognizerModel.sherpa(.init(
+            kind: .nemoCTC(model: folder.appendingPathComponent("other.onnx")),
+            tokens: folder.appendingPathComponent("other-tokens.txt"),
+            featureDimension: 80,
+            threads: 1
+        ))
+        XCTAssertNotEqual(otherModel, runtimeModel)
+
+        store.refreshForTesting(asr: .init(model: otherModel, phase: .loading, preparedModel: nil))
+        XCTAssertEqual(store.speechStatus.readiness, .preparationNeeded)
+        XCTAssertEqual(store.speechStatus.residency, .unloaded)
+    }
+
+    func testPrepareSpeechWarmsWithoutPinningModelWhenIdle() throws {
+        let (listen, _) = speechFixtures(kind: ListenModelStore.coreMLGigaAMKind)
+        let (_, voice) = try voiceFixtures()
+        let recognizer = LocalSpeechRecognizer(idleUnloadDelay: 0) { _ in { _ in "ok" } }
+        let store = statusStore(listen: listen, voice: voice, attention: attentionStore(), asr: recognizer)
+
+        store.prepareSpeech()
+        recognizer.waitForIdleForTesting()
+
+        XCTAssertEqual(recognizer.runtimeSnapshot.preparedModel, listen.recognizerModel())
+        XCTAssertFalse(recognizer.isLoaded)
+        XCTAssertEqual(recognizer.unloads, 1)
+    }
 }
