@@ -2,6 +2,18 @@
   "schemaVersion": 1,
   "mac": [
     {
+      "build": 187,
+      "version": "0.3.0",
+      "channel": "beta",
+      "date": "2026-12-04",
+      "commit": "f0a7f0ad",
+      "items": [
+        "Show a waiting indicator until screen-share frames render on Mac and iOS, support 5K/6K software-decoded screen shares, and add release video reception diagnostics.",
+        "Fix H.264 screen-share VideoToolbox freeze and WebRTC MainActor deadlocks",
+        "Publish Mac beta 0.3.0 (186)"
+      ]
+    },
+    {
       "build": 186,
       "version": "0.3.0",
       "channel": "beta",
