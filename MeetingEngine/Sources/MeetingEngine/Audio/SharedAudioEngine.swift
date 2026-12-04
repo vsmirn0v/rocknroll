@@ -282,8 +282,14 @@ public enum SharedAudioEngineError: LocalizedError, Equatable {
     // rather than tearing down `AVAudioEngine` on a muted timer: on macOS CoreAudio VPIO, toggling
     // input availability takes ~1.8 s and interrupts playout, and on iOS CallKit owns background
     // session continuity. Explicit `mutedInputHold` remains injectable for deterministic tests.
+    // On macOS, bypass VPIO DSP in place while muted so the warm graph stays ready for < 100 ms
+    // unmutes without burning uplink DSP CPU.
     public nonisolated static let defaultLiveMutedInputHold: Duration? = nil
+#if os(macOS)
+    private nonisolated static let defaultBypassVoiceProcessingWhenMuted = true
+#else
     private nonisolated static let defaultBypassVoiceProcessingWhenMuted = false
+#endif
 
     /// The app's engine: one non-exclusive `GuestSystemAudio` owner whose factory
     /// LiveKit adopts up front when `installIntoLiveKitOnCreate` is true.

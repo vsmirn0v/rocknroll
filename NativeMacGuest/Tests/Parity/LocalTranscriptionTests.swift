@@ -464,6 +464,7 @@ import XCTest
         func buffer(_ frames: Int) throws -> AVAudioPCMBuffer {
             let buffer = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(frames)))
             buffer.frameLength = buffer.frameCapacity
+            buffer.floatChannelData?[0][0] = 0.5
             return buffer
         }
         let frame = try buffer(160)
@@ -1011,6 +1012,45 @@ import XCTest
 
         XCTAssertNil(recognizer.runtimeSnapshot.preparedModel)
         XCTAssertEqual(recognizer.runtimeSnapshot.phase, .failed)
+    }
+
+    func testMeetingTranscriberShortCircuitsInactiveSilentInt16BuffersWithoutCopying() throws {
+        let worker = DispatchQueue(label: "test.transcription.silence-shortcircuit")
+        let transcriber = MeetingTranscriber(model: unavailableSpeechModel, vadModel: temporaryFolder(), queue: worker) { _ in }
+        var sinks: [MeetingAudioSink] = []
+        let source = MeetingAudioSource(id: "remote-1", participantIdentity: "remote-1",
+            attach: { sinks.append($0) }, detach: { _ in })
+        transcriber.update([source])
+        let sink = try XCTUnwrap(sinks.first)
+
+        let int16Format = try XCTUnwrap(AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: 16_000, channels: 1, interleaved: true))
+        let silent = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: int16Format, frameCapacity: 160))
+        silent.frameLength = 160
+        if let ptr = silent.int16ChannelData?[0] {
+            for i in 0..<160 { ptr[i] = 0 }
+        }
+        XCTAssertFalse(MeetingTranscriber.hasAudibleSignal(silent))
+
+        // Block the worker queue to prove silent buffers on inactive tracks return before
+        // taking budget or dispatching to `worker`.
+        let release = DispatchSemaphore(value: 0)
+        worker.async { XCTAssertEqual(release.wait(timeout: .now() + 10), .success) }
+        for _ in 0..<(MeetingTranscriber.maxPendingBuffers * 2) {
+            sink.render(pcmBuffer: silent)
+        }
+        // Audible buffer with Int16.min in the tail (> multiple of 8) must still detect signal and pass gate.
+        let audible = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: int16Format, frameCapacity: 11))
+        audible.frameLength = 11
+        let audiblePtr = try XCTUnwrap(audible.int16ChannelData?[0])
+        for i in 0..<10 { audiblePtr[i] = 0 }
+        audiblePtr[10] = Int16.min
+        XCTAssertTrue(MeetingTranscriber.hasAudibleSignal(audible))
+        sink.render(pcmBuffer: audible)
+
+        release.signal()
+        transcriber.waitForTesting()
+        let summary = transcriber.currentSummary
+        XCTAssertEqual(summary.droppedSeconds, 0, "Silent buffers on inactive tracks must short-circuit before backlog accounting")
     }
 }
 

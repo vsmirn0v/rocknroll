@@ -769,8 +769,9 @@ public final class NativeGuestEngine {
             let update = payload["update"] as? [String: Any] ?? [:]
             try await updateParticipants(update["participants"] as? [[String: Any]] ?? [])
         case "rtc:speakers:changed":
-            meetingFeatures.updateSpeakers((payload["speakersChanged"] as? [String: Any])?["speakers"] as? [[String: Any]] ?? [])
-            emitMeetingChange()
+            if meetingFeatures.updateSpeakers((payload["speakersChanged"] as? [String: Any])?["speakers"] as? [[String: Any]] ?? []) {
+                emitMeetingChange()
+            }
         case "rtc:offer":
             guard let description = payload["description"] as? [String: Any], let subscriber else { throw GuestEngineError.malformed }
             let answer = try await subscriber.answer(description)
@@ -2173,6 +2174,15 @@ public final class NativeGuestEngine {
             if cameraPublication { try await startCameraIfNeeded() }
             else { try publisher.startPattern() }
             guard localMuteIntent[video] == false, !outputSuppressed else { return }
+        }
+        var preparedUnmuteVPIO = false
+        defer {
+            if preparedUnmuteVPIO { systemAudio?.setUnmuteVoiceProcessingPrepared(false) }
+        }
+        if !video && !muted && serverMute[sid] != false, let systemAudio {
+            // Un-bypass VPIO DSP while awaiting the SFU ack so AEC is ready when the mixer opens.
+            systemAudio.setUnmuteVoiceProcessingPrepared(true)
+            preparedUnmuteVPIO = true
         }
         if serverMute[sid] != muted {
             let completion = GuestCompletion<Void>()

@@ -60,13 +60,28 @@ final class GuestPCMMeter: NSObject, LKRTCAudioRenderer, @unchecked Sendable {
                 }
             case .pcmFormatInt16:
                 let count = min(expected, Int(buffer.mDataByteSize) / MemoryLayout<Int16>.size)
+                guard count > 0 else { continue }
                 let ptr = data.assumingMemoryBound(to: Int16.self)
-                var intEnergy: Double = 0
-                for index in 0..<count {
-                    let v = Double(ptr[index])
-                    intEnergy += v * v
+                var intEnergy: Int64 = 0
+                var i = 0
+                while i + 8 <= count {
+                    let vec = UnsafeRawPointer(ptr.advanced(by: i)).loadUnaligned(as: SIMD8<Int16>.self)
+                    if vec != .zero {
+                        let lo = SIMD4<Int32>(Int32(vec[0]), Int32(vec[1]), Int32(vec[2]), Int32(vec[3]))
+                        let hi = SIMD4<Int32>(Int32(vec[4]), Int32(vec[5]), Int32(vec[6]), Int32(vec[7]))
+                        let sqLo = lo &* lo
+                        let sqHi = hi &* hi
+                        intEnergy += Int64(sqLo[0]) + Int64(sqLo[1]) + Int64(sqLo[2]) + Int64(sqLo[3])
+                            + Int64(sqHi[0]) + Int64(sqHi[1]) + Int64(sqHi[2]) + Int64(sqHi[3])
+                    }
+                    i += 8
                 }
-                energy += intEnergy / (32768.0 * 32768.0)
+                while i < count {
+                    let v = Int64(ptr[i])
+                    intEnergy += v * v
+                    i += 1
+                }
+                energy += Double(intEnergy) / (32768.0 * 32768.0)
                 samples += count
             case .pcmFormatInt32:
                 let count = min(expected, Int(buffer.mDataByteSize) / MemoryLayout<Int32>.size)
@@ -461,6 +476,7 @@ public final class GuestSystemAudio: NSObject, LKRTCAudioDeviceModuleDelegate, @
     private let sharedInputOutputDependency: Bool
     private let bypassVoiceProcessingWhenMuted: Bool
     private var keepVoiceProcessingWhenMuted = false
+    private var unmuteVoiceProcessingPrepared = false
     private var testingVoiceProcessingBypassOverride: Bool?
     private let sharedPlayoutGate: GuestSharedPlayoutGate
     public let profile: GuestAudioProfile
@@ -1339,11 +1355,34 @@ public final class GuestSystemAudio: NSObject, LKRTCAudioDeviceModuleDelegate, @
         }
     }
 
+#if DEBUG
+    var unmuteVoiceProcessingPreparedForTesting: Bool { locked { unmuteVoiceProcessingPrepared } }
+#endif
+
+    public func setUnmuteVoiceProcessingPrepared(_ prepared: Bool) {
+        let changed = locked {
+            guard unmuteVoiceProcessingPrepared != prepared else { return false }
+            unmuteVoiceProcessingPrepared = prepared
+            return true
+        }
+        guard changed, bypassVoiceProcessingWhenMuted else { return }
+        audioQueue.async {
+            guard !self.closed, let module = self.currentModule else { return }
+            self.locked { self.operationDepth += 1 }
+            GuestAudioEngineGate.shared.run(for: ObjectIdentifier(self)) {
+                self.syncMutedVoiceProcessingBypass(module, muted: module.isMicrophoneMuted)
+                self.readSnapshot(module)
+            }
+            self.locked { self.operationDepth -= 1 }
+        }
+    }
+
     private func syncMutedVoiceProcessingBypass(_ module: LKRTCAudioDeviceModule, muted: Bool) {
         let state = locked {
             (
                 requested: cached["voiceProcessingRequested"] as? Bool == true,
                 keepWhenMuted: keepVoiceProcessingWhenMuted,
+                unmutePrepared: unmuteVoiceProcessingPrepared,
                 testingOverride: testingVoiceProcessingBypassOverride
             )
         }
@@ -1351,7 +1390,7 @@ public final class GuestSystemAudio: NSObject, LKRTCAudioDeviceModuleDelegate, @
               !manualRenderingMode,
               state.requested,
               state.testingOverride == nil else { return }
-        let shouldBypass = muted && !state.keepWhenMuted
+        let shouldBypass = muted && !state.keepWhenMuted && !state.unmutePrepared
         let activeMismatch = !shouldBypass && module.platformAudioProcessingState.isVoiceProcessingBypassedActive
         if module.isVoiceProcessingBypassed != shouldBypass || activeMismatch {
             nativeCall(shouldBypass ? "bypass-vpio-muted" : "restore-vpio-unmuted") {
@@ -1601,6 +1640,7 @@ public final class GuestSystemAudio: NSObject, LKRTCAudioDeviceModuleDelegate, @
     /// The sender track is suppressed synchronously by the engine as well.
     public func suppressMicrophone() {
         setWatchdogInputUnmuted(false)
+        locked { unmuteVoiceProcessingPrepared = false }
         audioQueue.async {
             guard !self.closed, let module = self.currentModule else { return }
             self.locked { self.operationDepth += 1 }
@@ -1617,7 +1657,10 @@ public final class GuestSystemAudio: NSObject, LKRTCAudioDeviceModuleDelegate, @
 
     /// Only opted-in capture remains available while muted. InputMixer avoids restarting playout.
     public func setMicrophoneMuted(_ muted: Bool, timeout: TimeInterval = 2) async -> Bool {
-        if muted { setWatchdogInputUnmuted(false) }
+        if muted {
+            setWatchdogInputUnmuted(false)
+            locked { unmuteVoiceProcessingPrepared = false }
+        }
         // Re-activating released input first initializes the voice-processing unit again.
         let reactivates = !muted && snapshot["deferredActivation"] as? Bool == true
         return await perform("microphone-mute", timeout: reactivates ? max(timeout, 8) : timeout) {
@@ -1677,9 +1720,11 @@ public final class GuestSystemAudio: NSObject, LKRTCAudioDeviceModuleDelegate, @
                 self.inputPermitted = true; self.update(["inputPermitted": true, "inputKeptWarm": false]); return true
             }
             if keepWarm {
+                self.locked { self.unmuteVoiceProcessingPrepared = false }
                 self.inputPermitted = false
                 self.update(["microphoneMutedRequested": true])
                 let muted = self.nativeCall("set-microphone-muted", { module.setMicrophoneMuted(true) }) == 0
+                if muted && module.isMicrophoneMuted { self.syncMutedVoiceProcessingBypass(module, muted: true) }
                 self.update(["inputPermitted": false, "inputKeptWarm": true])
                 self.readSnapshot(module)
                 return muted && module.isMicrophoneMuted

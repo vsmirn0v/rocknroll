@@ -116,6 +116,10 @@ import LiveKitWebRTC
         }
         return await attachment.setMuted(false)
     }
+    func setUnmuteVoiceProcessingPrepared(_ prepared: Bool) {
+        guard !prepared || attachment.isTalk else { return }
+        owner.setUnmuteVoiceProcessingPrepared(prepared)
+    }
     func suppressMicrophone() { attachment.suppress() }
     func setInputPermitted(_ permitted: Bool, keepWarm: Bool, timeout: TimeInterval) async -> Bool {
         if permitted { return await attachment.assumeTalk() }

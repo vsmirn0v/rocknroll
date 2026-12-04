@@ -2631,4 +2631,30 @@ private final class DesktopActivitySpy: NSUserActivity {
         sink.stop()
         XCTAssertNil(sink.takePreparedForPoster())
     }
+
+    func testFloatingReactionsAppearImmediatelyFirstThenCoalesceBurst() async throws {
+        let engine = DesktopTestEngine()
+        let model = try model(engine)
+        try await model.connect()
+        var features = GuestMeetingSnapshot()
+        features.permissions.canSendReaction = true
+        model.receiveFeaturesForTesting(features)
+
+        // First reaction floats immediately.
+        let r0 = GuestMeetingReactionEvent(id: UUID(), participantID: "p1", participantName: "Anna", reaction: .heart, receivedAt: Date())
+        features.reactions = [r0]
+        model.receiveFeaturesForTesting(features)
+        XCTAssertEqual(model.floatingReactions.count, 1)
+
+        // Rapid burst within 100ms buffers instead of publishing on every reaction.
+        for i in 1...6 {
+            features.reactions.append(GuestMeetingReactionEvent(id: UUID(), participantID: "p\(i)", participantName: "User \(i)", reaction: .fire, receivedAt: Date()))
+        }
+        model.receiveFeaturesForTesting(features)
+        XCTAssertEqual(model.floatingReactions.count, 1, "Burst reactions should coalesce during the 100ms window")
+
+        try await spin { model.floatingReactions.count == 4 }
+        XCTAssertEqual(model.floatingReactions.last?.displayName, "User 6")
+        _ = await model.leave()
+    }
 }

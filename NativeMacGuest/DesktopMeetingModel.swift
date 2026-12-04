@@ -1173,6 +1173,9 @@ import UniformTypeIdentifiers
     private var subscriptions = Set<AnyCancellable>()
     private var receivedReactions = Set<UUID>()
     private var reactionExpiry: Task<Void, Never>?
+    private var reactionBurstFlush: Task<Void, Never>?
+    private var pendingFloatingReactions: [MeetingReactionEvent] = []
+    private var lastReactionFloatUptime: TimeInterval = -.infinity
     private let reactionObserver = CameraReactionObserver()
     private var reactionDeviceLookup: Task<Void, Never>?
     private var reactionSourceKey: String?
@@ -2577,7 +2580,30 @@ import UniformTypeIdentifiers
         if let approvedID { approvedWorkspaceReactionTasks[approvedID] = task }
     }
     private func floatReaction(_ event: MeetingReactionEvent) {
-        floatingReactions.append(event); if floatingReactions.count > 4 { floatingReactions.removeFirst() }
+        let now = ProcessInfo.processInfo.systemUptime
+        if reactionBurstFlush == nil && now - lastReactionFloatUptime >= 0.1 {
+            lastReactionFloatUptime = now
+            appendFloatingReactions([event])
+            return
+        }
+        pendingFloatingReactions.append(event)
+        if pendingFloatingReactions.count > 4 { pendingFloatingReactions.removeFirst() }
+        guard reactionBurstFlush == nil else { return }
+        reactionBurstFlush = Task { [weak self] in
+            do { try await Task.sleep(for: .milliseconds(100)) } catch { return }
+            guard let self, !self.closed else { return }
+            self.reactionBurstFlush = nil
+            let batch = self.pendingFloatingReactions
+            self.pendingFloatingReactions = []
+            guard !batch.isEmpty else { return }
+            self.lastReactionFloatUptime = ProcessInfo.processInfo.systemUptime
+            self.appendFloatingReactions(batch)
+        }
+    }
+    private func appendFloatingReactions(_ batch: [MeetingReactionEvent]) {
+        var next = floatingReactions + batch
+        if next.count > 4 { next.removeFirst(next.count - 4) }
+        floatingReactions = next
         reactionExpiry?.cancel()
         reactionExpiry = Task { [weak self] in
             do { try await Task.sleep(for: .seconds(4)) } catch { return }
@@ -2745,6 +2771,7 @@ import UniformTypeIdentifiers
             _ = try? await self.holdTask?.value; await self.demandTask?.value
             self.reactionDeviceLookup?.cancel(); self.reactionObserver.stop()
             self.reactionExpiry?.cancel()
+            self.reactionBurstFlush?.cancel(); self.reactionBurstFlush = nil; self.pendingFloatingReactions = []
             let previewsStopped = await NativeDesktopDeviceModel.stopPrivatePreview()
             let presenterStopped = await self.captureCoordinator.closePresenter()
             let shareStopped = await self.stopSharing()

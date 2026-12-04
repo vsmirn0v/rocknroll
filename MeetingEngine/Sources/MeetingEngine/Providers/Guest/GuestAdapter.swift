@@ -31,6 +31,8 @@ public enum NativeDesktopGuestError: LocalizedError {
 
     private(set) var featureError: String?
     private(set) var snapshot = NativeDesktopExternalSnapshot()
+    private var lastPublishedSnapshot: NativeDesktopExternalSnapshot?
+    private var lastPublishedSessionSnapshot: MeetingSessionSnapshot?
     private(set) var incomingVideo: [NativeDesktopExternalVideo] = []
     private(set) var guestSnapshot = GuestMeetingSnapshot()
     private(set) var currentNativeEngine: NativeGuestEngine?
@@ -864,8 +866,15 @@ public enum NativeDesktopGuestError: LocalizedError {
     }
 
     private func emit() {
-        onState?(snapshot)
-        onSessionSnapshot?(sessionSnapshot)
+        if lastPublishedSnapshot != snapshot {
+            lastPublishedSnapshot = snapshot
+            onState?(snapshot)
+        }
+        let nextSession = sessionSnapshot
+        if lastPublishedSessionSnapshot != nextSession {
+            lastPublishedSessionSnapshot = nextSession
+            onSessionSnapshot?(nextSession)
+        }
     }
 
     private func cancelHistory() {

@@ -625,6 +625,9 @@ final class MeetingTranscriber: @unchecked Sendable {
     private var discardQueuedAudio = false
     private var localCapture = false
     private var localMicOnly = false
+    private var activeTrackIDs: Set<String> = []
+    private var hasSpeakers = false
+    private var lastSilentSweepScheduleUptime: TimeInterval = 0
     private var microphoneGeneration = 0
     private var pendingBuffers = 0
     private var pendingBytes = 0
@@ -653,7 +656,12 @@ final class MeetingTranscriber: @unchecked Sendable {
     }
 
     @MainActor func setLocalMicrophoneOnly(_ enabled: Bool) {
-        ingressLock.withLock { localMicOnly = enabled }
+        ingressLock.withLock {
+            localMicOnly = enabled
+            if enabled {
+                activeTrackIDs = activeTrackIDs.filter { $0 == Self.localTrackID }
+            }
+        }
         if enabled {
             queue.async { [self] in
                 for id in Array(speakers.keys) where id != Self.localTrackID {
@@ -707,6 +715,8 @@ final class MeetingTranscriber: @unchecked Sendable {
             acceptingAudio = false
             discardQueuedAudio = !flushing
             onPCM16Audio = nil
+            activeTrackIDs.removeAll()
+            if !flushing { hasSpeakers = false }
         }
         for entry in taps.values { entry.source.detach(entry.tap) }
         taps = [:]
@@ -774,10 +784,34 @@ final class MeetingTranscriber: @unchecked Sendable {
 
     private func receive(_ trackID: String, _ buffer: AVAudioPCMBuffer) {
         guard buffer.frameLength > 0, buffer.format.sampleRate > 0 else { return }
+        let isMicrophone = trackID == Self.localTrackID
+        let gate: (canAccept: Bool, needsSilenceGate: Bool, shouldSweep: Bool) = ingressLock.withLock {
+            guard acceptingAudio, !isMicrophone || localCapture else { return (false, false, false) }
+            if localMicOnly && !isMicrophone && onPCM16Audio == nil { return (false, false, false) }
+            return (true, onPCM16Audio == nil && !activeTrackIDs.contains(trackID), hasSpeakers)
+        }
+        guard gate.canAccept else { return }
+        if gate.needsSilenceGate, !Self.hasAudibleSignal(buffer) {
+            if gate.shouldSweep {
+                let uptime = ProcessInfo.processInfo.systemUptime
+                let scheduleSweep = ingressLock.withLock { () -> Bool in
+                    guard acceptingAudio, hasSpeakers, uptime - lastSilentSweepScheduleUptime >= 15 else { return false }
+                    lastSilentSweepScheduleUptime = uptime
+                    return true
+                }
+                if scheduleSweep {
+                    let receivedAt = now()
+                    queue.async { [self] in
+                        guard !stopped else { return }
+                        sweepIdleSpeakersIfNeeded(at: receivedAt)
+                    }
+                }
+            }
+            return
+        }
         let bytes = UnsafeMutableAudioBufferListPointer(buffer.mutableAudioBufferList)
             .reduce(0) { $0 + Int($1.mDataByteSize) }
         let receivedAt = now()
-        let isMicrophone = trackID == Self.localTrackID
         let generation: Int? = ingressLock.withLock {
             guard acceptingAudio, !isMicrophone || localCapture else { return nil }
             if localMicOnly && !isMicrophone && onPCM16Audio == nil { return nil }
@@ -843,6 +877,7 @@ final class MeetingTranscriber: @unchecked Sendable {
                 guard let existing = speakers[trackID] else { return }
                 guard existing.detector.speaking || existing.hangoverRemainingSamples > 0 else {
                     existing.activeGate = false
+                    ingressLock.withLock { _ = activeTrackIDs.remove(trackID) }
                     if existing.lastAudibleAt != .distantPast,
                        receivedAt.timeIntervalSince(existing.lastAudibleAt) >= idleSpeakerTTL {
                         finish(trackID)
@@ -854,6 +889,7 @@ final class MeetingTranscriber: @unchecked Sendable {
                 feedSamples(samples, to: existing, trackID: trackID, receivedAt: receivedAt)
                 if !existing.detector.speaking && existing.hangoverRemainingSamples == 0 {
                     existing.activeGate = false
+                    ingressLock.withLock { _ = activeTrackIDs.remove(trackID) }
                 }
                 return
             }
@@ -862,6 +898,7 @@ final class MeetingTranscriber: @unchecked Sendable {
             speaker.hangoverRemainingSamples = Self.silenceHangoverSamples
             if !speaker.activeGate {
                 speaker.activeGate = true
+                ingressLock.withLock { _ = activeTrackIDs.insert(trackID) }
                 speaker.fed += Int64(Self.primeSilenceWindow.count)
                 speaker.origin = receivedAt.addingTimeInterval(-Double(speaker.fed + Int64(samples.count)) / 16_000)
                 handle(trackID, speaker, speaker.detector.accept(Self.primeSilenceWindow))
@@ -922,25 +959,43 @@ final class MeetingTranscriber: @unchecked Sendable {
             return false
         case .pcmFormatInt16:
             let threshold = Int16(max(1, Int(silencePeakThreshold * Float(Int16.max))))
+            let hi = SIMD8<Int16>(repeating: threshold)
+            let lo = SIMD8<Int16>(repeating: -threshold)
             for ab in audioBuffers {
                 let expected = frames * max(1, Int(ab.mNumberChannels))
                 let count = min(expected, Int(ab.mDataByteSize) / MemoryLayout<Int16>.size)
                 guard count > 0, let base = ab.mData?.assumingMemoryBound(to: Int16.self) else { continue }
-                for i in 0..<count {
+                var i = 0
+                while i + 8 <= count {
+                    let vec = UnsafeRawPointer(base.advanced(by: i)).loadUnaligned(as: SIMD8<Int16>.self)
+                    if any((vec .>= hi) .| (vec .<= lo)) { return true }
+                    i += 8
+                }
+                while i < count {
                     let sample = base[i]
                     if sample >= threshold || sample <= -threshold { return true }
+                    i += 1
                 }
             }
             return false
         case .pcmFormatInt32:
             let threshold = Int32(max(1, Int64(Double(silencePeakThreshold) * Double(Int32.max))))
+            let hi = SIMD4<Int32>(repeating: threshold)
+            let lo = SIMD4<Int32>(repeating: -threshold)
             for ab in audioBuffers {
                 let expected = frames * max(1, Int(ab.mNumberChannels))
                 let count = min(expected, Int(ab.mDataByteSize) / MemoryLayout<Int32>.size)
                 guard count > 0, let base = ab.mData?.assumingMemoryBound(to: Int32.self) else { continue }
-                for i in 0..<count {
+                var i = 0
+                while i + 4 <= count {
+                    let vec = UnsafeRawPointer(base.advanced(by: i)).loadUnaligned(as: SIMD4<Int32>.self)
+                    if any((vec .>= hi) .| (vec .<= lo)) { return true }
+                    i += 4
+                }
+                while i < count {
                     let sample = base[i]
                     if sample >= threshold || sample <= -threshold { return true }
+                    i += 1
                 }
             }
             return false
@@ -955,11 +1010,14 @@ final class MeetingTranscriber: @unchecked Sendable {
         if let existing = speakers[trackID] { return existing }
         guard !stopped, let detector = try? SherpaVoiceActivityDetector(model: vadModel) else { return nil }
         let created = Speaker(detector: detector); speakers[trackID] = created
+        ingressLock.withLock { hasSpeakers = true }
         return created
     }
 
     private func finish(_ trackID: String) {
+        ingressLock.withLock { _ = activeTrackIDs.remove(trackID) }
         guard let speaker = speakers.removeValue(forKey: trackID) else { return }
+        if speakers.isEmpty { ingressLock.withLock { hasSpeakers = false } }
         handle(trackID, speaker, speaker.detector.flush())
     }
 

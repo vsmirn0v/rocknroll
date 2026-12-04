@@ -309,20 +309,35 @@ struct GuestMeetingFeatures {
         rebuildRoster()
     }
 
-    mutating func updateSpeakers(_ values: [[String: Any]]) {
-        guard !stopped else { return }
+    @discardableResult
+    mutating func updateSpeakers(_ values: [[String: Any]]) -> Bool {
+        guard !stopped else { return false }
+        let localSID = snapshot.localParticipantID.flatMap { sidByIdentity[$0] }
+        let localAudioMuted = localMute[false] == true
         var next: [String: Double] = [:]
         next.reserveCapacity(values.count)
         for value in values {
             guard let sid = Self.identifier(value["sid"]), rtc[sid] != nil,
                   value["active"] as? Bool != false else { continue }
-            let level = (value["level"] as? NSNumber)?.doubleValue ?? 1
-            guard level.isFinite else { continue }
-            next[sid] = min(1, max(0, level))
+            if sid == localSID && localAudioMuted { continue }
+            let rawLevel = (value["level"] as? NSNumber)?.doubleValue ?? 1
+            guard rawLevel.isFinite else { continue }
+            let clamped = min(1, max(0, rawLevel))
+            if let existing = speakers[sid] {
+                if sid == localSID {
+                    let thresholdChanged = (existing == 0) != (clamped == 0) || abs(clamped - existing) >= 0.05
+                    next[sid] = thresholdChanged ? clamped : existing
+                } else {
+                    // Remote UI only displays speaking state; ignore per-packet level jitter.
+                    next[sid] = existing
+                }
+            } else {
+                next[sid] = clamped
+            }
         }
-        guard next != speakers else { return }
+        guard next != speakers else { return false }
         speakers = next
-        applySpeakersInPlace()
+        return applySpeakersInPlace()
     }
 
     mutating func setConnected(_ value: Bool) { snapshot.connected = value && !stopped }
@@ -440,9 +455,11 @@ struct GuestMeetingFeatures {
         }.sorted { $0.isLocal != $1.isLocal ? $0.isLocal : $0.name.localizedStandardCompare($1.name) == .orderedAscending }
     }
 
-    private mutating func applySpeakersInPlace() {
-        guard !snapshot.participants.isEmpty else { return }
+    @discardableResult
+    private mutating func applySpeakersInPlace() -> Bool {
+        guard !snapshot.participants.isEmpty else { return false }
         let localAudioMuted = localMute[false] == true
+        var changed = false
         for index in snapshot.participants.indices {
             let id = snapshot.participants[index].id
             let isLocal = snapshot.participants[index].isLocal
@@ -461,8 +478,10 @@ struct GuestMeetingFeatures {
             if snapshot.participants[index].isSpeaking != nextSpeaking || snapshot.participants[index].audioLevel != nextLevel {
                 snapshot.participants[index].isSpeaking = nextSpeaking
                 snapshot.participants[index].audioLevel = nextLevel
+                changed = true
             }
         }
+        return changed
     }
     private var loggedTranscriptShape = false
     private func archiveMessage(_ message: GuestMeetingMessage, raw: Any?) -> GuestMeetingMessage {

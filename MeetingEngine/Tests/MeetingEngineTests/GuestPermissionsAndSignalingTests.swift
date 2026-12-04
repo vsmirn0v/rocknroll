@@ -1,3 +1,4 @@
+import AVFoundation
 import ConferenceCore
 import Foundation
 import LiveKitWebRTC
@@ -972,5 +973,111 @@ final class GuestPermissionsAndSignalingTests: XCTestCase {
 
         let lobbyLeaveEvents = events.filter { $0["event"] as? String == "leave-unacknowledged" }
         XCTAssertEqual(lobbyLeaveEvents.count, 1, "Lobby leave must still attempt the server leave request")
+    }
+
+    func testUpdateSpeakersIgnoresRemoteLevelJitterAndThrottlesLocalLevelUpdates() {
+        var features = GuestMeetingFeatures()
+        features.receive([
+            "event": "joined",
+            "payload": [
+                "roomId": "room-1",
+                "participant": [
+                    "participantId": "local-id",
+                    "name": "Local",
+                    "permissions": ["canViewParticipants": true, "canShareMicrophone": true]
+                ],
+                "participantGroup": [
+                    "groupId": "group-1",
+                    "name": "Room",
+                    "participants": [
+                        ["participantId": "local-id", "name": "Local"],
+                        ["participantId": "remote-1", "name": "Remote"]
+                    ]
+                ]
+            ]
+        ])
+        features.updateRTC([
+            ["sid": "sid-local", "identity": "local-id", "version": 1, "tracks": [["sid": "tr-l", "source": "MICROPHONE", "muted": false]]],
+            ["sid": "sid-remote", "identity": "remote-1", "version": 1, "tracks": [["sid": "tr-r", "source": "MICROPHONE", "muted": false]]]
+        ])
+        features.setLocalMute(true, video: false)
+
+        // Remote enters active speakers -> emits once with initial level.
+        XCTAssertTrue(features.updateSpeakers([["sid": "sid-remote", "level": 0.42, "active": true]]))
+        XCTAssertEqual(features.snapshot.participants.first { $0.id == "remote-1" }?.isSpeaking, true)
+        XCTAssertEqual(features.snapshot.participants.first { $0.id == "remote-1" }?.audioLevel ?? 0, 0.42, accuracy: 1e-6)
+
+        // Remote level jitter while staying speaking -> does NOT emit snapshot change.
+        XCTAssertFalse(features.updateSpeakers([["sid": "sid-remote", "level": 0.68, "active": true]]))
+        XCTAssertFalse(features.updateSpeakers([["sid": "sid-remote", "level": 0.15, "active": true]]))
+        XCTAssertEqual(features.snapshot.participants.first { $0.id == "remote-1" }?.isSpeaking, true)
+
+        // Muted local speaker updates are suppressed without emitting.
+        XCTAssertFalse(features.updateSpeakers([
+            ["sid": "sid-remote", "level": 0.30, "active": true],
+            ["sid": "sid-local", "level": 0.50, "active": true]
+        ]))
+
+        // Unmuted local speaker emits on initial speech, suppresses sub-0.05 jitter, emits on >= 0.05 delta.
+        features.setLocalMute(false, video: false)
+        XCTAssertTrue(features.updateSpeakers([["sid": "sid-local", "level": 0.40, "active": true]]))
+        XCTAssertFalse(features.updateSpeakers([["sid": "sid-local", "level": 0.42, "active": true]]))
+        XCTAssertTrue(features.updateSpeakers([["sid": "sid-local", "level": 0.55, "active": true]]))
+        XCTAssertTrue(features.updateSpeakers([]))
+        XCTAssertTrue(features.snapshot.participants.allSatisfy { !$0.isSpeaking && $0.audioLevel == 0 })
+    }
+
+    func testGuestPCMMeterBufferEnergyInt16SIMDMatchesExpectedAcrossZerosMinAndTail() throws {
+        let format = try XCTUnwrap(AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: 48_000, channels: 1, interleaved: true))
+        let silent = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 480))
+        silent.frameLength = 480
+        if let ptr = silent.int16ChannelData?[0] {
+            for i in 0..<480 { ptr[i] = 0 }
+        }
+        let silentEnergy = GuestPCMMeter.bufferEnergy(silent)
+        XCTAssertEqual(silentEnergy.samples, 480)
+        XCTAssertEqual(silentEnergy.energy, 0, accuracy: 1e-12)
+
+        // 11 samples exercises 1 SIMD8 vector + 3 tail samples, plus Int16.min overflow safety.
+        let values: [Int16] = [0, 0, 0, 0, 0, 0, 0, 0, Int16.min, Int16.max, -1234]
+        let mixed = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 11))
+        mixed.frameLength = 11
+        let mixedPtr = try XCTUnwrap(mixed.int16ChannelData?[0])
+        for (i, v) in values.enumerated() { mixedPtr[i] = v }
+        let expected = values.reduce(0.0) { $0 + Double($1) * Double($1) } / (32768.0 * 32768.0)
+        let measured = GuestPCMMeter.bufferEnergy(mixed)
+        XCTAssertEqual(measured.samples, values.count)
+        XCTAssertEqual(measured.energy, expected, accuracy: 1e-9)
+    }
+
+    func testUnmuteVoiceProcessingPreparedClearsOnMuteAndSuppress() async throws {
+        GuestSystemAudio.microphoneAuthorizationOverrideForTesting = true
+        defer { GuestSystemAudio.microphoneAuthorizationOverrideForTesting = nil }
+
+        let audio = try await GuestSystemAudio.create(
+            microphoneEnabled: false,
+            playoutEnabled: true,
+            concurrent: true,
+            manualRendering: true,
+            keepOutputAvailableWithInput: true,
+            bypassVoiceProcessingWhenMuted: true
+        )
+        let activated = await audio.activateMicrophone()
+        XCTAssertTrue(activated)
+        XCTAssertFalse(audio.unmuteVoiceProcessingPreparedForTesting)
+
+        audio.setUnmuteVoiceProcessingPrepared(true)
+        XCTAssertTrue(audio.unmuteVoiceProcessingPreparedForTesting)
+
+        audio.suppressMicrophone()
+        XCTAssertFalse(audio.unmuteVoiceProcessingPreparedForTesting)
+
+        audio.setUnmuteVoiceProcessingPrepared(true)
+        XCTAssertTrue(audio.unmuteVoiceProcessingPreparedForTesting)
+        let muted = await audio.setMicrophoneMuted(true)
+        XCTAssertTrue(muted)
+        XCTAssertFalse(audio.unmuteVoiceProcessingPreparedForTesting)
+
+        _ = await audio.shutdown()
     }
 }

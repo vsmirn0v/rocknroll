@@ -163,27 +163,43 @@ private final class AudioIngressRouter: @unchecked Sendable {
             return false
         case .pcmFormatInt16:
             let intThreshold = Int16(max(4, Int((audiblePeakThreshold * 32768.0).rounded())))
+            let hi = SIMD8<Int16>(repeating: intThreshold)
+            let lo = SIMD8<Int16>(repeating: -intThreshold)
             for ab in audioBuffers {
                 let expected = frames * max(1, Int(ab.mNumberChannels))
                 let count = min(expected, Int(ab.mDataByteSize) / MemoryLayout<Int16>.size)
                 guard count > 0, let ptr = ab.mData?.assumingMemoryBound(to: Int16.self) else { continue }
-                for i in 0..<count {
+                var i = 0
+                while i + 8 <= count {
+                    let vec = UnsafeRawPointer(ptr.advanced(by: i)).loadUnaligned(as: SIMD8<Int16>.self)
+                    if any((vec .>= hi) .| (vec .<= lo)) { return true }
+                    i += 8
+                }
+                while i < count {
                     let s = ptr[i]
-                    let mag = s == .min ? Int16.max : abs(s)
-                    if mag >= intThreshold { return true }
+                    if s >= intThreshold || s <= -intThreshold { return true }
+                    i += 1
                 }
             }
             return false
         case .pcmFormatInt32:
             let intThreshold = Int32(max(256, Int64((Double(audiblePeakThreshold) * 2_147_483_648.0).rounded())))
+            let hi = SIMD4<Int32>(repeating: intThreshold)
+            let lo = SIMD4<Int32>(repeating: -intThreshold)
             for ab in audioBuffers {
                 let expected = frames * max(1, Int(ab.mNumberChannels))
                 let count = min(expected, Int(ab.mDataByteSize) / MemoryLayout<Int32>.size)
                 guard count > 0, let ptr = ab.mData?.assumingMemoryBound(to: Int32.self) else { continue }
-                for i in 0..<count {
+                var i = 0
+                while i + 4 <= count {
+                    let vec = UnsafeRawPointer(ptr.advanced(by: i)).loadUnaligned(as: SIMD4<Int32>.self)
+                    if any((vec .>= hi) .| (vec .<= lo)) { return true }
+                    i += 4
+                }
+                while i < count {
                     let s = ptr[i]
-                    let mag = s == .min ? Int32.max : abs(s)
-                    if mag >= intThreshold { return true }
+                    if s >= intThreshold || s <= -intThreshold { return true }
+                    i += 1
                 }
             }
             return false

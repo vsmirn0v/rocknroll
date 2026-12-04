@@ -29,6 +29,7 @@ import LiveKitWebRTC
     func unregisterMicrophoneTrack(_ track: LKRTCAudioTrack)
     func activateMicrophone(timeout: TimeInterval?) async -> Bool
     func setMicrophoneMuted(_ muted: Bool, timeout: TimeInterval) async -> Bool
+    func setUnmuteVoiceProcessingPrepared(_ prepared: Bool)
     func suppressMicrophone()
     func setInputPermitted(_ permitted: Bool, keepWarm: Bool, timeout: TimeInterval) async -> Bool
     func prewarmInput(timeout: TimeInterval) async -> Bool
@@ -109,6 +110,7 @@ public extension GuestMeetingAudio {
     }
     func activateMicrophone() async -> Bool { await activateMicrophone(timeout: nil) }
     func setMicrophoneMuted(_ muted: Bool) async -> Bool { await setMicrophoneMuted(muted, timeout: 2) }
+    func setUnmuteVoiceProcessingPrepared(_ prepared: Bool) {}
     func setInputPermitted(_ permitted: Bool, keepWarm: Bool = false) async -> Bool {
         await setInputPermitted(permitted, keepWarm: keepWarm, timeout: 8)
     }

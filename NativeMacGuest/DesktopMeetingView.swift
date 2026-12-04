@@ -290,6 +290,7 @@ struct NativeDesktopMeetingView: View {
     var presentsErrors = true
     @State private var reactionsOpen = false
     @State private var railCollapsed = false
+    @State private var trackedVisibleSpeakerTileIDs: Set<String> = []
     @Namespace private var speakerViewport
     @State private var chromeVisible = true
     @State private var chromeTask: Task<Void, Never>?
@@ -686,6 +687,44 @@ struct NativeDesktopMeetingView: View {
             value.formUnion(nextValue())
         }
     }
+    private func updateTrackedVisibleSpeakerTile(_ id: String, visible: Bool) {
+        if visible {
+            guard trackedVisibleSpeakerTileIDs.insert(id).inserted else { return }
+        } else {
+            guard trackedVisibleSpeakerTileIDs.remove(id) != nil else { return }
+        }
+        model.setVisibleSpeakerTileIDs(trackedVisibleSpeakerTileIDs)
+    }
+
+    @ViewBuilder
+    private func trackSpeakerTileVisibility<Content: View>(
+        _ content: Content,
+        participantID: String,
+        viewportHeight: CGFloat
+    ) -> some View {
+        if #available(macOS 15.0, *) {
+            content
+                .onGeometryChange(for: Bool.self) { proxy in
+                    let bounds = proxy.frame(in: .named(speakerViewport))
+                    return bounds.maxY > 0 && bounds.minY < viewportHeight
+                } action: { isVisible in
+                    updateTrackedVisibleSpeakerTile(participantID, visible: isVisible)
+                }
+                .onDisappear {
+                    updateTrackedVisibleSpeakerTile(participantID, visible: false)
+                }
+        } else {
+            content
+                .background {
+                    GeometryReader { tile in
+                        let bounds = tile.frame(in: .named(speakerViewport))
+                        let visible = bounds.maxY > 0 && bounds.minY < viewportHeight
+                        Color.clear.preference(key: VisibleSpeakerTiles.self, value: visible ? [participantID] : [])
+                    }
+                }
+        }
+    }
+
     /// The participants panel already lists everyone; the rail would repeat it.
     private var canShowRail: Bool { !model.immersive && model.panel != .participants && model.participants.count > 1 }
     private var showsRail: Bool { canShowRail && !railCollapsed }
@@ -705,26 +744,39 @@ struct NativeDesktopMeetingView: View {
                 }
                 GeometryReader { viewport in
                     let videoIndex = Self.indexVisibleVideos(model.visibleVideos)
-                    ScrollView {
+                    let scroll = ScrollView {
                         LazyVStack(spacing: 8) {
                             ForEach(model.railParticipants) { person in
-                                Button { model.focus(participantID: person.id, source: person.sharing == true && person.cameraOn != true ? .screen : .camera) } label: {
-                                    participantTile(person, compact: true, videosByKey: videoIndex).frame(height: 112)
-                                }.buttonStyle(.plain).help(L("Focus %@", person.name))
-                                    .background {
-                                        GeometryReader { tile in
-                                            let bounds = tile.frame(in: .named(speakerViewport))
-                                            let visible = bounds.maxY > 0 && bounds.minY < viewport.size.height
-                                            Color.clear.preference(key: VisibleSpeakerTiles.self, value: visible ? [person.id] : [])
-                                        }
-                                    }
+                                trackSpeakerTileVisibility(
+                                    Button { model.focus(participantID: person.id, source: person.sharing == true && person.cameraOn != true ? .screen : .camera) } label: {
+                                        participantTile(person, compact: true, videosByKey: videoIndex).frame(height: 112)
+                                    }.buttonStyle(.plain).help(L("Focus %@", person.name)),
+                                    participantID: person.id,
+                                    viewportHeight: viewport.size.height
+                                )
                             }
                         }
-                        .onPreferenceChange(VisibleSpeakerTiles.self) { model.setVisibleSpeakerTileIDs($0) }
                     }
                     .coordinateSpace(name: speakerViewport)
+                    if #available(macOS 15.0, *) {
+                        scroll
+                            .onChange(of: model.railParticipants.map(\.id)) { ids in
+                                let valid = Set(ids)
+                                let pruned = trackedVisibleSpeakerTileIDs.intersection(valid)
+                                if pruned != trackedVisibleSpeakerTileIDs {
+                                    trackedVisibleSpeakerTileIDs = pruned
+                                    model.setVisibleSpeakerTileIDs(pruned)
+                                }
+                            }
+                    } else {
+                        scroll
+                            .onPreferenceChange(VisibleSpeakerTiles.self) { model.setVisibleSpeakerTileIDs($0) }
+                    }
                 }
-                .onDisappear { model.setVisibleSpeakerTileIDs([]) }
+                .onDisappear {
+                    trackedVisibleSpeakerTileIDs = []
+                    model.setVisibleSpeakerTileIDs([])
+                }
             }.frame(width: 200)
         }
     }
