@@ -389,7 +389,9 @@ struct LocalModelStatusSnapshot: Equatable, Sendable {
             return replacing(base, readiness: .setupNeeded(L("The selected speech model has an invalid configuration. Choose another model or check for an app update.")), residency: .unloaded)
         }
         let runtimeMatches = speechRuntime.model == runtimeModel
-        let prepared = speechRuntime.preparedModel == runtimeModel
+        let prepared = speechRuntime.preparedModel == runtimeModel ||
+            speechRuntime.fallbackReadyModel == runtimeModel ||
+            runtimeModel.receiptReady
         let readiness: LocalModelReadiness
         if speechRuntime.phase == .failed, runtimeMatches {
             readiness = .failed(speechRuntime.error ?? L("The speech model could not be loaded."))

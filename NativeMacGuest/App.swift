@@ -27,6 +27,26 @@ struct NativeGuestApplication {
             }
             dispatchMain()
         }
+        if CommandLine.arguments.contains("--check-speech-worker") {
+            Task.detached {
+                do {
+                    let child = try SpeechWorkerProcess()
+                    do {
+                        try child.ping(timeout: 5)
+                    } catch {
+                        child.stop()
+                        throw error
+                    }
+                    child.stop()
+                    print("PASS: embedded speech worker launched and exited")
+                    exit(0)
+                } catch {
+                    print("FAIL: embedded speech worker (\(error.localizedDescription))")
+                    exit(1)
+                }
+            }
+            dispatchMain()
+        }
         #if DEBUG
         if let index = CommandLine.arguments.firstIndex(of: "--check-gpu-voice-worker"),
            CommandLine.arguments.indices.contains(index + 1) {

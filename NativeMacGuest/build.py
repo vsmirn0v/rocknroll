@@ -145,9 +145,10 @@ finally:
 app = find_application(archive/'Products/Applications') if a.archive else derived_data/'Build/Products'/a.configuration/APP_BUNDLE_NAME
 voice_worker_path = pathlib.Path('Contents/MacOS/RockClonedVoiceWorker')
 gpu_voice_worker_path = pathlib.Path('Contents/MacOS/RockClonedVoiceGPUWorker')
-for worker_path in (voice_worker_path, gpu_voice_worker_path):
+speech_worker_path = pathlib.Path('Contents/MacOS/RockSpeechWorker')
+for worker_path in (voice_worker_path, gpu_voice_worker_path, speech_worker_path):
     if not (app / worker_path).is_file():
-        raise SystemExit(f'The voice worker is missing from the application: {worker_path.name}')
+        raise SystemExit(f'The worker is missing from the application: {worker_path.name}')
 if a.compile_only:
     print('Unsigned compile check passed: ' + str(app))
     raise SystemExit(0)
@@ -164,6 +165,7 @@ if 'TeamIdentifier=5V64BP2H3P' not in signature.stderr:
 executable = application_executable(app)
 subprocess.run([str(executable),'--check-container'],check=True)
 subprocess.run([str(executable),'--check-voice-worker'],check=True,timeout=20)
+subprocess.run([str(executable),'--check-speech-worker'],check=True,timeout=20)
 sources = sorted((ROOT/'MeetingEngine/Sources').rglob('*.swift')) + [ROOT/'MeetingEngine/Package.swift']
 sources += sorted(x for x in (ROOT/'NativeMacGuest').rglob('*.swift') if 'Tests' not in x.parts)
 sources += [ROOT/'Shared/NativeGuestCompanionProtocol.swift']
@@ -205,7 +207,7 @@ sources += sorted(x for x in (ROOT/'RockNRoll/Assets.xcassets/AdditionalRootCA.d
 metal_library = pathlib.Path('Contents/Resources/mlx-swift_Cmlx.bundle/Contents/Resources/default.metallib')
 if not (app / metal_library).is_file():
     raise SystemExit('The GPU voice Metal library is missing from the application')
-artifacts = [executable, app / voice_worker_path, app / gpu_voice_worker_path, app / metal_library, app/'Contents/MacOS'/(EXECUTABLE_NAME+'.debug.dylib'), app/'Contents/Info.plist']
+artifacts = [executable, app / voice_worker_path, app / gpu_voice_worker_path, app / speech_worker_path, app / metal_library, app/'Contents/MacOS'/(EXECUTABLE_NAME+'.debug.dylib'), app/'Contents/Info.plist']
 artifacts += [app/'Contents/Resources/Assets.car', app/'Contents/Resources/AppIcon.icns']
 if a.distribution == 'direct':
     bundled_changelog = app / 'Contents/Resources/changelog.json'

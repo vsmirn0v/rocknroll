@@ -135,6 +135,18 @@ final class LocalModelMemoryTracker: @unchecked Sendable {
     }
 
     /// The speech helper measures its own baseline and post-inference footprint.
+    func recordSpeechWorker(bytes: UInt64, afterInference: Bool) {
+        queue.sync {
+            active[.speech] = nil
+            baselines[.speech] = nil
+            state.contended.remove(.speech)
+            state.unmeasured[.speech] = nil
+            state.estimates[.speech] = .init(bytes: bytes, measuredAt: Date(), afterInference: afterInference)
+            publish()
+        }
+    }
+
+    /// The voice helper measures its own baseline and post-inference footprint.
     func recordVoiceWorker(bytes: UInt64) {
         queue.sync {
             state.estimates[.voice] = .init(bytes: bytes, measuredAt: Date(), afterInference: true)

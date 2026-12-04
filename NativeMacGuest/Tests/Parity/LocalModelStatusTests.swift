@@ -558,4 +558,29 @@ import XCTest
         XCTAssertFalse(recognizer.isLoaded)
         XCTAssertEqual(recognizer.unloads, 1)
     }
+
+    func testPersistedSpeechReceiptReportsReadyBeforeWarmUp() throws {
+        let (listen, runtimeModel) = speechFixtures(kind: ListenModelStore.coreMLGigaAMKind)
+        let (_, voice) = try voiceFixtures()
+        guard case .coreMLGigaAM(let cfg) = runtimeModel else {
+            return XCTFail("Expected CoreML GigaAM fixture")
+        }
+        let spec = cfg.encoder.appendingPathComponent("Data/com.apple.CoreML/model.mlmodel")
+        try FileManager.default.createDirectory(at: spec.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data("enc".utf8).write(to: spec)
+
+        let before = statusStore(listen: listen, voice: voice, attention: attentionStore())
+        XCTAssertEqual(before.speechStatus.readiness, .preparationNeeded)
+
+        runtimeModel.markReceiptReady()
+        XCTAssertTrue(runtimeModel.receiptReady)
+
+        let after = statusStore(listen: listen, voice: voice, attention: attentionStore())
+        XCTAssertEqual(after.speechStatus.readiness, .ready)
+        XCTAssertEqual(after.speechStatus.residency, .unloaded)
+
+        runtimeModel.invalidateReceipt()
+        after.refreshForTesting()
+        XCTAssertEqual(after.speechStatus.readiness, .preparationNeeded)
+    }
 }

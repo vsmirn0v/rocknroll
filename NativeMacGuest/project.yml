@@ -31,7 +31,7 @@ targets:
         excludes: ['*.yml', '*.py', '**/*.py', '*.md', '*.sh', Tests, __pycache__, '**/__pycache__',
                    NativeGuest.entitlements, Info.plist, Package.resolved, AuthorSupport/SupportLanguage.bundle,
                    MicrophoneActivationExperiment.swift, AcousticValidationExperiment.swift,
-                   StartupCaptureReceiver.swift, VoiceWorker, VoiceGPUWorker, ThirdPartyNotices]
+                   StartupCaptureReceiver.swift, VoiceWorker, VoiceGPUWorker, SpeechWorker, ThirdPartyNotices]
       - path: ThirdPartyNotices
         type: folder
         buildPhase: resources
@@ -72,6 +72,12 @@ targets:
         copy:
           destination: executables
       - target: RockClonedVoiceGPUWorker
+        embed: true
+        codeSign: true
+        link: false
+        copy:
+          destination: executables
+      - target: RockSpeechWorker
         embed: true
         codeSign: true
         link: false
@@ -194,6 +200,36 @@ targets:
         OTHER_LDFLAGS: ['$(inherited)', '-weak_framework', 'CoreAI']
         ARCHS: arm64
       configs:
+        Release:
+          DEAD_CODE_STRIPPING: YES
+          DEPLOYMENT_POSTPROCESSING: YES
+          STRIP_INSTALLED_PRODUCT: YES
+          STRIP_STYLE: all
+  RockSpeechWorker:
+    type: tool
+    platform: macOS
+    sources:
+      - path: SpeechWorker/Main.swift
+      - path: Attention/SpeechWorkerWire.swift
+      - path: Attention/CoreMLGigaAM.swift
+      - path: Attention/CoreMLGigaAMV4.swift
+      - path: Attention/ProcessMemoryProbe.swift
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: dev.vsmirn0v.conferenceguest.nativeguest.speech-worker
+        DEVELOPMENT_TEAM: 5V64BP2H3P
+        CODE_SIGN_STYLE: Automatic
+        CODE_SIGN_INJECT_BASE_ENTITLEMENTS: NO
+        CODE_SIGN_ENTITLEMENTS: VoiceWorker/Worker.entitlements
+        OTHER_CODE_SIGN_FLAGS: '$(inherited) -i $(PRODUCT_BUNDLE_IDENTIFIER)'
+        SKIP_INSTALL: YES
+        ENABLE_HARDENED_RUNTIME: YES
+        SWIFT_VERSION: '5.0'
+        ARCHS: arm64
+      configs:
+        Debug:
+          SWIFT_OPTIMIZATION_LEVEL: '-O'
+          SWIFT_COMPILATION_MODE: wholemodule
         Release:
           DEAD_CODE_STRIPPING: YES
           DEPLOYMENT_POSTPROCESSING: YES

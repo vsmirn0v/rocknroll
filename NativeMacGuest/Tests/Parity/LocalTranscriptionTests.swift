@@ -815,27 +815,29 @@ import XCTest
         ))
     }
 
-    func testTranscribeUsesCPUFallbackWhileANESpecializationRunsAndUpgradesWhenReady() async throws {
-        let aneStarted = expectation(description: "ANE warmUp started on prepareQueue")
-        let allowANEFinish = DispatchSemaphore(value: 0)
-        final class Counter: @unchecked Sendable {
+    func testMeetingInterruptsColdANEWorkerRunsCPUFallbackAndResumesANEWhenIdle() async throws {
+        let firstANEStarted = expectation(description: "First ANE warmUp started")
+        let allowFirstANEExit = DispatchSemaphore(value: 0)
+        final class State: @unchecked Sendable {
             private let lock = NSLock()
-            var aneLoads = 0
+            var aneAttempts = 0
             var cpuLoads = 0
-            func incANE() { lock.withLock { aneLoads += 1 } }
+            func nextANE() -> Int { lock.withLock { aneAttempts += 1; return aneAttempts } }
             func incCPU() { lock.withLock { cpuLoads += 1 } }
         }
-        let counts = Counter()
+        let state = State()
         let model = stubCoreMLV4Model(computeUnits: .cpuAndNeuralEngine)
         let recognizer = LocalSpeechRecognizer(idleUnloadDelay: 0) { requested in
             switch requested {
             case .coreMLGigaAMV4(let cfg) where cfg.computeUnits == .cpuOnly:
-                counts.incCPU()
+                state.incCPU()
                 return { _ in "cpu-fallback-text" }
             case .coreMLGigaAMV4:
-                counts.incANE()
-                aneStarted.fulfill()
-                allowANEFinish.wait()
+                let attempt = state.nextANE()
+                if attempt == 1 {
+                    firstANEStarted.fulfill()
+                    allowFirstANEExit.wait()
+                }
                 return { _ in "ane-text" }
             default:
                 XCTFail("Unexpected model: \(requested)")
@@ -844,7 +846,7 @@ import XCTest
         }
 
         recognizer.warmUp(model)
-        await fulfillment(of: [aneStarted], timeout: 2)
+        await fulfillment(of: [firstANEStarted], timeout: 2)
         XCTAssertEqual(recognizer.runtimeSnapshot.phase, .loading)
 
         recognizer.acquire(model)
@@ -853,24 +855,27 @@ import XCTest
                 cont.resume(returning: text)
             }
         }
-        XCTAssertEqual(firstText, "cpu-fallback-text", "Utterance during cold ANE compile must run immediately on CPU fallback")
+        XCTAssertEqual(firstText, "cpu-fallback-text", "Meeting during cold ANE compile must interrupt worker and run on CPU immediately")
         XCTAssertTrue(recognizer.runtimeSnapshot.usingFallback)
-        XCTAssertEqual(counts.cpuLoads, 1)
-        XCTAssertEqual(counts.aneLoads, 1)
+        XCTAssertEqual(state.cpuLoads, 1)
 
-        allowANEFinish.signal()
+        allowFirstANEExit.signal()
+        recognizer.release()
         for _ in 0..<100 where recognizer.runtimeSnapshot.preparedModel != model {
             try await Task.sleep(for: .milliseconds(10))
         }
-        XCTAssertEqual(recognizer.runtimeSnapshot.preparedModel, model)
-        XCTAssertFalse(recognizer.runtimeSnapshot.usingFallback)
+        recognizer.waitForIdleForTesting()
+        XCTAssertEqual(recognizer.runtimeSnapshot.preparedModel, model, "Deferred ANE preparation must resume once idle")
+        XCTAssertGreaterThanOrEqual(state.aneAttempts, 2)
 
+        recognizer.acquire(model)
         let secondText: String? = await withCheckedContinuation { cont in
             recognizer.transcribe([Float](repeating: 0.1, count: 1600), model: model) { text, _, _ in
                 cont.resume(returning: text)
             }
         }
-        XCTAssertEqual(secondText, "ane-text", "Once ANE specialization finishes, subsequent utterances upgrade to ANE")
+        XCTAssertEqual(secondText, "ane-text", "Next meeting uses warm ANE worker")
+        XCTAssertFalse(recognizer.runtimeSnapshot.usingFallback)
         recognizer.release()
         recognizer.waitForIdleForTesting()
     }
@@ -1012,6 +1017,123 @@ import XCTest
 
         XCTAssertNil(recognizer.runtimeSnapshot.preparedModel)
         XCTAssertEqual(recognizer.runtimeSnapshot.phase, .failed)
+    }
+
+    func testWarmANETimeoutEvictsStaleReceiptAndFallsBackToCPU() async throws {
+        let base = temporaryFolder()
+        let encoder = base.appendingPathComponent("stage-00.mlpackage")
+        let spec = encoder.appendingPathComponent("Data/com.apple.CoreML/model.mlmodel")
+        try FileManager.default.createDirectory(at: spec.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data("mlmodel".utf8).write(to: spec)
+        let cache = base.appendingPathComponent("compiled")
+        let model = ListenRecognizerModel.coreMLGigaAMV4(.init(
+            encoder: encoder,
+            runtime: base.appendingPathComponent("runtime.json"),
+            window: base.appendingPathComponent("window.f32"),
+            mel: base.appendingPathComponent("mel.f32"),
+            head: base.appendingPathComponent("e2e.f32"),
+            cache: cache,
+            computeUnits: .cpuAndNeuralEngine
+        ))
+        model.markReceiptReady()
+        XCTAssertTrue(model.receiptReady)
+
+        final class HangingWorker: SpeechWorkerConnection, @unchecked Sendable {
+            var pid: Int32 { 1 }
+            private let lock = NSLock()
+            var interrupted = false
+            func ping(timeout: TimeInterval) throws {}
+            func prepare(_ model: ListenRecognizerModel, timeout: TimeInterval) throws -> SpeechWorkerOutput {
+                Thread.sleep(forTimeInterval: timeout + 0.05)
+                throw SpeechWorkerError.timedOut
+            }
+            func transcribe(_ samples: [Float], model: ListenRecognizerModel, timeout: TimeInterval) throws -> SpeechWorkerOutput {
+                throw SpeechWorkerError.timedOut
+            }
+            func interrupt() { lock.withLock { interrupted = true } }
+            func stop() { interrupt() }
+        }
+        let worker = HangingWorker()
+        let recognizer = LocalSpeechRecognizer(
+            idleUnloadDelay: 0,
+            warmLoadTimeout: 0.05,
+            coldPrepareTimeout: 0.05,
+            workerFactory: { worker },
+            loader: { requested in
+                guard case .coreMLGigaAMV4(let cfg) = requested, cfg.computeUnits == .cpuOnly else {
+                    XCTFail("Expected cpuOnly fallback")
+                    return { _ in "" }
+                }
+                return { _ in "fallback-after-eviction" }
+            }
+        )
+
+        recognizer.acquire(model)
+        let text: String? = await withCheckedContinuation { cont in
+            recognizer.transcribe([Float](repeating: 0.1, count: 1600), model: model) { text, _, _ in
+                cont.resume(returning: text)
+            }
+        }
+        XCTAssertEqual(text, "fallback-after-eviction")
+        XCTAssertFalse(model.receiptReady, "Stale ANE receipt must be invalidated after warm-load timeout")
+        XCTAssertTrue(recognizer.runtimeSnapshot.usingFallback)
+        recognizer.release()
+        recognizer.waitForIdleForTesting()
+    }
+
+    func testLowDiskSpaceSkipsANESpecializationAndUsesCPUFallback() async {
+        final class WorkerSpy: SpeechWorkerConnection, @unchecked Sendable {
+            var pid: Int32 { 1 }
+            func ping(timeout: TimeInterval) throws {}
+            func prepare(_ model: ListenRecognizerModel, timeout: TimeInterval) throws -> SpeechWorkerOutput {
+                XCTFail("ANE worker must not launch when disk space is below threshold")
+                return SpeechWorkerOutput(text: nil, loadSeconds: 0, decodeSeconds: 0, memoryBytes: nil)
+            }
+            func transcribe(_ samples: [Float], model: ListenRecognizerModel, timeout: TimeInterval) throws -> SpeechWorkerOutput {
+                XCTFail("ANE worker must not launch when disk space is below threshold")
+                return SpeechWorkerOutput(text: nil, loadSeconds: 0, decodeSeconds: 0, memoryBytes: nil)
+            }
+            func interrupt() {}
+            func stop() {}
+        }
+        let model = stubCoreMLV4Model(computeUnits: .cpuAndNeuralEngine)
+        let recognizer = LocalSpeechRecognizer(
+            idleUnloadDelay: 0,
+            availableDiskBytes: { _ in 500 * 1024 * 1024 },
+            workerFactory: { WorkerSpy() },
+            loader: { requested in
+                guard case .coreMLGigaAMV4(let cfg) = requested, cfg.computeUnits == .cpuOnly else {
+                    XCTFail("Expected cpuOnly fallback under low disk space")
+                    return { _ in "" }
+                }
+                return { _ in "low-disk-cpu-text" }
+            }
+        )
+
+        recognizer.warmUp(model)
+        recognizer.waitForIdleForTesting()
+        XCTAssertEqual(recognizer.runtimeSnapshot.fallbackReadyModel, model)
+        XCTAssertEqual(recognizer.runtimeSnapshot.phase, .unloaded)
+
+        recognizer.acquire(model)
+        let text: String? = await withCheckedContinuation { cont in
+            recognizer.transcribe([Float](repeating: 0.1, count: 1600), model: model) { text, _, _ in
+                cont.resume(returning: text)
+            }
+        }
+        XCTAssertEqual(text, "low-disk-cpu-text")
+        recognizer.release()
+        recognizer.waitForIdleForTesting()
+    }
+
+    func testRealSpeechWorkerProcessPingAndCleanStop() throws {
+        guard let url = Bundle.main.url(forAuxiliaryExecutable: SpeechWorkerProcess.name),
+              FileManager.default.isExecutableFile(atPath: url.path) else {
+            throw XCTSkip("RockSpeechWorker auxiliary executable not embedded in test host")
+        }
+        let worker = try SpeechWorkerProcess(executable: url)
+        try worker.ping(timeout: 5)
+        worker.stop()
     }
 
     func testMeetingTranscriberShortCircuitsInactiveSilentInt16BuffersWithoutCopying() throws {
